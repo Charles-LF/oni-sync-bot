@@ -49,11 +49,11 @@ export interface NotifyConfig {
 export const NotifyConfig: Schema<NotifyConfig> = Schema.object({
   notifyGroupIds: Schema.array(Schema.string())
     .description(
-      '增量更新同步成功时通知的群频道ID列表，如 ["group:123456"]，留空则不发送通知',
+      '最近更改卡片的推送群频道ID列表，如 ["group:123456"]，留空则不推送',
     )
     .default([]),
   notifyBotPlatform: Schema.string()
-    .description("通知 bot 的平台标识，默认 qq")
+    .description("推送 bot 的平台标识，默认 qq")
     .default("qq"),
 });
 

@@ -36,6 +36,18 @@
 - **最近更改只读** — 落库的 `recentchanges` 列表（默认保留 5000 条），可检索、分页、点开看 unified diff；
   页面上没有清空入口，清理只由条数上限自动完成
 
+### 📢 最近更改推送（QQ 卡片流）
+
+- `recentchanges` 有新增记录时，**逐条**推送 GitHub 风格卡片（绝不合并成一条长消息），
+  利用 QQ 原生 `diff` 代码块折叠防刷屏
+- 卡片包含页面、用户、时间、字节变化、提交摘要、unified diff 与 MediaWiki 对比链接
+- **新建页面**不抓 diff，直接展示渲染后前 500 字纯文本
+- **极致折叠与兜底**：diff 超过 **1500 字符**或 **40 行**时强制截断，并在代码块末尾追加
+  `... (内容过长，已达显示上限)`，避免单条消息超限
+- **严格防频控**：串行异步队列，每发送一条消息后固定 `await sleep(1500)`；
+  发送异常（如 429）等待 5 秒后重试，最多重试 3 次
+- 未配置 `notifyGroupIds` 时视为关闭，不注册推送
+
 ### 🔍 页面查询
 
 - **四级精准匹配** — 标题（原样）→ 全拼 → 首字母 → 标题（忽略大小写），逐级尝试；
@@ -71,7 +83,7 @@ yarn add koishi-plugin-oni-sync-bot
 - 任意适配器（可选；QQ 适配器才能看到 markdown 按钮效果）
 
 > **定时任务不依赖 `koishi-plugin-cron`**：插件内置了 `ctx.oniCron` 调度器
-> （`src/utils/cron.ts` + `src/infrastructure/sync/cronScheduler.ts`），随插件一起加载。
+> （`src/utils/cron.ts` + `src/plugins/sync.plugin.ts`），随插件一起加载。
 > 从旧版本升级时可以把 `koishi.yml` 里的 `cron:xxxxxxxx: {}` 删掉。
 
 ## ⚙️ 配置项
@@ -87,7 +99,7 @@ yarn add koishi-plugin-oni-sync-bot
 | `domain`              | 站点     | 短链域名（用于生成按钮与提示里的链接）                  | `klei.vip`                     |
 | `main_site`           | 站点     | 主站域名（GG 原站）                                     | `oxygennotincluded.wiki.gg/zh` |
 | `bwiki_site`          | 站点     | 镜像站域名（bwiki）                                     | `wiki.biligame.com/oni`        |
-| `notifyGroupIds`      | 通知     | 增量同步成功后通知的群频道 ID 列表；留空则不通知        | `[]`                           |
+| `notifyGroupIds`      | 通知     | 最近更改卡片推送的群频道 ID 列表；留空则不推送          | `[]`                           |
 | `notifyBotPlatform`   | 通知     | 发送通知所用的 bot 平台标识                             | `qq`                           |
 | `updateCron`          | 定时     | 页面缓存自动更新的 cron 表达式                          | `0 2 * * *`（每天 02:00）      |
 | `syncCron`            | 增量同步 | 增量同步 cron（**只能改 `koishi.yml`，面板只读**）      | `15 * * * *`（每小时第 15 分） |
@@ -147,15 +159,15 @@ yarn add koishi-plugin-oni-sync-bot
 
 #### 忽略规则（数据库驱动）
 
-跳过名单不再写死在代码里：`sync_ignore` 表 + 控制台「忽略规则」页 + 上面三条命令共用同一个用例
-（`application/sync/ignoreListUseCase.ts`）。
+跳过名单不再写死在代码里：`sync_ignore` 表 + 控制台「忽略规则」页 + 上面三条命令共用
+`DatabaseService` 的同一套 CRUD，纯匹配逻辑在 `utils/ignore.ts`。
 
 - 名称归一化：忽略大小写、首尾空白、`_` 视作空格；图片去掉 `File:` / `文件:` 前缀，模块去掉 `Module:` 前缀
 - 支持 `*` 通配，例如 `File:Icon_*`、`教程*`
 - 三种类型分别匹配：`page` 不影响 `image`，反之亦然
 - 命中后条目记为「跳过」，原因写进任务详情；内置名单（`教程` / `首页` 等）仍然兜底
 - 规则在**每次任务开始前**加载一次，循环里只做内存匹配
-- **内置规则只补种一次**：`domain/sync/defaultIgnores.ts` 里带一份初始名单（`.ico` 与超过体积上限的 GIF），
+- **内置规则只补种一次**：`utils/ignore.ts` 里带一份初始名单（`.ico` 与超过体积上限的 GIF），
   启动时按 `IGNORE_SEED_VERSION` 判断是否已经补过；同版本重启不会再塞，管理员删掉的规则不会复活。
   当前这一版补种的是 `Favicon.ico`、`Site-favicon.ico`、`EX1-453222.gif`、`EX1-456658.gif`、
   `EX1-462129.gif`、`U37-482255.gif`、`U51-594211.gif`
@@ -173,15 +185,15 @@ yarn add koishi-plugin-oni-sync-bot
    本轮 0 条时会把**源站最新一条变更**打出来，方便区分「确实没人编辑」和「被命名空间/类型过滤掉」。
 4. **记录最近更改**：每条变更按 `rcid` 去重写入 `sync_logs`（同页多次编辑只同步一次页面，但记录都保留），
    超过 `syncLogLimit` 时自动裁掉最旧的。
-5. **同步页面**：去重后的标题逐个走原有的 `PageSyncer.syncOne()`（内容相同会直接跳过），顺带补 `wikipages` 与贡献者。
+5. **同步页面**：去重后的标题逐个走 `SyncService` 的私有 `syncOnePage()`（内容相同会直接跳过），顺带补 `wikipages` 与贡献者。
 6. **同步图片**：图片不进 `recentchanges`，所以先用 `list=allimages&aiprop=timestamp` 拿一份轻量索引，
-   与 `sync_images` 指纹比对找出「新图片 / 时间戳变了」的，再用 `prop=imageinfo`（50 个一批）确认，逐个走 `ImageSyncer.syncOne()`。
+   与 `sync_images` 指纹比对找出「新图片 / 时间戳变了」的，再用 `prop=imageinfo`（50 个一批）确认，逐个走私有 `syncOneImage()`。
 7. **推进水位**：跑完 → 水位 = 本轮结束时间；
    若被 `syncMaxPagesPerRun` 截断 → 水位停在「最后处理页面的最早一次编辑」这个游标上，下一轮从那里继续。
    中途**暂停/停止**不推进水位（下次重跑这段区间，靠 rcid 去重与内容比对几乎零成本）。
 
-> **群通知**：页面与图片的**成功同步**会合并成一条消息推到 `notifyGroupIds`（图片以 `🖼️` 标记、只标时间）。
-> 「内容相同跳过」不算同步成功，不会推送，避免刷屏。
+> **最近更改推送**：本轮**新入库**的 `recentchanges` 会逐条推送到 `notifyGroupIds`，
+> 每条都是独立的 GitHub 风格卡片（见上文「最近更改推送」）。不再把多条结果合并成一条长消息。
 
 #### 任务优先级与并发
 
@@ -208,7 +220,7 @@ yarn add koishi-plugin-oni-sync-bot
 
 ## ⏰ 定时任务
 
-调度由插件内置的 `ctx.oniCron`（`src/infrastructure/sync/cronScheduler.ts`）负责，**不再依赖 `koishi-plugin-cron`**。
+调度由插件内置的 `ctx.oniCron`（`src/plugins/sync.plugin.ts`）负责，**不再依赖 `koishi-plugin-cron`**。
 表达式支持 5 段（分 时 日 月 周）与 6 段（秒 分 时 日 月 周，兼容旧写法），
 本地时区，`ctx.setTimeout` 排期（插件卸载时自动清理）。
 
@@ -246,7 +258,7 @@ yarn add koishi-plugin-oni-sync-bot
 | `sync_run_items` | `id`（`runId#seq`）、`runId`、`title`、`action`（synced/skipped/failed）、`reason`、`at`                   |
 | `sync_run_logs` | `id`（`runId#seq`）、`runId`、`level`（info/warn/error）、`message`、`at`                                   |
 
-`wikipages` / `sync_*` 通过 `Tables` 接口增强声明（见 `databaseExtension.ts`）。
+`wikipages` / `sync_*` 通过 `Tables` 接口增强声明（见 `src/services/DatabaseService.ts`）。
 `sync_runs` / `sync_run_items` / `sync_run_logs` 是任务详情抽屉的数据源，
 `syncRunKeep` 控制保留多少次运行、`syncTaskLogLimit` 控制每次运行保留的日志条数。
 
@@ -270,7 +282,7 @@ yarn add koishi-plugin-oni-sync-bot
 
 ### 同步运维面板
 
-页面对应后端 `src/interface/syncConsole.ts`，控制台事件：
+页面对应后端 `src/plugins/console.plugin.ts`，控制台事件：
 
 | 事件           | 权限 | 说明                                              |
 | -------------- | ---- | ------------------------------------------------- |
@@ -287,7 +299,7 @@ yarn add koishi-plugin-oni-sync-bot
 - **没有 `update-cron`**：增量同步的表达式只来自配置，页面只展示
 - **没有清空接口**：最近更改只能查，旧记录由 `syncLogLimit` 自动裁剪
 - 状态推走 DataService `onisync`（轻量快照，进度 400ms 节流），列表按需 `send` 拉取
-- 任务日志走 `SyncRunRecorder`：先入内存缓冲、每 400ms 合并落库，同时 `broadcast` 给网页；
+- 任务日志由 `SyncService` 的 `RunRecorder` 上报：先 `broadcast` 给网页，再异步落库；
   任务生命周期（启动 / 暂停 / 完成 / 停止）也走同一个 `sync/log` 通道，`ctx.logger` 只在启动与致命错误时出现
 - diff 用 `difftype=unified` 拉取后在客户端按行着色（`+` 绿 / `-` 红 / `@@` 紫），
   比整表 HTML 小一个数量级，也不会出现左右两栏重复显示的问题
@@ -296,54 +308,27 @@ yarn add koishi-plugin-oni-sync-bot
 
 ```
 src/
-├── index.ts                  # 组合根：SUB_PLUGINS 注册表 + 控制台入口
+├── index.ts                  # 极简组合根：创建服务 → ctx.set → ctx.plugin 三个插件
 ├── config.ts                 # 配置的唯一声明处（账号 / 站点 / 通知 / 定时 / 同步）
-├── domain/                   # 领域层：纯 TS，不依赖 Koishi / mwn / 数据库
-│   └── sync/
-│       ├── ignoreRule.ts     # 忽略规则值对象 + 归一化 + 通配匹配
-│       ├── decision.ts       # 同步三态判定（synced / skipped / failed）与是否跳过
-│       ├── ports.ts          # SyncReporter 端口 + reportSyncItem
-│       └── runToken.ts       # 协作式取消令牌（RunToken / SyncAbortedError）
-├── application/              # 应用层：用例编排
-│   └── sync/
-│       ├── incrementalSyncUseCase.ts  # 增量同步用例（水位 / 拉变更 / 同步页面与图片）
-│       ├── fullSyncUseCase.ts         # 全量同步用例（页面 / 图片 / 模块）
-│       ├── ignoreListUseCase.ts       # 忽略列表增删查（校验 / 归一化 / 查重）
-│       ├── syncTypes.ts               # 任务状态 / 进度 / 汇总类型
-│       └── syncStatePort.ts           # 水位 / 变更记录 / 图片指纹的仓储端口
-├── infrastructure/           # 基础设施层：仓储与外部输出
-│   ├── wiki/                 # wikiBot 服务：登录 / 代理 / 透明重登录 / fetchPagePlainText
-│   ├── persistence/          # databaseExtension（表定义）+ 仓储
-│   │   ├── databaseExtension.ts
-│   │   ├── syncRepository.ts      # 水位 / 最近更改 / 图片指纹（实现 SyncStatePort）
-│   │   ├── syncIgnoreRepository.ts
-│   │   ├── syncRunRepository.ts   # sync_runs / items / logs 读写与裁剪
-│   ├── console/
-│   │   └── syncRunRecorder.ts     # 日志缓冲落库 + sync/log 广播
-│   ├── notify/syncNotifier.ts     # 同步成功后的群通知
-│   └── sync/                      # 任务状态机（syncTaskManager）、内置 cron（cronScheduler）
-├── interface/                # 接口层：Koishi 命令与控制台 API
-│   ├── cronService.ts        # 挂载 ctx.oniCron
-│   ├── syncConsole.ts        # 同步运维面板：任务控制 / 最近更改 / 忽略规则
-│   ├── queryCommands.ts      # x / 查wiki
-│   ├── syncCommands.ts       # sync.* 命令 + 贡献者定时任务
-│   ├── updateCommands.ts     # update.* / redirect / relogin
-│   ├── routeRedirect.ts      # 短链路由
-│   └── messageRenderer.ts    # QQ markdown+按钮 / 纯文本 的渲染
-├── sync/                     # 纯执行器：只搬数据，不判断业务
-│   ├── pageSync.ts           # PageSyncer：单页 / 全量
-│   ├── incrementalSync.ts    # 兼容层，转导出 application 层的用例
-│   ├── moduleSync.ts         # ModuleSyncer：模块同步
-│   ├── imgSync.ts            # ImageSyncer：图片同步
-│   └── hooks.ts              # 循环钩子（暂停 / 停止 / 进度 / 日志 / 条目）
-└── utils/
-    ├── tools.ts              # 拼音、时间格式化、标题规范化、站点 URL 规范化等
-    ├── cron.ts               # cron 表达式解析与下次触发时间（纯函数，可单测）
-    ├── renderText.ts         # HTML → 纯文本（纯函数，可单测）
-    ├── async.ts              # sleep + withRetry（全项目统一的重试语义）
-    └── matcher.ts            # 查询打分与模糊匹配（纯函数，可单测）
+├── services/                 # 核心服务层：只处理业务逻辑，绝对不包含 session.send
+│   ├── WikiService.ts        # 封装 Mwn：登录 / 页面读写 / Diff / 图片 / recentchanges
+│   ├── SyncService.ts        # 同步编排：全量 + 增量、任务状态机、运行记录、推送队列
+│   └── DatabaseService.ts    # 表结构 + 所有 CRUD（页面 / 水位 / 变更 / 图片 / 忽略 / 运行）
+├── plugins/                  # 交互插件层：接命令、调服务、发消息
+│   ├── chat.plugin.ts        # x / 查wiki、update.*、redirect、relogin、MessageRenderer
+│   ├── sync.plugin.ts        # sync.* 命令、忽略规则命令、cron、通知发送器装配
+│   └── console.plugin.ts     # 控制台 DataService / RPC 事件 / 短链路由
+└── utils/                    # 纯函数工具
+    ├── format.ts             # 时间、字节数、diff 截断、GitHub 卡片、全量摘要
+    ├── diff.ts               # compare 失败时的行级 diff 兜底（保证 + / - 行）
+    ├── ignore.ts             # 忽略规则值对象、同步三态判定、内置默认规则
+    ├── tools.ts              # 拼音、错误信息、图片标题规范化、文本清洗
+    ├── cron.ts               # cron 表达式解析与下次触发时间
+    ├── renderText.ts         # HTML → 纯文本
+    ├── async.ts              # sleep + withRetry
+    └── matcher.ts            # 查询打分与模糊匹配
 
-tests/                        # 单元测试
+tests/                        # 单元测试（纯函数 + 服务层）
 client/shared/                # 前端共用：rpc 薄封装、时间格式化、抽屉样式
 client/onisync/               # 同步运维前端
 ├── dashboard.vue             # 首页组合：概览 / 任务卡片 / 最近更改
@@ -356,46 +341,66 @@ client/onisync/               # 同步运维前端
 
 ## 🧩 架构与扩展
 
+### 两层架构
+
+```
+plugins/（传话筒：接命令 / 发消息 / 注册路由）
+      ↓ 调用
+services/（只干活：同步编排、Wiki 访问、数据库 CRUD）
+      ↓ 依赖
+utils/（纯函数）
+```
+
+- **服务层**不认识 `Session`，代码里没有 `session.send`。同步成功与否、该不该跳过、水位怎么推进都在这里。
+- **插件层**只做参数解析、权限控制、发消息；需要同步能力时调用 `ctx.oniSync`，需要数据时调用 `ctx.oniDb`。
+- **推送**是唯一例外：`SyncService` 持有队列与限流，但真正发送由 `sync.plugin.ts` 注入的
+  `(channelId, message) => bot.sendMessage(...)` 完成，所以服务层仍然不直接依赖 QQ 适配器。
+
 ### 组合根
 
-[`src/index.ts`](src/index.ts) 是唯一的组合根。它按**依赖顺序**注册一组子插件：
+[`src/index.ts`](src/index.ts) 只做四件事：
 
+1. `new DatabaseService(ctx)` / `new WikiService(ctx, config)` / `new SyncService(ctx, config, db, wiki)`；
+2. `ctx.set("oniDb" / "oniWiki" / "oniSync", service)`；
+3. `ctx.plugin(ChatPlugin, config)`、`ctx.plugin(SyncPlugin, config)`、
+   `ctx.inject(["console", "server"], (ctx) => ctx.plugin(ConsolePlugin, config))`；
+4. `ctx.on("ready", () => { wiki.start(); sync.start(); })` 与控制台入口。
+
+### 如何新增一个插件
+
+1. 在 `src/plugins/` 新建类，构造函数 `(ctx, config)`；
+2. 通过 `ctx.oniDb` / `ctx.oniWiki` / `ctx.oniSync` 取服务，不要自己 new 同步器；
+3. 在 `src/index.ts` 里加一行 `ctx.plugin(MyPlugin, config)`；
+4. 需要配置就在 `src/config.ts` 的对应分组里补字段。
+
+```ts
+// src/plugins/my.plugin.ts
+import { Context } from "koishi";
+import type { Config } from "../config";
+
+export class MyPlugin {
+  constructor(private readonly ctx: Context, private readonly config: Config) {
+    ctx.command("my.cmd <arg:string>", "说明", { authority: 2 })
+      .alias("我的命令")
+      .action(async (_argv, arg) => {
+        return `收到：${arg}`;
+      });
+  }
+}
 ```
-CronService（提供 oniCron 调度器，必须最先）
-  ↓
-DatabaseExtension（声明数据表）
-  ↓
-WikiBotService（提供 wikiBot 服务：登录 + 取正文）
-  ↓
-SyncConsole（提供 syncConsole：四个同步任务 + 最近更改 + 控制台数据源）
-  ↓
-RouteRedirect / SyncCommands / QueryCommands / UpdateCommands
-```
 
-所有子插件共享**同一个配置对象**，因此注册时统一传 `config`；不需要配置的子插件会忽略它。
+> ⚠️ **不要**在插件里重复声明已有配置键。所有键只在 `src/config.ts` 声明一次。
 
-### 分层（整洁架构）与迁移阶段
+### 如何新增同步逻辑
 
-目录按依赖方向分层：`domain` ← `application` ← `infrastructure` / `plugins`。
+`PageSyncer` / `ImageSyncer` / `ModuleSyncer` 已经合并进 `SyncService` 的私有方法
+（`syncOnePage` / `syncOneImage` / `syncOneModule` 及各自的 `syncAll*`）。
+新增一种同步器时：
 
-| 层 | 目录 | 职责 | 允许依赖 |
-| --- | --- | --- | --- |
-| Domain | `src/domain/` | 实体、值对象、业务判定（忽略规则匹配、同步三态判定）、取消令牌 | 无 |
-| Application | `src/application/` | 用例编排（增量同步、全量同步、忽略列表）、任务状态类型 | domain |
-| Infrastructure | `src/infrastructure/` | 仓储实现、wiki 客户端、日志落库与广播、任务状态机 | domain / application |
-| Interface | `src/interface/`、`client/` | Koishi 命令、控制台 API、Vue 组件 | 全部 |
-
-迁移是分阶段的，**不推翻重写**：
-
-- **P0（已完成）** 建立 domain / application / infrastructure；把「是否跳过 / 是否同步」上移到领域层（`decideIgnore` / `classifySyncResult`）；增量同步迁到 `application/sync/incrementalSyncUseCase.ts`，`sync/incrementalSync.ts` 只做转导出。
-- **P1（已完成）** Page / Image / Module 执行器只做执行与上报；`SyncReporter` 端口把日志交给 `SyncRunRecorder`，`ctx.logger` 只留致命错误与启动信息。
-- **P2（已完成）** 忽略列表改为数据库驱动，命令与控制台 API 共用 `IgnoreListUseCase`。
-- **P3（已完成）** `plugins/` → `interface/`；`wikiBotService` → `infrastructure/wiki`；仓储与表定义 → `infrastructure/persistence`；`src/services` 目录已移除。
-- **P4（已完成）** 全量同步收敛成 `FullSyncUseCase`；`SyncConsole` 只剩「装配依赖 + 接运行记录器 + 注册事件」。
-- **P5（已完成）** 前端拆成 `client/onisync/components/*`（任务详情 / diff / 忽略规则）+ 共享 `format` / `rpc` / `types` / 样式。
-- **P6（已完成，后整体回退）** 曾新增 AI 问答与 AI 运营面板；**0.20.0 / 0.21.0 把整条 AI 链路（问答 + 面板 + `ai_chat_logs` + `oniaimemory`）全部移除**，回到不依赖模型的确定性查询。
-
-> 后续可选（未排期）：把 `syncTaskManager` 拆成「领域令牌 + 基础设施调度」两个更小的类。
+- 在 `SyncService.ts` 里加私有 `syncOneXxx()` 与 `listAllXxx()`；
+- 复用 `utils/ignore.ts` 的 `decideIgnore` / `classifySyncResult`；
+- 需要暴露给命令时，加一个 `syncSingleXxx()` 公有包装；
+- 不要把 `session` 传进服务层。
 
 ### 查询数据流（`x` / `查wiki`）
 
@@ -409,56 +414,6 @@ x 电解器
 命中多页：按标题排序后全部列出（QQ 给按钮，其它平台等 15 秒序号，只认提问者本人）
 未命中：提示「按标准名称重查」或「页面可能还没同步，请管理员 update」
 ```
-
-> 整条链路不经过任何模型，结果**确定**：同一个关键词每次给同样的链接与按钮。
-
-### 如何新增一个子插件
-
-1. 新建一个类，用 `static readonly inject` 声明它依赖哪些服务（例如 `["database", "wikiBot"]`）；
-2. 把它加进 `src/index.ts` 的 `SUB_PLUGINS` 数组；
-3. 如果需要配置，在 `src/config.ts` 的**对应分组**里补字段，再用 `Pick` / `extends` 引用。
-
-```ts
-// src/interface/myFeature.ts
-import { Context } from "koishi";
-import type { SiteConfig } from "../config";
-
-export class MyFeature {
-  public static readonly inject = ["database"];
-  constructor(ctx: Context, public config: Pick<SiteConfig, "domain">) {
-    // ...
-  }
-}
-```
-
-```ts
-// src/index.ts —— 只改这一行
-const SUB_PLUGINS = [/* ... */, MyFeature] as const;
-```
-
-> ⚠️ **不要**在子插件里重复声明已有的配置键。所有键只在 `src/config.ts` 声明一次，重复声明会在 `Schema.intersect` 合并时产生"同一字段多份"，且后者静默覆盖前者。
-
-### 如何新增一条命令
-
-在对应子插件的 `registerCommands()` 里链式调用即可：
-
-```ts
-ctx.command("my.cmd <arg:string>", "说明", { authority: 2 })
-  .alias("我的命令")
-  .action(async ({ session }, arg) => {
-    return "回复内容";
-  });
-```
-
-要点：
-
-- `session` 可能是 `undefined`（命令也可能被控制台/程序化调用），发送消息请用 `session?.send(...)`；
-- `.option()` 声明过的选项在 action 里请用解构默认值 `options = {}`，避免 `undefined`；
-- 回复内容用 `return` 即可；需要按平台渲染时用 `MessageRenderer`。
-
-### 如何新增同步逻辑
-
-`src/sync/` 下的三个类都是 `(source, target, deps?)` 的统一构造签名，选项通过 `deps.options` 注入并有默认值。新增一种同步器请沿用该形状，不要引入模块级可变状态。
 
 ## 🧪 测试与开发
 
@@ -489,7 +444,7 @@ yarn test        # tsc 编译到 .test-build/，再用 mocha 跑
 
 ## 🐛 故障排查
 
-**`❌ WikiBotService 初始化失败，两个 Wiki 均无法登录`**
+**`❌ WikiService 初始化失败，两个 Wiki 均无法登录`**
 检查 `ggUsername` / `ggPassword` / `bwikiusername` / `bwikipassword`。默认值 `1` 是占位符。
 可执行 `relogin` 手动重试。注意短时间内反复失败会触发服务端限流，需等待约 5 分钟。
 
@@ -506,12 +461,12 @@ yarn test        # tsc 编译到 .test-build/，再用 mocha 跑
 4. 仍然命中不了但页面确实存在 → 说明它还没同步进来，查日志里的同步结果。
 
 **`sync` / `update` 命令在控制台里「消失」了**
-这些子插件依赖 `wikiBot` / `database` / `console`。若一个必需服务没就绪，整组命令都不会注册。排查：
-1. 控制台日志里是否有 `WikiBotService 初始化失败`；
+这些插件依赖 `oniWiki` / `oniDb` / `console`。若一个必需服务没就绪，整组命令都不会注册。排查：
+1. 控制台日志里是否有 `WikiService 初始化失败`；
 2. 数据库插件是否正常加载。
 
 > 定时任务已内置（`ctx.oniCron`），与 `koishi-plugin-cron` 无关；
-> 若启动日志出现「内置 cron 调度器未就绪」，通常是子插件注册顺序被改动了。
+> 若启动日志出现「内置 cron 调度器未就绪」，通常是 `SyncPlugin` 没有被 `src/index.ts` 加载。
 
 **内存占用偏高**
 - 0.12.0 起已不再加载本地模型，0.20.0 / 0.21.0 又把整条 AI 链路移除，RSS 应回到 100~130 MB；
