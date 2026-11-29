@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type { Mwn } from "mwn";
-import { createReloginAwareProxy } from "../src/infrastructure/wiki/reloginAwareProxy";
+import { createReloginAwareProxy } from "../src/services/WikiService";
 
 /**
  * 假 client：像 mwn 一样**通过 `this` 访问自己的成员**。

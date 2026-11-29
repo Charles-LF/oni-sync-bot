@@ -1,35 +1,55 @@
 import { Context } from "koishi";
 import { resolve } from "path";
 import { Config } from "./config";
-import { CronService } from "./interface/cronService";
-import { WikiBotService } from "./infrastructure/wiki/wikiBotService";
-import { DatabaseExtension } from "./infrastructure/persistence/databaseExtension";
-import { RouteRedirect } from "./interface/routeRedirect";
-import { SyncConsole } from "./interface/syncConsole";
-import { SyncCommands } from "./interface/syncCommands";
-import { QueryCommands } from "./interface/queryCommands";
-import { UpdateCommands } from "./interface/updateCommands";
+import { DatabaseService } from "./services/DatabaseService";
+import { WikiService } from "./services/WikiService";
+import { SyncService } from "./services/SyncService";
+import { ChatPlugin } from "./plugins/chat.plugin";
+import { SyncPlugin } from "./plugins/sync.plugin";
+import { ConsolePlugin } from "./plugins/console.plugin";
 
 export { Config };
 
 export const name = "oni-sync-bot";
 
-/** 子插件注册表：**顺序即依赖顺序**（CronService 提供 oniCron，DatabaseExtension 先声明数据表） */
-const SUB_PLUGINS = [
-  CronService,
-  DatabaseExtension,
-  WikiBotService,
-  SyncConsole,
-  RouteRedirect,
-  SyncCommands,
-  QueryCommands,
-  UpdateCommands,
-] as const;
+export const inject = {
+  database: { required: true },
+};
 
-export function apply(ctx: Context, config: Config) {
-  for (const plugin of SUB_PLUGINS) {
-    ctx.plugin(plugin, config);
+declare module "koishi" {
+  interface Context {
+    oniDb: DatabaseService;
+    oniWiki: WikiService;
+    oniSync: SyncService;
   }
+}
+
+/**
+ * 极简组合根：创建三个服务 -> 挂到 ctx -> 加载三个插件。
+ *
+ * 依赖顺序固定为：数据库 -> Wiki 客户端 -> 同步服务。
+ * 插件只拿 ctx 上的服务，不自己 new 同步器。
+ */
+export function apply(ctx: Context, config: Config) {
+  const db = new DatabaseService(ctx);
+  const wiki = new WikiService(ctx, config);
+  const sync = new SyncService(ctx, config, db, wiki);
+
+  ctx.set("oniDb", db);
+  ctx.set("oniWiki", wiki);
+  ctx.set("oniSync", sync);
+
+  ctx.plugin(ChatPlugin, config);
+  ctx.plugin(SyncPlugin, config);
+
+  ctx.inject(["console", "server"], (ctx) => {
+    ctx.plugin(ConsolePlugin, config);
+  });
+
+  ctx.on("ready", async () => {
+    await wiki.start();
+    await sync.start();
+  });
 
   ctx.inject(["console"], (ctx) => {
     ctx.console.addEntry({

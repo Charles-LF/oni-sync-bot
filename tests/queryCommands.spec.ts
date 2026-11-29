@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { QueryCommands } from "../src/interface/queryCommands";
+import { ChatPlugin } from "../src/plugins/chat.plugin";
 
 /** 假 wiki 页（结构兼容 WikiPages） */
 interface Page {
@@ -19,15 +19,15 @@ const PAGES: Page[] = [
 ];
 
 function createPlugin(pages: Page[] = PAGES) {
-  const plugin = Object.create(QueryCommands.prototype) as any;
+  const plugin = Object.create(ChatPlugin.prototype) as any;
   const sent: Array<{ content?: string; page?: any; keyboard?: any; prefix?: string }> = [];
   const queries: any[] = [];
   let action: any;
   let middleware: any;
 
   const ctx: any = {
-    database: {
-      get: async (_table: string, query: Record<string, any> = {}) => {
+    oniDb: {
+      getPages: async (query: Record<string, any> = {}) => {
         queries.push(query);
         return pages
           .filter((page) =>
@@ -37,14 +37,27 @@ function createPlugin(pages: Page[] = PAGES) {
           )
           .map((page) => ({ ...page }));
       },
+      countPages: async () => pages.length,
+      removeAllPages: async () => 0,
     },
-    command: () => ({
-      alias: () => ({
+    oniSync: {
+      refreshPageCache: async () => ({ count: pages.length }),
+    },
+    oniWiki: {
+      relogin: async () => ({ gg: true, bwiki: true }),
+      createPage: async () => {},
+    },
+    command: (name: string) => {
+      const chain: any = {
+        alias: () => chain,
         action: (fn: any) => {
-          action = fn;
+          // 只捕获 `x` 命令的 action，其余 update/redirect/relogin 不参与本测试
+          if (name.startsWith("x ")) action = fn;
+          return chain;
         },
-      }),
-    }),
+      };
+      return chain;
+    },
     middleware: (cb: any) => {
       middleware = cb;
       return () => {
@@ -152,10 +165,10 @@ describe("interface/queryCommands 查询链路", () => {
   it("页面列表 60 秒内只读一次库，过期后重新读", async () => {
     const { plugin, ctx } = createPlugin();
     const counter = { count: 0 };
-    const original = ctx.database.get;
-    ctx.database.get = async (table: string, query: any = {}) => {
-      if (table === "wikipages" && Object.keys(query).length === 0) counter.count++;
-      return original(table, query);
+    const original = ctx.oniDb.getPages;
+    ctx.oniDb.getPages = async (query: any = {}) => {
+      if (Object.keys(query).length === 0) counter.count++;
+      return original(query);
     };
 
     await plugin.loadPages(ctx);
