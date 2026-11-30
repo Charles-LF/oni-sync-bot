@@ -46,7 +46,7 @@ export interface NotifyConfig {
   notifyBotPlatform?: string;
   /** 卡片「同步记录」按钮跳转的控制台地址；留空用 https://<domain>/ */
   notifyConsoleUrl?: string;
-  /** 每个频道每分钟最多发送多少条主动消息（官方限制 5 条/分钟） */
+  /** 每个频道每分钟最多发送多少条主动消息（官方群推送限制 60 条/分钟） */
   notifyPerMinute?: number;
 }
 
@@ -64,9 +64,9 @@ export const NotifyConfig: Schema<NotifyConfig> = Schema.object({
     .default(""),
   notifyPerMinute: Schema.natural()
     .description(
-      "每个频道每分钟最多发送多少条主动消息。QQ 官方机器人主动消息限制为 5 条/分钟，不要调高",
+      "每个频道每分钟最多发送多少条主动消息。QQ 官方群推送限制为 60 条/分钟；调低更保守，不要超过 60",
     )
-    .default(5)
+    .default(60)
     .min(1)
     .max(60),
 });

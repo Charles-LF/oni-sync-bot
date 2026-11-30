@@ -511,7 +511,7 @@ export class SyncService {
     this.consoleUrl =
       (config.notifyConsoleUrl ?? "").trim() || `${siteUrl(config.domain)}/`;
     // QQ 官方机器人主动消息限制：单频道 5 条/分钟（被动回复才是 60 条/分钟）
-    this.notifyPerMinute = Math.max(1, config.notifyPerMinute ?? 5);
+    this.notifyPerMinute = Math.max(1, config.notifyPerMinute ?? 60);
     this.notifyLimiter = new MinuteRateLimiter(this.notifyPerMinute);
     this.notificationChannels = [
       ...new Set(
@@ -2363,15 +2363,6 @@ export class SyncService {
       sizeDiff: changeItem.sizeDiff,
       comment: changeItem.comment,
       diffText,
-      diffUrl:
-        changeItem.type === "log"
-          ? this.consoleUrl
-          : this.wiki.buildDiffUrl(
-              changeItem.title,
-              changeItem.parentid,
-              changeItem.revid,
-            ),
-      diffLabel: changeItem.type === "log" ? "点击查看同步记录" : undefined,
     });
   }
 

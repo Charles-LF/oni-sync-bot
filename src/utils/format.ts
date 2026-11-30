@@ -99,15 +99,13 @@ export interface PageChangeCardInput {
   comment?: string;
   /** 原始 diff / 新建页面摘要，由 clipDiff 统一截断 */
   diffText: string;
-  diffUrl: string;
-  /** 底部链接文案，日志事件用「同步记录」 */
-  diffLabel?: string;
 }
 
 /**
  * GitHub 风格的“单条页面变动卡片”。
  *
  * 使用数组 join 而不是模板字符串：```diff 围栏里的反引号不会触发转义问题。
+ * 底部不再拼裸链接——对比地址交给 QQ 卡片按钮，避免同一条消息里链接重复出现。
  */
 export function formatPageChangeCard(input: PageChangeCardInput): string {
   const comment = (input.comment ?? "").trim() || "无";
@@ -126,7 +124,6 @@ export function formatPageChangeCard(input: PageChangeCardInput): string {
     "```diff",
     ...diffLines,
     "```",
-    `🔗 ${input.diffLabel ?? "点击查看对比"}：${input.diffUrl}`,
   ];
 
   return lines.join("\n");

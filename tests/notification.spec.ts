@@ -64,7 +64,6 @@ describe("GitHub 风格卡片文本", () => {
       sizeDiff: 12,
       comment: "改耗电",
       diffText: "@@ -1 +1 @@\n-旧内容\n+新内容",
-      diffUrl: "https://example.test/diff",
     });
 
     assert.ok(text.startsWith("🐙 缺氧 BWiki | 页面变动"));
@@ -74,7 +73,10 @@ describe("GitHub 风格卡片文本", () => {
     assert.ok(text.includes("📝 提交摘要：\n改耗电"));
     assert.ok(text.includes("📄 变更详情：\n```diff\n@@ -1 +1 @@"));
     assert.ok(text.includes("\n-旧内容\n+新内容"));
-    assert.ok(text.includes("```\n🔗 点击查看对比：https://example.test/diff"));
+    // 卡片正文不再带裸链接，对比地址只通过底部按钮给出
+    assert.ok(text.trimEnd().endsWith("```"));
+    assert.ok(!text.includes("🔗"));
+    assert.ok(!text.includes("http"));
   });
 
   it("没有摘要时填「无」，负数字节带 - 号", () => {
@@ -85,7 +87,6 @@ describe("GitHub 风格卡片文本", () => {
       sizeDiff: -5,
       comment: "",
       diffText: "-old\n+new",
-      diffUrl: "https://example.test/diff",
     });
 
     assert.ok(text.includes("📝 提交摘要：\n无"));
@@ -157,16 +158,13 @@ describe("SyncService.buildGitHubStyleMessage", () => {
     assert.ok(text.includes("```diff"));
   });
 
-  it("普通编辑使用 unified diff 并附带 MediaWiki 对比链接", async () => {
+  it("普通编辑使用 unified diff，链接只出现在按钮里", async () => {
     const service = createService({ diff: "@@ -1 +1 @@\n-old\n+new" });
     const text = await service.buildGitHubStyleMessage(change());
 
     assert.ok(text.includes("-old\n+new"));
-    assert.ok(
-      text.includes(
-        "https://example.test/index.php?title=%E7%94%B5%E8%A7%A3%E5%99%A8&diff=100&oldid=99",
-      ),
-    );
+    assert.ok(!text.includes("http"), "正文里不应再出现裸链接");
+    assert.ok(!text.includes("🔗"));
   });
 });
 
