@@ -331,6 +331,7 @@ const clientContext = useContext();
 
 .run-log {
   flex: 1;
+  min-height: 0;
   margin-top: 10px;
   overflow: auto;
   font-family: var(--el-font-family-mono, monospace);
@@ -344,6 +345,7 @@ const clientContext = useContext();
 .log-line {
   display: flex;
   gap: 8px;
+  min-width: 0;
   padding: 1px 10px;
   color: var(--el-text-color-regular);
   white-space: pre-wrap;
@@ -368,11 +370,14 @@ const clientContext = useContext();
 }
 
 .log-message {
-  word-break: break-all;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .run-items {
   flex: 1;
+  min-height: 0;
   margin-top: 10px;
   overflow: auto;
   border: 1px solid var(--el-border-color-lighter);

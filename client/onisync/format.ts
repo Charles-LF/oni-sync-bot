@@ -1,5 +1,10 @@
 import { formatShortDateTime } from "../shared/time";
-import type { IgnoreRuleView, SyncRunRow, TaskState } from "./types";
+import type {
+  IgnoreRuleView,
+  SyncRunRow,
+  SyncStatusKind,
+  TaskState,
+} from "./types";
 
 /** 同步运维专用格式化；时间相关的基础函数统一放在 `shared/time.ts` */
 
@@ -25,8 +30,10 @@ export function sizeClass(diff: number): string {
 
 export function stateLabel(state: TaskState): string {
   switch (state) {
-    case "running":
-      return "运行中";
+    case "reconciling":
+      return "比对中";
+    case "syncing":
+      return "同步中";
     case "paused":
       return "已暂停";
     case "stopped":
@@ -53,4 +60,31 @@ export function typeLabel(type: IgnoreRuleView["type"]): string {
   if (type === "page") return "页面";
   if (type === "image") return "图片";
   return "模块";
+}
+
+/** 最近更改的同步状态列 */
+export function syncStatusLabel(status?: SyncStatusKind): string {
+  switch (status) {
+    case "synced":
+      return "已同步";
+    case "pending":
+      return "待重试";
+    case "error":
+      return "已熔断";
+    default:
+      return "未记录";
+  }
+}
+
+export function syncStatusClass(status?: SyncStatusKind): string {
+  switch (status) {
+    case "synced":
+      return "is-synced";
+    case "pending":
+      return "is-pending";
+    case "error":
+      return "is-error";
+    default:
+      return "is-unknown";
+  }
 }

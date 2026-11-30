@@ -44,6 +44,10 @@ export const AccountConfig: Schema<AccountConfig> = Schema.object({
 export interface NotifyConfig {
   notifyGroupIds?: string[];
   notifyBotPlatform?: string;
+  /** 卡片「同步记录」按钮跳转的控制台地址；留空用 https://<domain>/ */
+  notifyConsoleUrl?: string;
+  /** 每个频道每分钟最多发送多少条主动消息（官方限制 5 条/分钟） */
+  notifyPerMinute?: number;
 }
 
 export const NotifyConfig: Schema<NotifyConfig> = Schema.object({
@@ -55,24 +59,40 @@ export const NotifyConfig: Schema<NotifyConfig> = Schema.object({
   notifyBotPlatform: Schema.string()
     .description("推送 bot 的平台标识，默认 qq")
     .default("qq"),
+  notifyConsoleUrl: Schema.string()
+    .description("卡片「同步记录」按钮跳转地址（控制台首页），留空则用短链域名根路径")
+    .default(""),
+  notifyPerMinute: Schema.natural()
+    .description(
+      "每个频道每分钟最多发送多少条主动消息。QQ 官方机器人主动消息限制为 5 条/分钟，不要调高",
+    )
+    .default(5)
+    .min(1)
+    .max(60),
 });
 
 /** 定时任务 */
 export interface ScheduleConfig {
   updateCron?: string;
+  /** 每日兜底扫描（全量元数据比对） */
+  syncFallbackCron?: string;
 }
 
 export const ScheduleConfig: Schema<ScheduleConfig> = Schema.object({
   updateCron: Schema.string()
     .description("页面缓存自动更新 cron 表达式（默认每天凌晨 2 点）")
     .default("0 2 * * *"),
+  syncFallbackCron: Schema.string()
+    .description(
+      "每日兜底扫描 cron（全量元数据比对，补齐停机期间漏掉的更改；默认每天 04:00）",
+    )
+    .default("0 4 * * *"),
 });
 
 /** 增量同步（变更检测） */
 export interface DeltaSyncConfig {
   syncCron: string;
   syncLogLimit: number;
-  syncCheckImages: boolean;
   syncMaxPagesPerRun: number;
   syncMaxImagesPerRun: number;
   syncOverlapSeconds: number;
@@ -83,33 +103,30 @@ export interface DeltaSyncConfig {
 
 export const DeltaSyncConfig: Schema<DeltaSyncConfig> = Schema.object({
   syncCron: Schema.string()
-    .description("增量同步 cron 表达式（默认每小时第 15 分）")
+    .description("增量对账 cron 表达式（默认每小时第 15 分）")
     .default("15 * * * *"),
   syncLogLimit: Schema.natural()
     .description("最近更改记录的保留条数（控制台列表上限）")
     .default(5000)
     .min(200)
     .max(50000),
-  syncCheckImages: Schema.boolean()
-    .description("增量同步时一并比对图片（关闭则只同步页面）")
-    .default(true),
   syncMaxPagesPerRun: Schema.natural()
-    .description("单轮最多同步的页面数，超出部分留到下一轮")
+    .description("单轮最多执行的页面数，剩余条目留给下一轮")
     .default(300)
     .min(1)
     .max(5000),
   syncMaxImagesPerRun: Schema.natural()
-    .description("单轮最多同步的图片数")
+    .description("单轮最多执行的图片数")
     .default(100)
     .min(1)
     .max(2000),
   syncOverlapSeconds: Schema.natural()
-    .description("拉取起始时间向前偏移的秒数，抵消 MediaWiki 写入延迟（默认 10）")
+    .description("recentchanges 查询起点向前偏移的秒数（抵消写入延迟，默认 10）")
     .default(10)
     .max(300),
   syncFallbackHours: Schema.natural()
     .description(
-      "首次运行（还没有水位）时向前回溯的小时数；更早的变更需要「全量同步页面」补齐",
+      "还没有 recentchanges 游标时回看的小时数；更早的差异由每日兜底扫描补齐",
     )
     .default(24)
     .min(1)

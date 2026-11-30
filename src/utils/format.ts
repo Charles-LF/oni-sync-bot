@@ -100,6 +100,8 @@ export interface PageChangeCardInput {
   /** 原始 diff / 新建页面摘要，由 clipDiff 统一截断 */
   diffText: string;
   diffUrl: string;
+  /** 底部链接文案，日志事件用「同步记录」 */
+  diffLabel?: string;
 }
 
 /**
@@ -124,7 +126,7 @@ export function formatPageChangeCard(input: PageChangeCardInput): string {
     "```diff",
     ...diffLines,
     "```",
-    `🔗 点击查看对比：${input.diffUrl}`,
+    `🔗 ${input.diffLabel ?? "点击查看对比"}：${input.diffUrl}`,
   ];
 
   return lines.join("\n");

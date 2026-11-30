@@ -13,11 +13,14 @@ const config = {
 
 const ctx = {
   setTimeout: (_fn: () => void, _ms: number) => () => {},
+  on: () => () => {},
 } as any;
 
 function createSync(ignoreRules: IgnoreRuleSet) {
   const db = {
     loadIgnoreRuleSet: async () => ignoreRules,
+    getSnapshot: async () => undefined,
+    upsertSnapshots: async () => {},
   } as any;
 
   const wiki = {

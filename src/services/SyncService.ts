@@ -4,14 +4,22 @@ import {
   DatabaseService,
   SYNC_CONFIG_KEYS,
   type ChangeItem,
+  type SnapshotStatus,
+  type SnapshotType,
   type SyncLogPage,
   type SyncLogQuery,
   type SyncRunFinish,
   type SyncRunItemRow,
   type SyncRunLogRow,
   type SyncRunRow,
+  type SyncSnapshotRow,
 } from "./DatabaseService";
-import { WikiService, type RecentChangeItem } from "./WikiService";
+import {
+  WikiService,
+  buildSyncSummary,
+  parseRevisionMarker,
+  type RecentChangeItem,
+} from "./WikiService";
 import { sleep } from "../utils/async";
 import {
   classifySyncResult,
@@ -28,22 +36,35 @@ import {
   generatePinyinInfo,
 } from "../utils/tools";
 import {
-  describeFullSync,
   formatPageChangeCard,
   formatWikiTime,
   normalizeChannelId,
+  siteUrl,
 } from "../utils/format";
+import { MinuteRateLimiter } from "../utils/rateLimit";
 
 // ------------------------------------------------------------ 公开类型
 
-export type SyncTaskState = "idle" | "running" | "paused" | "stopped";
-export type SyncTaskId = "delta" | "pages" | "images" | "modules";
+/** idle / reconciling（比对中）/ syncing（同步中）之外，保留暂停与停止 */
+export type SyncTaskState =
+  | "idle"
+  | "reconciling"
+  | "syncing"
+  | "paused"
+  | "stopped";
+
+export type SyncTaskId = "delta" | "fallback" | "full";
+export type SyncScope = "all" | "page" | "image" | "module";
 export type SyncLogLevel = "info" | "warn" | "error";
 
 export interface SyncProgress {
   phase: string;
   current: number;
   total: number;
+  /** 已比对条数（对账阶段） */
+  compared: number;
+  /** 发现差异条数 */
+  diffs: number;
   synced: number;
   skipped: number;
   failed: number;
@@ -76,12 +97,20 @@ export interface SyncPanelSnapshot {
 }
 
 export interface SyncPanelStatus extends SyncPanelSnapshot {
-  nextDeltaAt?: number;
   deltaCron: string;
-  lastSyncTime?: string;
+  fallbackCron: string;
+  nextDeltaAt?: number;
+  nextFallbackAt?: number;
+  lastReconcileAt?: string;
   logCount: number;
-  imageIndexCount: number;
+  snapshotCount: number;
+  pendingCount: number;
+  errorCount: number;
   ignoreCount: number;
+  /** 全局互斥锁是否被占用 */
+  locked: boolean;
+  lockUntil?: number;
+  lockLabel?: string;
 }
 
 export interface SyncRunSummary {
@@ -124,10 +153,42 @@ export interface SyncIgnoreResult {
   rules: import("../utils/ignore").StoredIgnoreRule[];
 }
 
+/** 控制台明细抽屉用：快照行 + 操作结果 */
+export interface SyncSnapshotView {
+  snapshotId: string;
+  title: string;
+  type: SnapshotType;
+  version: string;
+  retryCount: number;
+  status: SnapshotStatus;
+  updatedAt: number;
+}
+
+export interface SnapshotListPayload {
+  status?: "pending" | "error";
+  type?: SnapshotType;
+  offset?: number;
+  limit?: number;
+  keyword?: string;
+}
+
+export interface SnapshotListResult {
+  entries: SyncSnapshotView[];
+  total: number;
+}
+
+export interface SnapshotActionResult {
+  ok: boolean;
+  message: string;
+}
+
 export type ProgressReporter = (patch: Partial<SyncProgress>) => void;
+export type SyncPhaseSetter = (phase: "reconciling" | "syncing") => void;
 export type SyncRunner = (
   token: RunToken,
   report: ProgressReporter,
+  setPhase: SyncPhaseSetter,
+  recorder: SyncReporter,
 ) => Promise<SyncRunSummary>;
 
 export interface SyncItemEvent {
@@ -143,41 +204,10 @@ export interface SyncReporter {
   item?(item: SyncItemEvent): void;
 }
 
-export interface SyncLoopProgress {
-  phase: string;
-  current: number;
-  total: number;
-  title?: string;
-  synced: number;
-  skipped: number;
-  failed: number;
-}
-
-export interface SyncLoopHooks extends SyncReporter {
-  checkpoint?: () => Promise<void>;
-  onProgress?: (info: SyncLoopProgress) => void;
-}
-
-export interface SyncLoopResult {
-  total: number;
-  synced: number;
-  skipped: number;
-  failed: number;
-}
-
 export interface SyncResult extends SyncResultLike {
   success: boolean;
   reason?: string;
   detail?: string;
-}
-
-export interface IncrementalSyncResult extends SyncRunSummary {
-  from: string;
-  to: string;
-  changes: number;
-  pages: number;
-  images: number;
-  imagesSynced: number;
 }
 
 export interface SyncLogEvent {
@@ -189,9 +219,20 @@ export interface SyncLogEvent {
   seq: number;
 }
 
-/** 只负责“把一段文本发到某个频道”，由插件层注入 */
+/** QQ 卡片底部的按钮 */
+export interface NotificationAction {
+  label: string;
+  url: string;
+}
+
+export interface NotificationPayload {
+  text: string;
+  actions: NotificationAction[];
+}
+
+/** 只负责“把一段文本 + 按钮发到某个频道”，由插件层注入 */
 export interface NotificationSender {
-  (channelId: string, message: string): Promise<unknown>;
+  (channelId: string, payload: NotificationPayload): Promise<unknown>;
 }
 
 /** 平台没有可用 bot 时抛这个错误：不重试，等下一轮 */
@@ -199,6 +240,14 @@ export class NotificationUnavailableError extends Error {
   constructor(message = "没有可用的通知 bot") {
     super(message);
     this.name = "NotificationUnavailableError";
+  }
+}
+
+/** 全局互斥锁被占用（非异常情况，按“稍后再试”处理） */
+export class SyncBusyError extends Error {
+  constructor(message = "当前已有同步任务在执行") {
+    super(message);
+    this.name = "SyncBusyError";
   }
 }
 
@@ -211,18 +260,35 @@ const DEFAULT_IGNORED_PAGES = new Set([
   "首页",
   "Main Page",
 ]);
-const INTERVAL_SUCCESS = 500;
-const INTERVAL_FAILED = 1000;
-/** 全量图片上传更容易触发目标站限流，沿用旧的慢速间隔 */
-const IMAGE_INTERVAL_SUCCESS = 3000;
-const IMAGE_INTERVAL_FAILED = 5000;
 const PROGRESS_NOTIFY_DELAY = 400;
 const MODULE_NAMESPACE = 828;
+const FILE_NAMESPACE = 6;
 const NEW_PAGE_PREVIEW_LENGTH = 500;
 
-/** 推送限流：每条消息之后固定等待 1.5 秒 */
+/** 单条失败达到该次数即熔断（转 error，不再自动重试） */
+const MAX_RETRY = 3;
+
+/** 全局锁最长持有 1 小时；超时视为上次进程异常退出，强制回收 */
+const LOCK_TTL_MS = 60 * 60 * 1000;
+
+/** 写 BWiki 的随机间隔（毫秒）：串行 + 抖动，避免触发目标站风控 */
+const WRITE_DELAY: Record<SnapshotType, [number, number]> = {
+  page: [400, 1200],
+  image: [1500, 3500],
+  module: [400, 1200],
+};
+
+/** 对账时每批处理的标题数 */
+const META_BATCH = 50;
+
+/** recentchanges 查询窗口：有游标时只回看这么多，无游标时回看 fallbackHours */
+const RC_OVERLAP_MS = 10 * 60 * 1000;
+
+/** 推送队列上限，超出的丢弃最早的 */
+const NOTIFY_QUEUE_MAX = 100;
+/** 每条消息之后的限流间隔 */
 const NOTIFY_INTERVAL_MS = 1500;
-/** 触发 API 异常后的退避时间 */
+/** 失败退避 */
 const NOTIFY_RETRY_DELAY_MS = 5000;
 /** 最多重试 3 次 */
 const NOTIFY_MAX_RETRIES = 3;
@@ -230,26 +296,20 @@ const NOTIFY_MAX_RETRIES = 3;
 const TASK_META: SyncTaskMeta[] = [
   {
     id: "delta",
-    label: "增量同步",
-    description: "按水位同步新编辑与图片，由代码按 cron 自动运行",
+    label: "增量对账",
+    description: "每小时拉取 recentchanges，与本地快照比对后入队",
     controllable: false,
   },
   {
-    id: "pages",
-    label: "全量同步页面",
-    description: "遍历原站主命名空间全部页面写入 bwiki",
-    controllable: true,
+    id: "fallback",
+    label: "每日兜底扫描",
+    description: "凌晨全量比对元数据，补齐停机期间漏掉的更改",
+    controllable: false,
   },
   {
-    id: "images",
-    label: "全量同步图片",
-    description: "遍历原站全部文件，SHA1 不一致才转存",
-    controllable: true,
-  },
-  {
-    id: "modules",
-    label: "全量同步模块",
-    description: "遍历 Module 命名空间全部页面写入 bwiki",
+    id: "full",
+    label: "手动全量对账",
+    description: "扫描原站全部元数据，把差异重新入队（不清空快照）",
     controllable: true,
   },
 ];
@@ -266,15 +326,26 @@ interface TaskRuntime extends SyncTaskMeta {
   stopping: boolean;
 }
 
-interface RecentChangeMeta {
-  user: string;
-  timestamp: string;
-  comment: string;
-  pageid: number;
-  type: "edit" | "new";
+/** 一条待同步候选（来自 recentchanges 或强制命令） */
+interface Candidate {
+  type: SnapshotType;
+  title: string;
+  version: string;
+  user?: string;
+  timestamp?: string;
+  comment?: string;
+  sizeDiff?: number;
+  pageid?: number;
 }
 
-/** 协作式取消令牌：只在分片边界检查 */
+interface ExecResult {
+  success: boolean;
+  reason?: string;
+  detail?: string;
+  /** 成功时源站的新版本（revid / sha1），写回快照 */
+  version?: string;
+}
+
 class RunToken {
   private stopped = false;
   private pausedFlag = false;
@@ -330,11 +401,25 @@ function emptyProgress(): SyncProgress {
     phase: "空闲",
     current: 0,
     total: 0,
+    compared: 0,
+    diffs: 0,
     synced: 0,
     skipped: 0,
     failed: 0,
     message: "",
   };
+}
+
+function typeOfNamespace(ns: number | undefined): SnapshotType | undefined {
+  if (ns === MODULE_NAMESPACE) return "module";
+  if (ns === FILE_NAMESPACE) return "image";
+  if (ns === 0 || ns === undefined) return "page";
+  return undefined;
+}
+
+function randomDelay(type: SnapshotType): number {
+  const [min, max] = WRITE_DELAY[type];
+  return min + Math.floor(Math.random() * (max - min + 1));
 }
 
 /** 一次运行的记录器：日志/条目落库 + 实时广播 */
@@ -375,9 +460,11 @@ class RunRecorder implements SyncReporter {
 // ------------------------------------------------------------ 服务
 
 /**
- * 同步编排服务。
+ * 同步编排服务（快照对账引擎）。
  *
- * 负责：全量/增量同步、任务状态机、运行记录、最近更改推送队列。
+ * 正确性来源是 `sync_snapshot`：本地记录每个页面 / 图片 / 模块**已同步到哪个源站版本**。
+ * 时间水位只作为 recentchanges 的查询起点，漏掉的部分由每日兜底对账补齐。
+ *
  * 不接收命令、不碰 session；推送只依赖插件注入的 `NotificationSender`。
  */
 export class SyncService {
@@ -388,17 +475,30 @@ export class SyncService {
   private logSink?: (event: SyncLogEvent) => void;
   private statusCache: {
     logCount?: number;
-    imageIndexCount?: number;
+    snapshotCount?: number;
+    pendingCount?: number;
+    errorCount?: number;
     ignoreCount?: number;
   } = {};
   private readonly latestRunIds = new Map<SyncTaskId, string>();
+
   private readonly deltaCron: string;
-  private nextDeltaAt?: number;
+  private readonly fallbackCron: string;
   private nextDeltaProvider?: () => number | undefined;
+  private nextFallbackProvider?: () => number | undefined;
+
+  /** 全局互斥锁：任何向 BWiki 写入的流程都必须持有它 */
+  private lockUntil = 0;
+  private lockLabel = "";
+  private disposed = false;
 
   private notificationSender?: NotificationSender;
   private readonly notificationChannels: string[];
-  private notificationChain: Promise<void> = Promise.resolve();
+  private readonly consoleUrl: string;
+  private readonly notifyPerMinute: number;
+  private readonly notifyLimiter: MinuteRateLimiter;
+  private notificationQueue: ChangeItem[] = [];
+  private notificationDrain?: Promise<void>;
 
   constructor(
     private readonly ctx: Context,
@@ -407,11 +507,19 @@ export class SyncService {
     private readonly wiki: WikiService,
   ) {
     this.deltaCron = config.syncCron || "15 * * * *";
-    this.notificationChannels = [...new Set(
-      (config.notifyGroupIds ?? [])
-        .map((id) => normalizeChannelId(String(id)))
-        .filter(Boolean),
-    )];
+    this.fallbackCron = config.syncFallbackCron || "0 4 * * *";
+    this.consoleUrl =
+      (config.notifyConsoleUrl ?? "").trim() || `${siteUrl(config.domain)}/`;
+    // QQ 官方机器人主动消息限制：单频道 5 条/分钟（被动回复才是 60 条/分钟）
+    this.notifyPerMinute = Math.max(1, config.notifyPerMinute ?? 5);
+    this.notifyLimiter = new MinuteRateLimiter(this.notifyPerMinute);
+    this.notificationChannels = [
+      ...new Set(
+        (config.notifyGroupIds ?? [])
+          .map((id) => normalizeChannelId(String(id)))
+          .filter(Boolean),
+      ),
+    ];
 
     for (const meta of TASK_META) {
       this.runtimes.set(meta.id, {
@@ -421,14 +529,58 @@ export class SyncService {
         stopping: false,
       });
     }
+
+    // HMR / 插件重载时上下文会被销毁：立即中止进行中的任务，
+    // 否则任务继续跑、后续 publish 新建定时器会抛 "cannot create effect on inactive context"
+    ctx.on("dispose", () => this.dispose());
+  }
+
+  /** 释放：中止任务、取消定时器、断开 UI 回调 */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    logger.debug("[同步] 插件上下文已释放，停止进行中的任务");
+    for (const runtime of this.runtimes.values()) runtime.token?.abort();
+    if (this.notifyTimer) {
+      try {
+        this.notifyTimer();
+      } catch {
+        // disposer 重复调用无副作用
+      }
+      this.notifyTimer = undefined;
+    }
+    this.statusListener = undefined;
+    this.logSink = undefined;
+    this.notificationSender = undefined;
   }
 
   async start(): Promise<void> {
     await this.db.loadConfig();
     await this.db.closeDanglingRuns();
     await this.seedIgnoreDefaults();
+    await this.purgeLegacyModuleSnapshots();
     await this.refreshStats();
     this.publish(true);
+
+    // 快照为空 → 首次基线；上次完整对账没跑完（中途重启）也会重新补齐
+    const empty = await this.db.isSnapshotEmpty();
+    const neverReconciled = this.db.getLastReconcileAt() === undefined;
+    if (empty || neverReconciled) {
+      logger.info(
+        "本地快照为空或上次全量对账未完成，5 秒后执行对账（只比对元数据）",
+      );
+      try {
+        this.ctx.setTimeout(() => {
+          void this.startFallback("baseline").then((result) => {
+            if (!result.ok) {
+              logger.warn(`[对账] 首次基线未能启动：${result.message}`);
+            }
+          });
+        }, 5000);
+      } catch (error) {
+        logger.warn(`[对账] 无法安排首次基线（上下文已失活）：${getErrorMessage(error)}`);
+      }
+    }
   }
 
   private async seedIgnoreDefaults(): Promise<void> {
@@ -439,6 +591,25 @@ export class SyncService {
       }
     } catch (error) {
       logger.warn(`[忽略规则] 补种内置规则失败：${getErrorMessage(error)}`);
+    }
+  }
+
+  /**
+   * 模块改为「只手动同步」的一次性迁移：清掉自动对账年代留下的模块快照，
+   * 否则它们会一直挂在「待同步」里（自动队列已不再消费模块）。
+   */
+  private async purgeLegacyModuleSnapshots(): Promise<void> {
+    if (this.db.getConfig(SYNC_CONFIG_KEYS.moduleManualOnly) === "1") return;
+    try {
+      const removed = await this.db.purgeModuleSnapshots();
+      await this.db.setConfig(SYNC_CONFIG_KEYS.moduleManualOnly, "1");
+      if (removed > 0) {
+        logger.info(
+          `[快照] 模块已改为手动同步，清理 ${removed} 条旧的模块快照`,
+        );
+      }
+    } catch (error) {
+      logger.warn(`[快照] 清理旧模块快照失败：${getErrorMessage(error)}`);
     }
   }
 
@@ -456,13 +627,12 @@ export class SyncService {
     this.notificationSender = sender;
   }
 
-  setNextDeltaAt(at?: number): void {
-    this.nextDeltaAt = at;
-  }
-
-  /** 控制台/命令读取状态时实时向 cron 调度器取下一次触发时间 */
   setNextDeltaProvider(provider: () => number | undefined): void {
     this.nextDeltaProvider = provider;
+  }
+
+  setNextFallbackProvider(provider: () => number | undefined): void {
+    this.nextFallbackProvider = provider;
   }
 
   get taskMeta(): SyncTaskMeta[] {
@@ -473,16 +643,25 @@ export class SyncService {
 
   status(): SyncPanelStatus {
     const snapshot = this.snapshot();
-    const lastSync = this.db.getLastSyncTime();
+    const lastReconcile = this.db.getLastReconcileAt();
 
     const status: SyncPanelStatus = {
       ...snapshot,
       deltaCron: this.deltaCron,
-      nextDeltaAt: this.nextDeltaProvider?.() ?? this.nextDeltaAt,
-      lastSyncTime: lastSync ? new Date(lastSync).toISOString() : undefined,
+      fallbackCron: this.fallbackCron,
+      nextDeltaAt: this.nextDeltaProvider?.(),
+      nextFallbackAt: this.nextFallbackProvider?.(),
+      lastReconcileAt: lastReconcile
+        ? new Date(lastReconcile).toISOString()
+        : undefined,
       logCount: this.statusCache.logCount ?? 0,
-      imageIndexCount: this.statusCache.imageIndexCount ?? 0,
+      snapshotCount: this.statusCache.snapshotCount ?? 0,
+      pendingCount: this.statusCache.pendingCount ?? 0,
+      errorCount: this.statusCache.errorCount ?? 0,
       ignoreCount: this.statusCache.ignoreCount ?? 0,
+      locked: this.isLocked,
+      lockUntil: this.lockUntil > Date.now() ? this.lockUntil : undefined,
+      lockLabel: this.lockLabel || undefined,
     };
 
     for (const task of status.tasks) {
@@ -519,7 +698,11 @@ export class SyncService {
 
   private get activeId(): SyncTaskId | undefined {
     for (const runtime of this.runtimes.values()) {
-      if (runtime.state === "running" || runtime.state === "paused") {
+      if (
+        runtime.state === "reconciling" ||
+        runtime.state === "syncing" ||
+        runtime.state === "paused"
+      ) {
         return runtime.id;
       }
     }
@@ -527,6 +710,8 @@ export class SyncService {
   }
 
   private publish(force = true): void {
+    if (this.disposed) return;
+
     if (force) {
       if (this.notifyTimer) {
         this.notifyTimer();
@@ -538,22 +723,98 @@ export class SyncService {
     }
 
     if (this.notifyTimer) return;
-    this.notifyTimer = this.ctx.setTimeout(() => {
+    try {
+      this.notifyTimer = this.ctx.setTimeout(() => {
+        this.notifyTimer = undefined;
+        this.version++;
+        this.statusListener?.(this.status());
+      }, PROGRESS_NOTIFY_DELAY);
+    } catch (error) {
+      // 上下文已失活（HMR / 插件卸载）时不再安排节流推送
       this.notifyTimer = undefined;
-      this.version++;
-      this.statusListener?.(this.status());
-    }, PROGRESS_NOTIFY_DELAY);
+      logger.debug(`[同步] 节流推送创建失败：${getErrorMessage(error)}`);
+    }
   }
 
   private async refreshStats(): Promise<void> {
     try {
       const page = await this.db.listChanges({ limit: 1 });
       this.statusCache.logCount = page.totalAll;
-      this.statusCache.imageIndexCount = await this.db.countImages();
+      const stats = await this.db.snapshotStats();
+      this.statusCache.snapshotCount = stats.total;
+      this.statusCache.pendingCount = stats.pending;
+      this.statusCache.errorCount = stats.error;
       this.statusCache.ignoreCount = (await this.db.listIgnoreRules()).length;
     } catch (error) {
       logger.debug(`刷新同步统计失败：${getErrorMessage(error)}`);
     }
+  }
+
+  /**
+   * 对账 / 队列执行时增量维护快照计数，让控制台在扫描过程中就能看到
+   * 「本地快照 / 待同步 / 已熔断」实时变化，而不必等任务结束再全表统计。
+   */
+  private trackSnapshotTransition(
+    prev: SyncSnapshotRow | undefined,
+    next: SyncSnapshotRow,
+  ): void {
+    const cache = this.statusCache;
+    if (!prev) cache.snapshotCount = (cache.snapshotCount ?? 0) + 1;
+
+    const from = prev?.sync_status;
+    const to = next.sync_status;
+    if (from === to) return;
+
+    if (from === "pending") {
+      cache.pendingCount = Math.max(0, (cache.pendingCount ?? 0) - 1);
+    } else if (from === "error") {
+      cache.errorCount = Math.max(0, (cache.errorCount ?? 0) - 1);
+    }
+
+    if (to === "pending") {
+      cache.pendingCount = (cache.pendingCount ?? 0) + 1;
+    } else if (to === "error") {
+      cache.errorCount = (cache.errorCount ?? 0) + 1;
+    }
+  }
+
+  // ------------------------------------------------------------ 全局锁
+
+  private get isLocked(): boolean {
+    return this.lockUntil > Date.now();
+  }
+
+  /**
+   * 全局互斥锁：`try...finally` 保证释放；超过 1 小时视为进程异常退出并强制回收。
+   */
+  private async withSyncLock<T>(label: string, fn: () => Promise<T>): Promise<T> {
+    const now = Date.now();
+    if (this.isLocked) {
+      throw new SyncBusyError(
+        `「${this.lockLabel || "同步任务"}」正在运行，请稍后再试`,
+      );
+    }
+    if (this.lockUntil > 0 && this.lockUntil <= now) {
+      logger.warn(
+        `[同步锁] 「${this.lockLabel}」超过 1 小时未释放，判定为进程异常，强制回收`,
+      );
+    }
+
+    this.lockUntil = now + LOCK_TTL_MS;
+    this.lockLabel = label;
+    this.publish(true);
+    try {
+      return await fn();
+    } finally {
+      this.lockUntil = 0;
+      this.lockLabel = "";
+      this.publish(true);
+    }
+  }
+
+  /** 写操作之间的随机停顿（串行 + 抖动，测试可覆盖） */
+  protected pauseBetweenWrites(type: SnapshotType): Promise<void> {
+    return sleep(randomDelay(type));
   }
 
   // ------------------------------------------------------------ 控制
@@ -562,14 +823,17 @@ export class SyncService {
     const { taskId, action } = payload;
 
     if (action === "start") {
-      if (taskId === "delta") {
+      if (taskId !== "full") {
         return {
           ok: false,
-          message: "增量同步由代码自动调度，不支持手动启动",
+          message:
+            taskId === "delta"
+              ? "增量对账由代码自动调度，不支持手动启动"
+              : "兜底扫描由代码自动调度，不支持手动启动",
           status: this.snapshot(),
         };
       }
-      return this.startFullTask(taskId);
+      return this.startReconcile("all", "console", true);
     }
 
     const result =
@@ -581,91 +845,33 @@ export class SyncService {
     return { ...result, status: this.snapshot() };
   }
 
-  /** 增量同步：cron 与 `sync.incrementalUpdate` 命令共用 */
+  /** 增量对账：cron 与 `sync.incrementalUpdate` 命令共用 */
   async startDelta(trigger: string): Promise<ControlResult> {
-    const ready = await this.ensureReady();
-    if (!ready.ok) {
-      return { ok: false, message: ready.message, status: this.snapshot() };
-    }
-
-    const ignoreRules = await this.db.loadIgnoreRuleSet();
-    const result = await this.startTask(
-      "delta",
-      trigger,
-      async (token, report) => {
-        const recorder = await this.createRecorder("delta", trigger);
-        try {
-          const summary = await this.runIncremental(
-            token,
-            report,
-            recorder,
-            ignoreRules,
-          );
-          await recorder.finish({
-            state: "completed",
-            message: summary.message,
-            total: summary.pages + summary.images,
-            synced: summary.synced,
-            skipped: summary.skipped,
-            failed: summary.failed,
-          });
-          await this.saveLastResult("delta", summary.message);
-          return summary;
-        } catch (error) {
-          await recorder.finish({
-            state: runStateOf(error),
-            message: getErrorMessage(error),
-          });
-          throw error;
-        }
-      },
+    return this.startTask("delta", trigger, (token, report, setPhase, recorder) =>
+      this.runDelta(token, report, setPhase, recorder),
     );
-
-    return { ...result, status: this.snapshot() };
   }
 
-  /** 全量页面 / 图片 / 模块：可在面板上开始、暂停、停止 */
-  private async startFullTask(
-    taskId: Exclude<SyncTaskId, "delta">,
-  ): Promise<ControlResult> {
-    const ready = await this.ensureReady();
-    if (!ready.ok) {
-      return { ok: false, message: ready.message, status: this.snapshot() };
-    }
-
-    const ignoreRules = await this.db.loadIgnoreRuleSet();
-    const result = await this.startTask(
-      taskId,
-      "console",
-      async (token, report) => {
-        const recorder = await this.createRecorder(taskId, "console");
-        const hooks = this.createHooks(token, report, taskId, recorder);
-
-        try {
-          const stats = await this.runFullSync(taskId, hooks, ignoreRules);
-          const message = describeFullSync(taskId, stats);
-          await recorder.finish({
-            state: "completed",
-            message,
-            total: stats.total,
-            synced: stats.synced,
-            skipped: stats.skipped,
-            failed: stats.failed,
-          });
-          await this.saveLastResult(taskId, message);
-          return { ...stats, message };
-        } catch (error) {
-          await recorder.finish({
-            state: runStateOf(error),
-            message: getErrorMessage(error),
-          });
-          throw error;
-        }
-      },
-      true,
+  /** 每日兜底 / 首次基线：全量元数据比对 */
+  async startFallback(trigger: string): Promise<ControlResult> {
+    return this.startTask("fallback", trigger, (token, report, setPhase, recorder) =>
+      this.runReconcile("all", token, report, setPhase, trigger, recorder),
     );
+  }
 
-    return { ...result, status: this.snapshot() };
+  /** 手动全量对账（命令与控制台共用） */
+  async startReconcile(
+    scope: SyncScope,
+    trigger = "command",
+    manual = false,
+  ): Promise<ControlResult> {
+    return this.startTask(
+      "full",
+      trigger,
+      (token, report, setPhase, recorder) =>
+        this.runReconcile(scope, token, report, setPhase, trigger, recorder),
+      manual,
+    );
   }
 
   private async startTask(
@@ -685,9 +891,18 @@ export class SyncService {
         status: this.snapshot(),
       };
     }
-
+    if (this.isLocked) {
+      return {
+        ok: false,
+        message: `「${this.lockLabel}」正在运行，请稍后再试`,
+        status: this.snapshot(),
+      };
+    }
     if (runtime.state === "paused") return this.resume(id);
-    if (runtime.state === "running") {
+    if (
+      runtime.state === "reconciling" ||
+      runtime.state === "syncing"
+    ) {
       return {
         ok: false,
         message: `${runtime.label}已在运行`,
@@ -695,33 +910,32 @@ export class SyncService {
       };
     }
 
-    let yielded = "";
     const active = this.activeId;
     if (active && active !== id) {
       const busy = this.runtimes.get(active)!;
       if (!busy.controllable) {
         return {
           ok: false,
-          message: `「${busy.label}」正在运行（优先级最高），请稍后再试`,
+          message: `「${busy.label}」正在运行，请稍后再试`,
           status: this.snapshot(),
         };
       }
       busy.token?.pause();
       busy.state = "paused";
       busy.progress.message = `因启动「${runtime.label}」而自动暂停，可稍后继续`;
-      yielded = busy.label;
       this.log(busy.id, "info", `「${busy.label}」让路给「${runtime.label}」`);
+    }
+
+    const ready = await this.ensureReady();
+    if (!ready.ok) {
+      return { ok: false, message: ready.message, status: this.snapshot() };
     }
 
     const token = new RunToken();
     runtime.token = token;
-    runtime.state = "running";
+    runtime.state = "reconciling";
     runtime.stopping = false;
-    runtime.progress = {
-      ...emptyProgress(),
-      phase: "准备",
-      message: "任务已启动",
-    };
+    runtime.progress = { ...emptyProgress(), phase: "准备", message: "任务已启动" };
     runtime.startedAt = Date.now();
     runtime.finishedAt = undefined;
     runtime.lastError = undefined;
@@ -732,9 +946,7 @@ export class SyncService {
     void this.executeTask(runtime, token, runner);
     return {
       ok: true,
-      message: yielded
-        ? `已暂停「${yielded}」，开始${runtime.label}`
-        : `${runtime.label}已启动`,
+      message: `${runtime.label}已启动`,
       status: this.snapshot(),
     };
   }
@@ -744,9 +956,18 @@ export class SyncService {
     token: RunToken,
     runner: SyncRunner,
   ): Promise<void> {
+    const recorder = await this.createRecorder(runtime.id, runtime.lastTrigger ?? "");
     try {
-      const summary = await runner(token, (patch) =>
-        this.reportProgress(runtime, patch),
+      const summary = await this.withSyncLock(runtime.label, () =>
+        runner(
+          token,
+          (patch) => this.reportProgress(runtime, patch),
+          (phase) => {
+            runtime.state = phase;
+            this.publish(true);
+          },
+          recorder,
+        ),
       );
       runtime.lastSummary = summary.message;
       runtime.progress = {
@@ -756,6 +977,15 @@ export class SyncService {
       };
       runtime.state = "idle";
       this.log(runtime.id, "info", `「${runtime.label}」完成：${summary.message}`);
+      await recorder.finish({
+        state: "completed",
+        message: summary.message,
+        total: runtime.progress.total,
+        synced: summary.synced,
+        skipped: summary.skipped,
+        failed: summary.failed,
+      });
+      await this.saveLastResult(runtime.id, summary.message);
     } catch (error) {
       if (error instanceof SyncAbortedError) {
         runtime.state = "stopped";
@@ -771,10 +1001,18 @@ export class SyncService {
           "warn",
           `「${runtime.label}」已停止（已处理 ${current}/${total || "?"}）`,
         );
+        await recorder.finish({
+          state: "stopped",
+          message: runtime.progress.message,
+        });
       } else {
         runtime.state = "idle";
         runtime.lastError = getErrorMessage(error);
         this.log(runtime.id, "error", `「${runtime.label}」失败：${runtime.lastError}`);
+        await recorder.finish({
+          state: "failed",
+          message: runtime.lastError,
+        });
       }
     } finally {
       runtime.stopping = false;
@@ -788,7 +1026,7 @@ export class SyncService {
   private pause(id: SyncTaskId): ControlResult {
     const runtime = this.checkControllable(id, "暂停");
     if ("message" in runtime) return runtime;
-    if (runtime.state !== "running") {
+    if (runtime.state !== "reconciling" && runtime.state !== "syncing") {
       return {
         ok: false,
         message:
@@ -815,7 +1053,7 @@ export class SyncService {
       };
     }
     runtime.token?.resume();
-    runtime.state = "running";
+    runtime.state = "syncing";
     runtime.progress.message = "已继续";
     this.publish(true);
     this.log(runtime.id, "info", `「${runtime.label}」已继续`);
@@ -825,7 +1063,7 @@ export class SyncService {
   private stop(id: SyncTaskId): ControlResult {
     const runtime = this.checkControllable(id, "停止");
     if ("message" in runtime) return runtime;
-    if (runtime.state !== "running" && runtime.state !== "paused") {
+    if (runtime.state !== "reconciling" && runtime.state !== "syncing" && runtime.state !== "paused") {
       return {
         ok: false,
         message: "当前没有运行中的任务",
@@ -910,7 +1148,6 @@ export class SyncService {
     seq: number,
   ): Promise<void> {
     const at = Date.now();
-    // 先广播再落库：网页端不必等 IO，且顺序与调用顺序一致
     this.logSink?.({ runId, taskId, level, message, at, seq });
     try {
       await this.db.appendRunLogs(runId, [{ seq, level, message, at }]);
@@ -971,895 +1208,696 @@ export class SyncService {
     }
   }
 
-  private createHooks(
+  // ------------------------------------------------------------ 增量对账
+
+  private async runDelta(
     token: RunToken,
     report: ProgressReporter,
-    taskId: SyncTaskId,
-    recorder?: RunRecorder,
-  ): SyncLoopHooks {
-    const phaseByTask: Record<SyncTaskId, string> = {
-      delta: "增量同步",
-      pages: "同步页面",
-      images: "同步图片",
-      modules: "同步模块",
-    };
-
-    return {
-      checkpoint: () => token.checkpoint(),
-      onProgress: (info) => {
-        report({
-          phase: info.phase || phaseByTask[taskId],
-          current: info.current,
-          total: info.total,
-          synced: info.synced,
-          skipped: info.skipped,
-          failed: info.failed,
-          message: info.title ? `正在处理 ${info.title}` : "准备中…",
-        });
-      },
-      log: (level, message) => recorder?.log(level, message),
-      item: (item) => recorder?.item(item),
-    };
-  }
-
-  // ------------------------------------------------------------ 增量同步
-
-  private async runIncremental(
-    token: RunToken,
-    report: ProgressReporter,
-    recorder: RunRecorder,
-    ignoreRules: IgnoreRuleSet,
-  ): Promise<IncrementalSyncResult> {
-    const startedAt = Date.now();
+    setPhase: SyncPhaseSetter,
+    recorder: SyncReporter,
+  ): Promise<SyncRunSummary> {
+    setPhase("reconciling");
+    // 以数据库为准初始化计数，随后按批次增量维护（扫描过程中面板也能看到变化）
+    await this.refreshStats();
+    this.publish(true);
     const now = new Date();
-    const fallbackHours = Math.max(1, this.config.syncFallbackHours ?? 24);
-    const overlapMs = Math.max(0, this.config.syncOverlapSeconds ?? 10) * 1000;
-    const maxPagesPerRun = Math.max(1, this.config.syncMaxPagesPerRun ?? 300);
-    const maxImagesPerRun = Math.max(1, this.config.syncMaxImagesPerRun ?? 100);
-    const checkImages = this.config.syncCheckImages ?? true;
-    const maxLogRecords = this.config.syncLogLimit ?? 5000;
-
-    const say = (level: SyncLogLevel, message: string) => {
-      recorder.log(level, message);
-      logger.debug(message);
-    };
-
-    const lastSync = this.db.getLastSyncTime();
-    const fallbackFrom = now.getTime() - fallbackHours * 3600_000;
-
-    if (lastSync === undefined) {
-      say(
-        "warn",
-        `[增量更新] 没有同步水位，本轮只回溯 ${fallbackHours} 小时（更早的变更请用「全量同步页面」补齐）`,
-      );
-    }
-
-    let windowStart =
-      lastSync !== undefined && lastSync <= now.getTime()
-        ? lastSync - overlapMs
-        : fallbackFrom;
-
-    const newestStored = await this.db.getNewestChangeTime();
-    if (newestStored !== undefined && newestStored + overlapMs < windowStart) {
-      const probeEnd = new Date(windowStart + overlapMs);
-      const missed = await this.wiki.hasChangesBetween(
-        new Date(newestStored + 1000),
-        probeEnd,
-      );
-      if (missed) {
-        say(
-          "warn",
-          `[增量更新] ⚠️ 水位 ${new Date(windowStart + overlapMs).toISOString()} 超前于已入库的最新记录 ` +
-            `${new Date(newestStored).toISOString()}，空隙中存在未同步变更，本轮窗口回退补齐`,
-        );
-        windowStart = newestStored - overlapMs;
-      }
-    }
-
-    const effectiveFrom = new Date(windowStart);
-    say(
-      "info",
-      `[增量更新] ⏰ 同步区间 ${effectiveFrom.toISOString()} → ${now.toISOString()}` +
-        `（${lastSync === undefined ? "首次运行" : `水位 ${new Date(lastSync).toISOString()}`}）`,
-    );
+    const cursor = this.db.getRecentChangesCursor();
+    const since =
+      cursor !== undefined && cursor <= now.getTime()
+        ? cursor - RC_OVERLAP_MS
+        : now.getTime() - Math.max(1, this.config.syncFallbackHours ?? 24) * 3600_000;
 
     report({
-      phase: "拉取变更",
-      current: 0,
-      total: 0,
-      synced: 0,
-      skipped: 0,
-      failed: 0,
-      message: "正在拉取最近更改…",
+      phase: "拉取最近更改",
+      compared: 0,
+      diffs: 0,
+      message: `窗口 ${new Date(since).toISOString()} → ${now.toISOString()}`,
     });
 
-    const titles = new Map<string, RecentChangeMeta>();
-    const fresh: ChangeItem[] = [];
+    const candidates = new Map<string, Candidate>();
+    const logEvents: Array<{ kind: "delete" | "move"; title: string; ns: number }> = [];
+    const records: ChangeItem[] = [];
     let changes = 0;
 
     for await (const batch of this.wiki.iterateRecentChanges(
-      effectiveFrom.toISOString(),
+      new Date(since).toISOString(),
       now.toISOString(),
     )) {
       await token.checkpoint();
-      const records: ChangeItem[] = [];
 
       for (const item of batch) {
         const title = item.title?.trim();
         if (!title) continue;
-        if (item.ns !== undefined && item.ns !== 0) continue;
-        if (!item.rcid || !item.revid) continue;
-        if (
-          decideIgnore(ignoreRules, "page", title, DEFAULT_IGNORED_PAGES.has(title))
-            .ignored
-        ) {
+        const type = typeOfNamespace(item.ns);
+        if (!type) continue;
+        // 模块只支持手动同步：不拉记录、不入队、不推送，避免误灌 8000+ 模块
+        if (type === "module") continue;
+
+        if (item.type === "log") {
+          const logtype = (item.logtype ?? "").toLowerCase();
+          const action = (item.logaction ?? "").toLowerCase();
+          if (logtype === "delete" || action === "delete") {
+            logEvents.push({ kind: "delete", title, ns: item.ns ?? 0 });
+          } else if (logtype === "move" || action === "move") {
+            logEvents.push({ kind: "move", title, ns: item.ns ?? 0 });
+          } else {
+            continue;
+          }
+          records.push(toChangeRecord(item, type, logtype || action));
           continue;
         }
 
+        if (!item.revid) continue;
         changes++;
-        const type: "edit" | "new" = item.type === "new" ? "new" : "edit";
-        records.push({
-          id: String(item.rcid),
-          title,
-          user: item.user || "未知",
-          timestamp: item.timestamp || new Date().toISOString(),
-          comment: item.comment || "",
-          sizeDiff: (item.newlen ?? 0) - (item.oldlen ?? 0),
-          revid: String(item.revid),
-          parentid: String(item.parentid ?? item.old_revid ?? ""),
-          ns: item.ns ?? 0,
-          type,
-          pageid: item.pageid ?? 0,
-        });
+        records.push(toChangeRecord(item, type, item.type ?? "edit"));
 
-        if (!titles.has(title)) {
-          titles.set(title, {
-            user: item.user || "未知",
-            timestamp: item.timestamp || "",
-            comment: item.comment || "",
-            pageid: item.pageid ?? 0,
+        const snapshotId = DatabaseService.snapshotIdOf(type, title);
+        // 同标题只保留最新一次修订（时间正序，后出现的覆盖前面的）
+        candidates.set(snapshotId, {
+          type,
+          title,
+          version: String(item.revid),
+          user: item.user,
+          timestamp: item.timestamp,
+          comment: item.comment,
+          sizeDiff: (item.newlen ?? 0) - (item.oldlen ?? 0),
+          pageid: item.pageid,
+        });
+      }
+
+      report({
+        phase: "拉取最近更改",
+        compared: candidates.size,
+        message: `已拉取 ${changes} 条编辑 / ${logEvents.length} 条日志`,
+      });
+    }
+
+    // 删除 / 移动：立即在 BWiki 上处理（串行 + 抖动）
+    for (const event of logEvents) {
+      await token.checkpoint();
+      const type = typeOfNamespace(event.ns) ?? "page";
+      candidates.delete(DatabaseService.snapshotIdOf(type, event.title));
+      if (event.kind === "delete") {
+        recorder.log?.("info", `[日志事件] 源站删除 ${type}/${event.title}`);
+        await this.handleDelete(type, event.title);
+      } else {
+        recorder.log?.("info", `[日志事件] 源站移动 ${type}/${event.title}`);
+        const moved = await this.handleMove(type, event.title);
+        if (moved) {
+          candidates.set(DatabaseService.snapshotIdOf(type, moved), {
             type,
+            title: moved,
+            version: await this.wiki.getLatestRevision(moved),
+            comment: "页面移动后重新同步",
           });
         }
       }
+      await this.pauseBetweenWrites(type === "image" ? "image" : "page");
+    }
+    // 与本地快照比对：只有版本不同且未熔断的才入队
+    const snapshots = await this.db.getSnapshots([...candidates.keys()]);
+    const pending: SyncSnapshotRow[] = [];
+    let skippedByCircuit = 0;
 
-      if (records.length > 0) {
-        fresh.push(...(await this.db.saveChanges(records)));
+    for (const [snapshotId, candidate] of candidates) {
+      const prev = snapshots.get(snapshotId);
+      if (prev?.sync_status === "error" && prev.retry_count >= MAX_RETRY) {
+        skippedByCircuit++;
+        continue;
       }
+      if (
+        prev?.sync_status === "synced" &&
+        prev.last_synced_version === candidate.version
+      ) {
+        continue;
+      }
+      pending.push({
+        snapshotId,
+        title: candidate.title,
+        type: candidate.type,
+        last_synced_version:
+          candidate.version || prev?.last_synced_version || "",
+        retry_count: prev?.retry_count ?? 0,
+        sync_status: "pending",
+        updatedAt: Date.now(),
+      });
+    }
+
+    await this.db.upsertSnapshots(pending);
+    for (const row of pending) {
+      this.trackSnapshotTransition(snapshots.get(row.snapshotId), row);
+    }
+    await this.db.setRecentChangesCursor(now.getTime());
+
+    if (records.length > 0) {
+      const fresh = await this.db.saveChanges(records);
+      if (fresh.length > 0) await this.db.trimChanges(this.config.syncLogLimit ?? 5000);
+      this.enqueueNotifications(fresh);
+    }
+
+    report({
+      phase: "对账完成",
+      compared: candidates.size,
+      diffs: pending.length,
+      message:
+        `变更 ${changes} 条，待同步 ${pending.length} 条` +
+        (skippedByCircuit > 0 ? `，熔断跳过 ${skippedByCircuit} 条` : ""),
+    });
+
+    const drain = await this.drainQueue(token, report, setPhase, recorder);
+    await this.refreshStats();
+    await this.publish(true);
+
+    const message =
+      `变更 ${changes} 条 / 待同步 ${pending.length} 条；` +
+      `成功 ${drain.synced}、跳过 ${drain.skipped}、失败 ${drain.failed}`;
+    return { ...drain, message };
+  }
+
+  // ------------------------------------------------------------ 全量对账
+
+  private async runReconcile(
+    scope: SyncScope,
+    token: RunToken,
+    report: ProgressReporter,
+    setPhase: SyncPhaseSetter,
+    trigger: string,
+    recorder: SyncReporter,
+  ): Promise<SyncRunSummary> {
+    setPhase("reconciling");
+    await this.refreshStats();
+    this.publish(true);
+    const compared = { value: 0 };
+    const diffs = { value: 0 };
+
+    const bump = (next: { compared: number; diffs: number }, phase: string) => {
+      compared.value = next.compared;
+      diffs.value = next.diffs;
       report({
-        phase: "拉取变更",
-        current: changes,
-        total: 0,
-        message: `已拉取 ${changes} 条变更（新增 ${fresh.length} 条记录）`,
+        phase,
+        compared: next.compared,
+        diffs: next.diffs,
+        message: `已比对 ${next.compared} 条，发现差异 ${next.diffs} 条`,
       });
+    };
+
+    if (scope === "all" || scope === "page") {
+      await this.reconcilePages("page", 0, token, (next) =>
+        bump(next, "对账：页面"),
+      );
+    }
+    if (scope === "all" || scope === "image") {
+      await this.reconcileImages(token, (next) => bump(next, "对账：图片"));
+    }
+    // 模块只支持手动同步：`all` 不包含模块，只有显式 `sync.reconcile module` 才比对
+    if (scope === "module") {
+      await this.reconcilePages("module", MODULE_NAMESPACE, token, (next) =>
+        bump(next, "对账：模块"),
+      );
     }
 
-    if (fresh.length > 0) {
-      await this.db.trimChanges(maxLogRecords);
-      // 最近更改队列有更新：按 GitHub 风格逐条推送（后台串行队列，不阻塞同步）
-      void this.processNotificationQueue(
-        [...fresh].sort((a, b) => b.timestamp.localeCompare(a.timestamp)),
-      ).catch((error) => {
-        logger.error(`[通知] 处理推送队列失败：${getErrorMessage(error)}`);
-      });
+    // 只有全量对账跑完才算“基线完成”；单类型手动对账不改变这个标记
+    if (scope === "all") {
+      await this.db.setLastReconcileAt();
     }
 
-    say(
-      "info",
-      `[增量更新] 📥 拉取完成：${changes} 条变更 / ${titles.size} 个页面（新入库 ${fresh.length} 条）`,
-    );
+    report({
+      phase: "对账完成",
+      compared: compared.value,
+      diffs: diffs.value,
+      message: `已比对 ${compared.value} 条，发现差异 ${diffs.value} 条`,
+    });
 
-    if (changes === 0) {
-      const newest = await this.wiki.getNewestChange();
-      if (newest?.timestamp && Date.parse(newest.timestamp) > windowStart) {
-        say(
-          "warn",
-          `[增量更新] ⚠️ 本轮窗口内 0 条变更，但源站最新变更「${newest.title}」在 ` +
-            `${newest.timestamp}（晚于窗口起点），该变更被命名空间/类型过滤排除了`,
-        );
-      } else {
-        say(
-          "info",
-          `[增量更新] 本轮窗口内没有新变更` +
-            (newest ? `（源站最新：${newest.timestamp}「${newest.title}」）` : ""),
-        );
+    const drain = await this.drainQueue(token, report, setPhase, recorder);
+    await this.refreshStats();
+    await this.publish(true);
+
+    const prefix = trigger === "baseline" ? "首次基线" : "对账";
+    const message =
+      `${prefix}：比对 ${compared.value} 条，差异 ${diffs.value} 条；` +
+      `成功 ${drain.synced}、跳过 ${drain.skipped}、失败 ${drain.failed}`;
+    return { ...drain, message };
+  }
+
+  /**
+   * 页面 / 模块对账：流式拉取源站元数据，按批查询目标站元数据并比对。
+   *
+   * 只读元数据（pageid / lastrevid / 最新编辑摘要），**不读正文**；
+   * 内存中最多同时保留一个批次的标题。
+   */
+  private async reconcilePages(
+    type: "page" | "module",
+    namespace: number,
+    token: RunToken,
+    onProgress: (stats: { compared: number; diffs: number }) => void,
+  ): Promise<void> {
+    let compared = 0;
+    let diffs = 0;
+
+    for await (const batch of this.wiki.iteratePagesWithInfo(
+      "source",
+      namespace,
+      META_BATCH,
+    )) {
+      await token.checkpoint();
+
+      const ids = batch.map((page) =>
+        DatabaseService.snapshotIdOf(type, page.title),
+      );
+      const [targetMeta, existing] = await Promise.all([
+        this.wiki.getTargetPagesMeta(batch.map((page) => page.title)),
+        this.db.getSnapshots(ids),
+      ]);
+
+      const rows: SyncSnapshotRow[] = [];
+      for (const src of batch) {
+        compared++;
+        const snapshotId = DatabaseService.snapshotIdOf(type, src.title);
+        const prev = existing.get(snapshotId);
+
+        // 已熔断的条目不再被自动对账改写，等人工处理
+        if (prev?.sync_status === "error" && prev.retry_count >= MAX_RETRY) {
+          continue;
+        }
+
+        const target = targetMeta.get(src.title);
+        let status: SnapshotStatus;
+        if (!target || target.missing) {
+          status = "pending";
+        } else {
+          const marker = parseRevisionMarker(target.comment);
+          if (marker) {
+            status = marker === src.revid ? "synced" : "pending";
+          } else {
+            // 历史页面（旧版本同步，没有 rev 标记）：无法可靠比对，
+            // 信任一次并把当前 revid 记为基线，避免首次升级重灌整站。
+            status = "synced";
+          }
+        }
+
+        if (status === "pending") diffs++;
+        rows.push({
+          snapshotId,
+          title: src.title,
+          type,
+          last_synced_version: src.revid,
+          retry_count: prev?.retry_count ?? 0,
+          sync_status: status,
+          updatedAt: Date.now(),
+        });
       }
+
+      await this.db.upsertSnapshots(rows);
+      for (const row of rows) {
+        this.trackSnapshotTransition(existing.get(row.snapshotId), row);
+      }
+      onProgress({ compared, diffs });
+      this.publish(false);
     }
 
-    // ---------------------------------------------------------- 同步页面
-    const allTitles = [...titles.keys()];
-    const pageTitles = allTitles.slice(0, maxPagesPerRun);
-    const truncated = pageTitles.length < allTitles.length;
+    onProgress({ compared, diffs });
+  }
+
+  /** 图片对账：sha1 可直接比对，精确判断是否一致 */
+  private async reconcileImages(
+    token: RunToken,
+    onProgress: (stats: { compared: number; diffs: number }) => void,
+  ): Promise<void> {
+    let compared = 0;
+    let diffs = 0;
+
+    for await (const batch of this.wiki.iterateImagesWithSha1(META_BATCH)) {
+      await token.checkpoint();
+
+      const ids = batch.map((image) =>
+        DatabaseService.snapshotIdOf("image", image.title),
+      );
+      const [targetMeta, existing] = await Promise.all([
+        this.wiki.getTargetImagesSha1(batch.map((image) => image.title)),
+        this.db.getSnapshots(ids),
+      ]);
+
+      const rows: SyncSnapshotRow[] = [];
+      for (const src of batch) {
+        compared++;
+        const snapshotId = DatabaseService.snapshotIdOf("image", src.title);
+        const prev = existing.get(snapshotId);
+
+        if (prev?.sync_status === "error" && prev.retry_count >= MAX_RETRY) {
+          continue;
+        }
+
+        const target = targetMeta.get(src.title);
+        const status: SnapshotStatus =
+          !target || target.missing || target.sha1 !== src.sha1
+            ? "pending"
+            : "synced";
+
+        if (status === "pending") diffs++;
+        rows.push({
+          snapshotId,
+          title: src.title,
+          type: "image",
+          last_synced_version: src.sha1,
+          retry_count: prev?.retry_count ?? 0,
+          sync_status: status,
+          updatedAt: Date.now(),
+        });
+      }
+
+      await this.db.upsertSnapshots(rows);
+      for (const row of rows) {
+        this.trackSnapshotTransition(existing.get(row.snapshotId), row);
+      }
+      onProgress({ compared, diffs });
+      this.publish(false);
+    }
+
+    onProgress({ compared, diffs });
+  }
+
+  // ------------------------------------------------------------ 队列执行
+
+  /**
+   * 执行待同步队列：`page → image` 串行，每条之间随机停顿。
+   *
+   * 模块不在自动队列里（只支持手动同步），失败累计到 `MAX_RETRY` 后转 error（熔断）。
+   */
+  private async drainQueue(
+    token: RunToken,
+    report: ProgressReporter,
+    setPhase: SyncPhaseSetter,
+    recorder: SyncReporter,
+  ): Promise<{ synced: number; skipped: number; failed: number }> {
+    setPhase("syncing");
+
+    const limits = {
+      page: Math.max(1, this.config.syncMaxPagesPerRun ?? 300),
+      image: Math.max(1, this.config.syncMaxImagesPerRun ?? 100),
+    };
+    const rows = await this.db.listPendingSnapshots(limits);
+    const ignoreRules = await this.db.loadIgnoreRuleSet();
+
+    report({
+      phase: "同步队列",
+      current: 0,
+      total: rows.length,
+      message: rows.length ? `准备同步 ${rows.length} 条` : "队列为空",
+    });
+
     let synced = 0;
     let skipped = 0;
     let failed = 0;
 
-    report({
-      phase: "同步页面",
-      current: 0,
-      total: pageTitles.length,
-      synced,
-      skipped,
-      failed,
-      message: pageTitles.length
-        ? `准备同步 ${pageTitles.length} 个页面`
-        : "本轮没有页面需要同步",
-    });
-
-    for (let i = 0; i < pageTitles.length; i++) {
+    for (let i = 0; i < rows.length; i++) {
       await token.checkpoint();
-      const title = pageTitles[i];
-      const meta = titles.get(title);
+      const row = rows[i];
 
       const ignore = decideIgnore(
         ignoreRules,
-        "page",
-        title,
-        DEFAULT_IGNORED_PAGES.has(title),
+        row.type,
+        row.title,
+        row.type === "page" && DEFAULT_IGNORED_PAGES.has(row.title),
       );
+
+      let result: ExecResult;
       if (ignore.ignored) {
-        skipped++;
-        this.reportItem(recorder, title, {
-          success: true,
-          reason: "ignored",
-          detail: ignore.message,
-        });
+        result = { success: true, reason: "ignored", detail: ignore.message };
       } else {
         try {
-          await this.db.ensurePage(meta?.pageid ?? 0, title);
-          const result = await this.syncOnePage(title, DEFAULT_USER, ignoreRules);
-          const outcome = this.reportItem(recorder, title, result);
-          if (outcome.action === "synced") {
-            synced++;
-          } else if (outcome.action === "skipped") {
-            skipped++;
-          } else {
-            failed++;
-          }
-          if (outcome.action !== "failed" && meta?.user && meta.user !== "未知") {
-            await this.db.updateContributor(title, meta.user, meta.timestamp);
-          }
+          result = await this.executeSnapshot(row);
         } catch (error) {
-          failed++;
-          this.reportItem(recorder, title, {
-            success: false,
-            reason: getErrorMessage(error),
-          });
+          result = { success: false, reason: getErrorMessage(error) };
         }
       }
 
+      const outcome = this.reportItem(recorder, `${row.type}/${row.title}`, result);
+      await this.applySnapshotResult(row, result, outcome);
+
+      if (outcome.action === "synced") synced++;
+      else if (outcome.action === "skipped") skipped++;
+      else failed++;
+
       report({
-        phase: "同步页面",
+        phase: "同步队列",
         current: i + 1,
-        total: pageTitles.length,
+        total: rows.length,
         synced,
         skipped,
         failed,
-        message: `${i + 1}/${pageTitles.length} · ${title}`,
+        message: `${i + 1}/${rows.length} · ${row.type}/${row.title}`,
       });
-      await sleep(failed > 0 ? INTERVAL_FAILED : INTERVAL_SUCCESS);
+
+      await this.pauseBetweenWrites(row.type);
     }
 
-    if (truncated) {
-      say(
-        "warn",
-        `[增量更新] 本轮只处理了 ${pageTitles.length}/${allTitles.length} 个页面（受 maxPagesPerRun 限制），剩余下一轮继续`,
-      );
-    }
-
-    // ---------------------------------------------------------- 图片
-    let images = 0;
-    let imagesSynced = 0;
-    if (checkImages) {
-      await token.checkpoint();
-      report({
-        phase: "检查图片",
-        current: 0,
-        total: 0,
-        synced,
-        skipped,
-        failed,
-        message: "正在比对图片指纹…",
-      });
-      const imageResult = await this.runImagePass(
-        token,
-        report,
-        recorder,
-        ignoreRules,
-        { maxImagesPerRun },
-      );
-      images = imageResult.checked;
-      imagesSynced = imageResult.synced;
-      synced += imageResult.synced;
-      skipped += imageResult.skipped;
-      failed += imageResult.failed;
-    }
-
-    // ---------------------------------------------------------- 水位 / 收尾
-    await token.checkpoint();
-
-    let watermark = now.getTime();
-    let truncatedNote = "";
-    if (truncated) {
-      const lastTitle = pageTitles[pageTitles.length - 1];
-      const cursor = Date.parse(titles.get(lastTitle)?.timestamp ?? "");
-      if (Number.isFinite(cursor)) {
-        watermark = cursor;
-        truncatedNote = `；剩余 ${allTitles.length - pageTitles.length} 个页面待下一轮`;
-      }
-    }
-    await this.db.setLastSyncTime(watermark);
-
-    const duration = ((Date.now() - startedAt) / 1000).toFixed(1);
-    const message =
-      `变更 ${changes} 条 / 页面 ${pageTitles.length} 个 / 图片 ${images} 张；` +
-      `同步 ${synced}、跳过 ${skipped}、失败 ${failed}，耗时 ${duration}s${truncatedNote}`;
-    await this.db.setConfig(`${SYNC_CONFIG_KEYS.lastResultPrefix}delta`, message);
-    say("info", `[增量更新] ✅ ${message}`);
-
-    return {
-      synced,
-      skipped,
-      failed,
-      message,
-      from: effectiveFrom.toISOString(),
-      to: new Date(watermark).toISOString(),
-      changes,
-      pages: pageTitles.length,
-      images,
-      imagesSynced,
-    };
+    return { synced, skipped, failed };
   }
 
-  // ------------------------------------------------------------ 全量同步
-
-  private async runFullSync(
-    taskId: Exclude<SyncTaskId, "delta">,
-    hooks: SyncLoopHooks,
-    ignoreRules: IgnoreRuleSet,
-  ): Promise<SyncLoopResult> {
-    if (taskId === "pages") return this.syncAllPages(hooks, ignoreRules);
-    if (taskId === "images") return this.syncAllImages(hooks, ignoreRules);
-    return this.syncAllModules(hooks, ignoreRules);
+  /** 执行一条快照对应的同步动作（不更新快照） */
+  private async executeSnapshot(row: SyncSnapshotRow): Promise<ExecResult> {
+    if (row.type === "image") return this.syncImage(row.title);
+    if (row.type === "module") return this.syncModule(row.title);
+    return this.syncPage(row.title);
   }
 
-  private async syncAllPages(
-    hooks: SyncLoopHooks,
-    ignoreRules: IgnoreRuleSet,
-  ): Promise<SyncLoopResult> {
-    const emit = (info: Partial<SyncLoopProgress>) =>
-      hooks.onProgress?.({
-        phase: "同步页面",
-        current: 0,
-        total: 0,
-        synced: 0,
-        skipped: 0,
-        failed: 0,
-        ...info,
-      });
+  private async syncPage(title: string, user = DEFAULT_USER): Promise<ExecResult> {
+    const [source, target] = await Promise.all([
+      this.wiki.getPageContentWithRevision("source", title),
+      this.wiki.getPageContentWithRevision("target", title),
+    ]);
 
-    emit({ phase: "列举页面" });
-    hooks.log?.("info", "[全量页面] 📥 开始获取原站所有页面（命名空间 0）");
-    const pages = await this.wiki.listAllPages(0);
-    const total = pages.length;
-    hooks.log?.("info", `[全量页面] 📊 原站总计 ${total} 个页面`);
-
-    if (total === 0) return { total: 0, synced: 0, skipped: 0, failed: 0 };
-
-    let successCount = 0;
-    let failCount = 0;
-    let skipCount = 0;
-    const failedPages: string[] = [];
-
-    for (let index = 0; index < total; index++) {
-      await hooks.checkpoint?.();
-      const title = pages[index].title;
-      const outcome = this.reportItem(
-        hooks,
-        title,
-        await this.syncOnePage(title, DEFAULT_USER, ignoreRules),
-      );
-
-      if (outcome.action === "failed") {
-        failCount++;
-        failedPages.push(title);
-        await sleep(INTERVAL_FAILED);
-      } else {
-        successCount++;
-        if (outcome.action === "skipped") skipCount++;
-        await sleep(INTERVAL_SUCCESS);
-      }
-
-      emit({
-        current: index + 1,
-        total,
-        title,
-        synced: successCount - skipCount,
-        skipped: skipCount,
-        failed: failCount,
-      });
+    if (!source.revid && !source.content) {
+      // 源站已删除：标记为已处理，避免进入重试 / 熔断循环
+      return { success: true, reason: "source_missing", detail: "源站页面不存在" };
     }
 
-    const stillFailed: string[] = [];
-    if (failedPages.length > 0) {
-      hooks.log?.("warn", `[全量页面] 🔄 开始重试 ${failedPages.length} 个失败页面`);
-      for (const title of failedPages) {
-        await hooks.checkpoint?.();
-        const outcome = this.reportItem(
-          hooks,
-          title,
-          await this.syncOnePage(title, DEFAULT_USER, ignoreRules),
-          "🔁 重试",
-        );
-        if (outcome.action === "failed") {
-          stillFailed.push(title);
-          await sleep(INTERVAL_FAILED);
-          continue;
-        }
-        successCount++;
-        failCount--;
-        if (outcome.action === "skipped") skipCount++;
-        await sleep(INTERVAL_SUCCESS);
-      }
+    if (source.content && source.content === target.content) {
+      return { success: true, reason: "no_change", version: source.revid };
     }
 
-    hooks.log?.(
-      "info",
-      `[全量页面] 🎯 结束：总计 ${total}，成功 ${successCount}（含跳过 ${skipCount}），失败 ${stillFailed.length}`,
+    await this.wiki.savePage(
+      "target",
+      title,
+      source.content,
+      buildSyncSummary(user, source.revid),
     );
-    if (stillFailed.length > 0) {
-      hooks.log?.(
-        "warn",
-        `❌ 重试后仍失败：${stillFailed.slice(0, 20).join("、")}` +
-          (stillFailed.length > 20 ? ` 等 ${stillFailed.length} 个` : ""),
-      );
-    }
-
-    return {
-      total,
-      synced: successCount - skipCount,
-      skipped: skipCount,
-      failed: stillFailed.length,
-    };
+    return { success: true, reason: "synced", version: source.revid };
   }
 
-  private async syncAllImages(
-    hooks: SyncLoopHooks,
-    ignoreRules: IgnoreRuleSet,
-  ): Promise<SyncLoopResult> {
-    const emit = (info: Partial<SyncLoopProgress>) =>
-      hooks.onProgress?.({
-        phase: "同步图片",
-        current: 0,
-        total: 0,
-        synced: 0,
-        skipped: 0,
-        failed: 0,
-        ...info,
-      });
+  private async syncModule(title: string, user = DEFAULT_USER): Promise<ExecResult> {
+    const targetTitle = /^Dev:/i.test(title)
+      ? `Module:Dev/${title.replace(/^Dev:/i, "")}`
+      : title;
 
-    emit({ phase: "列举图片" });
-    hooks.log?.("info", "[全量图片] 📥 开始获取原站所有图片");
-    const images = await this.wiki.listAllImages();
-    const titles = [...images.keys()];
-    const total = titles.length;
-    hooks.log?.("info", `[全量图片] 📊 原站总计 ${total} 张图片`);
+    const [source, target] = await Promise.all([
+      this.wiki.getPageContentWithRevision("source", title),
+      this.wiki.getPageContentWithRevision("target", targetTitle),
+    ]);
 
-    if (total === 0) return { total: 0, synced: 0, skipped: 0, failed: 0 };
-
-    let successCount = 0;
-    let failCount = 0;
-    let skipCount = 0;
-    const failedImages: string[] = [];
-
-    for (let index = 0; index < total; index++) {
-      await hooks.checkpoint?.();
-      const fileName = titles[index];
-      const outcome = this.reportItem(
-        hooks,
-        stripImagePrefix(fileName),
-        await this.syncOneImage(fileName, ignoreRules),
-      );
-
-      if (outcome.action === "failed") {
-        failCount++;
-        failedImages.push(fileName);
-        await sleep(IMAGE_INTERVAL_FAILED);
-      } else {
-        successCount++;
-        if (outcome.action === "skipped") skipCount++;
-        await sleep(IMAGE_INTERVAL_SUCCESS);
-      }
-
-      emit({
-        current: index + 1,
-        total,
-        title: stripImagePrefix(fileName),
-        synced: successCount - skipCount,
-        skipped: skipCount,
-        failed: failCount,
-      });
+    if (!source.revid && !source.content) {
+      return { success: true, reason: "source_missing", detail: "源站模块不存在" };
+    }
+    if (source.content && source.content === target.content) {
+      return { success: true, reason: "no_change", version: source.revid };
     }
 
-    const stillFailed: string[] = [];
-    if (failedImages.length > 0) {
-      hooks.log?.("warn", `[全量图片] 🔄 开始重试 ${failedImages.length} 张失败图片`);
-      for (const fileName of failedImages) {
-        await hooks.checkpoint?.();
-        const outcome = this.reportItem(
-          hooks,
-          stripImagePrefix(fileName),
-          await this.syncOneImage(fileName, ignoreRules),
-          "🔁 重试",
-        );
-        if (outcome.action === "failed") {
-          stillFailed.push(fileName);
-          await sleep(IMAGE_INTERVAL_FAILED);
-          continue;
-        }
-        successCount++;
-        failCount--;
-        if (outcome.action === "skipped") skipCount++;
-        await sleep(IMAGE_INTERVAL_SUCCESS);
-      }
-    }
-
-    hooks.log?.(
-      "info",
-      `[全量图片] 🎯 结束：总计 ${total}，成功 ${successCount}（含跳过 ${skipCount}），失败 ${stillFailed.length}`,
+    await this.wiki.savePage(
+      "target",
+      targetTitle,
+      source.content,
+      buildSyncSummary(user, source.revid),
     );
-    return {
-      total,
-      synced: successCount - skipCount,
-      skipped: skipCount,
-      failed: stillFailed.length,
-    };
+    return { success: true, reason: "synced", version: source.revid };
   }
 
-  private async syncAllModules(
-    hooks: SyncLoopHooks,
-    ignoreRules: IgnoreRuleSet,
-  ): Promise<SyncLoopResult> {
-    const emit = (info: Partial<SyncLoopProgress>) =>
-      hooks.onProgress?.({
-        phase: "同步模块",
-        current: 0,
-        total: 0,
-        synced: 0,
-        skipped: 0,
-        failed: 0,
-        ...info,
-      });
+  private async syncImage(fileName: string): Promise<ExecResult> {
+    const bareName = stripImagePrefix(fileName);
+    const source = await this.wiki.getImageInfo("source", bareName);
+    if (!source) {
+      // 源站已删除：没有可同步的内容，收敛为“已处理”，避免无限重试
+      return { success: true, reason: "source_missing", detail: "源站已不存在该文件" };
+    }
 
-    emit({ phase: "列举模块" });
-    hooks.log?.("info", `[全量模块] 📥 开始获取原站所有模块（命名空间 ${MODULE_NAMESPACE}）`);
-    const modules = await this.wiki.listAllPages(MODULE_NAMESPACE);
-    const total = modules.length;
-    hooks.log?.("info", `[全量模块] 📊 原站总计 ${total} 个模块`);
+    const target = await this.wiki.getImageInfo("target", bareName);
+    if (target && target.sha1 === source.sha1) {
+      return { success: true, reason: "no_change", version: source.sha1 };
+    }
 
-    if (total === 0) return { total: 0, synced: 0, skipped: 0, failed: 0 };
+    const buffer = await this.wiki.downloadImage(source.url);
+    await this.wiki.uploadImage(bareName, buffer, source.mime);
+    await this.wiki.deleteOldImageVersions(bareName);
+    return { success: true, reason: "synced", version: source.sha1 };
+  }
 
-    let successCount = 0;
-    let failCount = 0;
-    let skipCount = 0;
-    const failedModules: string[] = [];
+  /**
+   * 把一次执行结果写回本地快照（插入或更新都走 upsert，保证手工操作也落库）：
+   * - 成功 / 跳过：写回源站版本，`retry_count` 归零，`sync_status = synced`
+   * - 失败：`retry_count + 1` 并保持 `pending`（回到队列等下一轮重试），
+   *   累计到 `MAX_RETRY` 转 `error` 熔断
+   */
+  private async persistSnapshotOutcome(
+    base: { snapshotId: string; title: string; type: SnapshotType },
+    prev: SyncSnapshotRow | undefined,
+    result: ExecResult,
+    outcome: SyncItemOutcome,
+  ): Promise<void> {
+    const updatedAt = Date.now();
 
-    for (let index = 0; index < total; index++) {
-      await hooks.checkpoint?.();
-      const title = modules[index].title;
-      const outcome = this.reportItem(
-        hooks,
-        title,
-        await this.syncOneModule(title, DEFAULT_USER, ignoreRules),
+    if (outcome.action === "synced" || outcome.action === "skipped") {
+      const next: SyncSnapshotRow = {
+        snapshotId: base.snapshotId,
+        title: base.title,
+        type: base.type,
+        last_synced_version: result.version || prev?.last_synced_version || "",
+        retry_count: 0,
+        sync_status: "synced",
+        updatedAt,
+      };
+      await this.db.upsertSnapshots([next]);
+      this.trackSnapshotTransition(prev, next);
+      return;
+    }
+
+    const retry = (prev?.retry_count ?? 0) + 1;
+    const status: SnapshotStatus = retry >= MAX_RETRY ? "error" : "pending";
+    const next: SyncSnapshotRow = {
+      snapshotId: base.snapshotId,
+      title: base.title,
+      type: base.type,
+      last_synced_version: prev?.last_synced_version ?? "",
+      retry_count: retry,
+      sync_status: status,
+      updatedAt,
+    };
+    await this.db.upsertSnapshots([next]);
+    this.trackSnapshotTransition(prev, next);
+
+    if (status === "error") {
+      logger.error(
+        `[同步熔断] ${base.type}/${base.title} 连续失败 ${retry} 次，已暂停自动重试：${outcome.message}`,
       );
-
-      if (outcome.action === "failed") {
-        failCount++;
-        failedModules.push(title);
-        await sleep(INTERVAL_FAILED);
-      } else {
-        successCount++;
-        if (outcome.action === "skipped") skipCount++;
-        await sleep(INTERVAL_SUCCESS);
-      }
-
-      emit({
-        current: index + 1,
-        total,
-        title,
-        synced: successCount - skipCount,
-        skipped: skipCount,
-        failed: failCount,
-      });
     }
-
-    const stillFailed: string[] = [];
-    if (failedModules.length > 0) {
-      hooks.log?.("warn", `[全量模块] 🔄 开始重试 ${failedModules.length} 个失败模块`);
-      for (const title of failedModules) {
-        await hooks.checkpoint?.();
-        const outcome = this.reportItem(
-          hooks,
-          title,
-          await this.syncOneModule(title, DEFAULT_USER, ignoreRules),
-          "🔁 重试",
-        );
-        if (outcome.action === "failed") {
-          stillFailed.push(title);
-          await sleep(INTERVAL_FAILED);
-          continue;
-        }
-        successCount++;
-        failCount--;
-        if (outcome.action === "skipped") skipCount++;
-        await sleep(INTERVAL_SUCCESS);
-      }
-    }
-
-    hooks.log?.(
-      "info",
-      `[全量模块] 🎯 结束：总计 ${total}，成功 ${successCount}（含跳过 ${skipCount}），失败 ${stillFailed.length}`,
-    );
-    return {
-      total,
-      synced: successCount - skipCount,
-      skipped: skipCount,
-      failed: stillFailed.length,
-    };
   }
 
-  // ------------------------------------------------------------ 单项执行器
+  /** 根据执行结果更新快照（成功写版本，失败累计重试 / 熔断） */
+  private async applySnapshotResult(
+    row: SyncSnapshotRow,
+    result: ExecResult,
+    outcome: SyncItemOutcome,
+  ): Promise<void> {
+    await this.persistSnapshotOutcome(row, row, result, outcome);
+  }
 
-  private async syncOnePage(
-    pageTitle: string,
-    user: string,
-    ignoreRules: IgnoreRuleSet,
+  // ------------------------------------------------------------ 日志事件
+
+  /** 源站删除：同步删除 BWiki 页面与本地快照 */
+  private async handleDelete(type: SnapshotType, title: string): Promise<void> {
+    await this.db.deleteSnapshotsByTitle(type, title);
+    if (type === "image") {
+      // 源站删图时不主动删 BWiki 文件，避免误删被页面引用的资源
+      logger.info(`[日志事件] 源站已删除图片 ${title}，保留 BWiki 文件`);
+      return;
+    }
+    const ok = await this.wiki.deletePage("target", title, "源站页面已删除，同步删除");
+    logger.info(
+      `[日志事件] 源站删除 ${title} → BWiki ${ok ? "已删除" : "删除失败"}`,
+    );
+  }
+
+  /** 源站移动：删除旧标题，返回新标题（由调用方入队） */
+  private async handleMove(type: SnapshotType, oldTitle: string): Promise<string> {
+    const newTitle = await this.wiki.getMoveTarget(oldTitle);
+    await this.db.deleteSnapshotsByTitle(type, oldTitle);
+    await this.wiki.deletePage("target", oldTitle, `源站页面已移动至 ${newTitle || "新标题"}`);
+
+    if (!newTitle) {
+      logger.warn(`[日志事件] ${oldTitle} 发生移动但未取到目标标题，跳过`);
+      return "";
+    }
+    logger.info(`[日志事件] 源站移动 ${oldTitle} → ${newTitle}`);
+    return newTitle;
+  }
+
+  // ------------------------------------------------------------ 强制同步（命令）
+
+  private async forceSync(
+    type: SnapshotType,
+    title: string,
+    run: () => Promise<ExecResult>,
   ): Promise<SyncResult> {
+    if (this.isLocked) {
+      return {
+        success: false,
+        reason: "busy",
+        detail: `「${this.lockLabel}」正在运行，请稍后再试`,
+      };
+    }
+
+    const snapshotId = DatabaseService.snapshotIdOf(type, title);
+    const prev = await this.db.getSnapshot(snapshotId);
+
+    // 忽略名单依然有效：强制同步不等于绕过“永不同步”的约定。
+    // 但快照要收敛成 synced，否则这条记录会永远挂在「待同步」里。
+    const ignoreRules = await this.db.loadIgnoreRuleSet();
     const ignore = decideIgnore(
       ignoreRules,
-      "page",
-      pageTitle,
-      DEFAULT_IGNORED_PAGES.has(pageTitle),
+      type,
+      title,
+      type === "page" && DEFAULT_IGNORED_PAGES.has(title),
     );
     if (ignore.ignored) {
-      logger.debug(`[页面同步] 🚫 ${pageTitle} 跳过：${ignore.message}`);
+      if (prev && prev.sync_status !== "synced") {
+        await this.persistSnapshotOutcome(
+          { snapshotId, title, type },
+          prev,
+          { success: true, reason: "ignored", detail: ignore.message },
+          classifySyncResult({ success: true, reason: "ignored" }),
+        );
+      }
       return { success: true, reason: "ignored", detail: ignore.message };
     }
 
     try {
-      logger.debug(`[页面同步] 🚀 开始同步页面: ${pageTitle}`);
-      const [oldContent, newContent] = await Promise.all([
-        this.wiki.getPageContent("source", pageTitle),
-        this.wiki.getPageContent("target", pageTitle),
-      ]);
-
-      if (oldContent === newContent) {
-        logger.debug(`[页面同步] 🟡 ${pageTitle} 内容未改变，跳过`);
-        return { success: true, reason: "no_change" };
-      }
-
-      await this.wiki.savePage(
-        "target",
-        pageTitle,
-        oldContent,
-        `由：${user} 触发更改，此时同步`,
-      );
-      logger.debug(`[页面同步] ✅ ${pageTitle} 同步成功`);
-      return { success: true, reason: "synced" };
-    } catch (error) {
-      const message = getErrorMessage(error);
-      logger.debug(`[页面同步] ❌ ${pageTitle} 同步失败: ${message}`);
-      return { success: false, reason: message };
-    }
-  }
-
-  private async syncOneModule(
-    moduleTitle: string,
-    user: string,
-    ignoreRules: IgnoreRuleSet,
-  ): Promise<SyncResult> {
-    const ignore = decideIgnore(ignoreRules, "module", moduleTitle);
-    if (ignore.ignored) {
-      return { success: true, reason: "ignored", detail: ignore.message };
-    }
-
-    try {
-      let targetTitle = moduleTitle;
-      if (/^Dev:/i.test(moduleTitle)) {
-        targetTitle = `Module:Dev/${moduleTitle.replace(/^Dev:/i, "")}`;
-      }
-
-      const [oldContent, newContent] = await Promise.all([
-        this.wiki.getPageContent("source", moduleTitle),
-        this.wiki.getPageContent("target", targetTitle),
-      ]);
-
-      if (oldContent === newContent) {
-        return { success: true, reason: "no_change" };
-      }
-
-      await this.wiki.savePage(
-        "target",
-        targetTitle,
-        oldContent,
-        `由：${user} 触发更改，此时同步`,
-      );
-      return { success: true, reason: "synced" };
+      return await this.withSyncLock(`手动同步 ${title}`, async () => {
+        // 抛错也要落库：失败必须回到队列重试，不能悄悄什么都没发生
+        let exec: ExecResult;
+        try {
+          exec = await run();
+        } catch (error) {
+          exec = { success: false, reason: getErrorMessage(error) };
+        }
+        const outcome = classifySyncResult(exec);
+        await this.persistSnapshotOutcome(
+          { snapshotId, title, type },
+          prev,
+          exec,
+          outcome,
+        );
+        return exec;
+      });
     } catch (error) {
       return { success: false, reason: getErrorMessage(error) };
     }
   }
 
-  private async syncOneImage(
-    fileName: string,
-    ignoreRules: IgnoreRuleSet,
-  ): Promise<SyncResult> {
-    const ignore = decideIgnore(ignoreRules, "image", fileName);
-    if (ignore.ignored) {
-      return { success: true, reason: "ignored", detail: ignore.message };
-    }
-
-    const bareName = stripImagePrefix(fileName);
-    try {
-      const sourceInfo = await this.wiki.getImageInfo("source", bareName);
-      if (!sourceInfo) {
-        return {
-          success: false,
-          reason: "source_missing",
-          detail: "源站未找到该图片",
-        };
-      }
-
-      const targetInfo = await this.wiki.getImageInfo("target", bareName);
-      if (targetInfo && targetInfo.sha1 === sourceInfo.sha1) {
-        return { success: true, reason: "no_change" };
-      }
-
-      const buffer = await this.wiki.downloadImage(sourceInfo.url);
-      await this.wiki.uploadImage(bareName, buffer, sourceInfo.mime);
-      await this.wiki.deleteOldImageVersions(bareName);
-      return { success: true, reason: "synced" };
-    } catch (error) {
-      const message = getErrorMessage(error);
-      if (message.includes("fileexists-no-change")) {
-        return { success: true, reason: "no_change" };
-      }
-      return { success: false, reason: message };
-    }
-  }
-
-  // ------------------------------------------------------------ 图片增量
-
-  private async runImagePass(
-    token: RunToken,
-    report: ProgressReporter,
-    recorder: RunRecorder,
-    ignoreRules: IgnoreRuleSet,
-    options: { maxImagesPerRun: number },
-  ): Promise<{
-    checked: number;
-    synced: number;
-    skipped: number;
-    failed: number;
-  }> {
-    const index = await this.db.loadImageIndex();
-    const remote = await this.wiki.listAllImages();
-
-    if (remote.size === 0) {
-      recorder.log("warn", "[增量更新] 图片索引获取失败或源站无图片，跳过图片检查");
-      return { checked: 0, synced: 0, skipped: 0, failed: 0 };
-    }
-
-    const pending: string[] = [];
-    for (const [title, timestamp] of remote) {
-      const known = index.get(title);
-      if (!known || known.timestamp !== timestamp || !known.synced_at) {
-        pending.push(title);
-      }
-    }
-
-    recorder.log(
-      "info",
-      `[增量更新] 🖼️ 图片索引 ${remote.size} 张，待处理 ${pending.length} 张`,
-    );
-    if (pending.length === 0) {
-      return { checked: remote.size, synced: 0, skipped: 0, failed: 0 };
-    }
-
-    const target = pending.slice(0, options.maxImagesPerRun);
-    let synced = 0;
-    let skipped = 0;
-    let failed = 0;
-
-    for (let i = 0; i < target.length; i += 50) {
-      await token.checkpoint();
-      const batch = target.slice(i, i + 50);
-      const infoMap = await this.wiki.getImageInfos(batch);
-
-      for (let j = 0; j < batch.length; j++) {
-        await token.checkpoint();
-        const title = batch[j];
-        const meta = infoMap.get(normalizeImageTitle(title));
-        if (!meta) {
-          skipped++;
-          this.reportItem(recorder, stripImagePrefix(title), {
-            success: true,
-            reason: "source_missing",
-            detail: "源站已不存在该文件",
-          });
-          continue;
-        }
-
-        const ignore = decideIgnore(ignoreRules, "image", title);
-        if (ignore.ignored) {
-          skipped++;
-          this.reportItem(recorder, stripImagePrefix(title), {
-            success: true,
-            reason: "ignored",
-            detail: ignore.message,
-          });
-          continue;
-        }
-
-        try {
-          const result = await this.syncOneImage(stripImagePrefix(title), ignoreRules);
-          const outcome = this.reportItem(
-            recorder,
-            stripImagePrefix(title),
-            result,
-          );
-          if (outcome.action === "synced") {
-            synced++;
-            await this.db.upsertImages([
-              {
-                title,
-                timestamp: meta.timestamp || remote.get(title) || "",
-                sha1: meta.sha1 || "",
-                synced_at: Date.now(),
-              },
-            ]);
-          } else if (outcome.action === "skipped") {
-            skipped++;
-          } else {
-            failed++;
-          }
-        } catch (error) {
-          failed++;
-          this.reportItem(recorder, stripImagePrefix(title), {
-            success: false,
-            reason: getErrorMessage(error),
-          });
-        }
-
-        report({
-          phase: "检查图片",
-          current: i + j + 1,
-          total: target.length,
-          message: `${stripImagePrefix(title)}（${synced} 已更新 / ${skipped} 跳过 / ${failed} 失败）`,
-        });
-        await sleep(failed > 0 ? INTERVAL_FAILED : INTERVAL_SUCCESS);
-      }
-    }
-
-    return { checked: remote.size, synced, skipped, failed };
-  }
-
-  // ------------------------------------------------------------ 命令辅助
-
   async syncSinglePage(pageTitle: string, user = "sync-bot"): Promise<SyncResult> {
-    const rules = await this.db.loadIgnoreRuleSet();
-    return this.syncOnePage(pageTitle, user, rules);
+    return this.forceSync("page", pageTitle, () => this.syncPage(pageTitle, user));
   }
 
   async syncSingleModule(moduleTitle: string, user = "sync-bot"): Promise<SyncResult> {
-    const rules = await this.db.loadIgnoreRuleSet();
-    return this.syncOneModule(moduleTitle, user, rules);
+    return this.forceSync("module", moduleTitle, () =>
+      this.syncModule(moduleTitle, user),
+    );
   }
 
   async syncSingleImage(fileName: string): Promise<SyncResult> {
-    const rules = await this.db.loadIgnoreRuleSet();
-    return this.syncOneImage(fileName, rules);
+    return this.forceSync("image", normalizeImageTitle(fileName), () =>
+      this.syncImage(fileName),
+    );
   }
+
+  // ------------------------------------------------------------ 页面索引 / 贡献者
 
   async refreshPageCache(): Promise<{ count: number }> {
     const pages = await this.wiki.listAllPages(0);
@@ -1911,11 +1949,30 @@ export class SyncService {
 
   async listChanges(query: SyncLogQuery = {}): Promise<SyncLogPage> {
     const page = await this.db.listChanges(query);
+    const ids = page.entries.map((entry) =>
+      DatabaseService.snapshotIdOf(
+        typeOfNamespace(entry.ns) ?? "page",
+        entry.title,
+      ),
+    );
+    const snapshots = await this.db.getSnapshots(ids);
+
+    page.entries = page.entries.map((entry, index) => {
+      const snapshot = snapshots.get(ids[index]);
+      return {
+        ...entry,
+        syncStatus: snapshot?.sync_status ?? "unknown",
+        retryCount: snapshot?.retry_count ?? 0,
+      };
+    });
+
     this.statusCache.logCount = page.totalAll;
     return page;
   }
 
-  async getChangeDetail(id: string): Promise<import("./DatabaseService").SyncLogRow | null> {
+  async getChangeDetail(
+    id: string,
+  ): Promise<import("./DatabaseService").SyncLogRow | null> {
     const row = await this.db.getChange(id);
     if (!row) return null;
     if (row.diffHtml || !row.revid) return row;
@@ -1932,10 +1989,9 @@ export class SyncService {
     return row;
   }
 
-  async getTaskDetail(payload: {
-    taskId?: SyncTaskId;
-    runId?: string;
-  } = {}): Promise<SyncTaskDetail | null> {
+  async getTaskDetail(
+    payload: { taskId?: SyncTaskId; runId?: string } = {},
+  ): Promise<SyncTaskDetail | null> {
     const run = payload.runId
       ? await this.db.getRun(payload.runId)
       : await this.db.latestRun(payload.taskId);
@@ -1959,7 +2015,9 @@ export class SyncService {
 
   async listIgnoreRules(type?: string) {
     return this.db.listIgnoreRules(
-      type ? (type.trim().toLowerCase() as import("../utils/ignore").IgnoreType) : undefined,
+      type
+        ? (type.trim().toLowerCase() as import("../utils/ignore").IgnoreType)
+        : undefined,
     );
   }
 
@@ -1997,34 +2055,180 @@ export class SyncService {
     }
   }
 
+  // ------------------------------------------------------------ 快照明细 / 操作
+
+  async listSnapshots(payload: SnapshotListPayload = {}): Promise<SnapshotListResult> {
+    const page = await this.db.listSnapshots({
+      status: payload.status,
+      type: payload.type,
+      offset: payload.offset,
+      limit: payload.limit,
+      keyword: payload.keyword,
+    });
+    return {
+      total: page.total,
+      entries: page.entries.map((row) => ({
+        snapshotId: row.snapshotId,
+        title: row.title,
+        type: row.type,
+        version: row.last_synced_version,
+        retryCount: row.retry_count,
+        status: row.sync_status,
+        updatedAt: row.updatedAt,
+      })),
+    };
+  }
+
+  /** 控制台「重试」：重置熔断标记，重新排队 */
+  async retrySnapshot(snapshotId: string): Promise<SnapshotActionResult> {
+    const ok = await this.db.retrySnapshot(snapshotId);
+    await this.refreshStats();
+    this.publish(true);
+    return {
+      ok,
+      message: ok ? "已重新排队，下一轮同步会重试" : "快照不存在或已恢复",
+    };
+  }
+
+  async retryAllSnapshots(): Promise<SnapshotActionResult> {
+    const count = await this.db.resetAllErrorSnapshots();
+    await this.refreshStats();
+    this.publish(true);
+    return { ok: true, message: `已重新排队 ${count} 条` };
+  }
+
+  /** 控制台「立即同步」：对单条快照强制执行一次（忽略快照状态，尊重忽略名单） */
+  async syncSnapshotNow(snapshotId: string): Promise<SnapshotActionResult> {
+    const row = await this.db.getSnapshot(snapshotId);
+    if (!row) return { ok: false, message: "快照不存在，请刷新列表后重试" };
+
+    const label = `${row.type}/${row.title}`;
+    const result = await this.forceSync(row.type, row.title, () =>
+      this.executeSnapshot(row),
+    );
+    await this.refreshStats();
+    this.publish(true);
+
+    // 以落库后的真实状态为准，避免「提示成功但快照没变」
+    const after = await this.db.getSnapshot(snapshotId);
+
+    if (result.success) {
+      if (result.reason === "busy") {
+        return { ok: false, message: result.detail ?? "同步任务正在运行，请稍后再试" };
+      }
+      if (result.reason === "ignored") {
+        return { ok: true, message: `${label} 在忽略名单中，已跳过同步` };
+      }
+      if (result.reason === "no_change") {
+        return { ok: true, message: `${label} 与源站一致，已写入本地快照` };
+      }
+      return {
+        ok: true,
+        message: `已同步 ${label}，本地快照已更新（${after?.last_synced_version || "无版本号"}）`,
+      };
+    }
+
+    if (result.reason === "busy") {
+      return { ok: false, message: result.detail ?? "同步任务正在运行，请稍后再试" };
+    }
+
+    const retry = after?.retry_count ?? 0;
+    const detail = result.detail ?? result.reason ?? "未知错误";
+    const suffix =
+      after?.sync_status === "error"
+        ? `已熔断（连续失败 ${retry} 次），请在「已熔断」里重试或加入忽略名单`
+        : row.type === "module"
+          ? "模块不自动重试，请稍后再次点「立即同步」"
+          : `已重新排队，第 ${retry} 次自动重试`;
+    return { ok: false, message: `${label} 同步失败：${detail}；${suffix}` };
+  }
+
+  /** 把条目加入忽略名单，并标记为已处理（幂等） */
+  async ignoreSnapshot(
+    snapshotId: string,
+    reason = "控制台手动忽略",
+  ): Promise<SnapshotActionResult> {
+    const row = await this.db.getSnapshot(snapshotId);
+    if (!row) return { ok: false, message: "快照不存在" };
+
+    try {
+      await this.db.addIgnoreRule({ type: row.type, name: row.title, reason });
+    } catch (error) {
+      // 已存在同名规则时继续，保证“忽略”动作幂等
+      logger.debug(`忽略规则已存在或写入失败：${getErrorMessage(error)}`);
+    }
+    await this.db.patchSnapshot(snapshotId, {
+      retry_count: 0,
+      sync_status: "synced",
+    });
+    await this.refreshStats();
+    this.publish(true);
+    return { ok: true, message: `已忽略 ${row.type}/${row.title}` };
+  }
+
   // ------------------------------------------------------------ 推送队列
 
   /**
-   * 最近更改推送：逐条构建 GitHub 风格卡片，串行发送。
-   *
-   * - 每发送一条消息后固定 `await sleep(1500)`；
-   * - API 异常（含 429）等待 5 秒后重试，最多重试 3 次；
-   * - 多次调用会串到同一条 Promise 链上，避免并发把限流打满。
+   * 最近更改推送：先入有界队列（>100 丢弃最早的），再串行发送。
+   * 每发送一条消息后固定 `await sleep(1500)`；异常等待 5 秒重试，最多 3 次。
    */
-  async processNotificationQueue(changes: ChangeItem[]): Promise<void> {
+  enqueueNotifications(changes: ChangeItem[]): void {
     if (changes.length === 0) return;
     if (!this.notificationSender || this.notificationChannels.length === 0) {
       logger.debug("[通知] 未配置群号或通知发送器，跳过最近更改推送");
       return;
     }
 
-    const run = this.notificationChain.then(() =>
-      this.drainNotificationQueue(changes),
-    );
-    this.notificationChain = run.catch(() => undefined);
-    return run;
+    this.notificationQueue.push(...changes);
+    const dropped = this.trimNotificationQueue();
+    if (dropped > 0) {
+      logger.warn(
+        `[通知] 推送队列超过 ${NOTIFY_QUEUE_MAX} 条，丢弃最早的 ${dropped} 条`,
+      );
+    }
+
+    this.kickNotifications();
   }
 
-  private async drainNotificationQueue(changes: ChangeItem[]): Promise<void> {
-    for (const change of changes) {
-      let message: string;
+  /** 队列防溢出：超过上限时丢弃最早的，返回丢弃条数 */
+  private trimNotificationQueue(): number {
+    let dropped = 0;
+    while (this.notificationQueue.length > NOTIFY_QUEUE_MAX) {
+      this.notificationQueue.shift();
+      dropped++;
+    }
+    return dropped;
+  }
+
+  /** 兼容旧调用：入队并等待本轮发送完成（测试与命令用） */
+  async processNotificationQueue(changes: ChangeItem[]): Promise<void> {
+    if (changes.length === 0) return;
+    this.enqueueNotifications(changes);
+    await this.notificationDrain;
+  }
+
+  /** 启动后台发送（已在发送中则复用同一个 Promise） */
+  private kickNotifications(): void {
+    if (this.notificationDrain) return;
+    this.notificationDrain = (async () => {
       try {
-        message = await this.buildGitHubStyleMessage(change);
+        await this.drainNotifications();
+      } finally {
+        this.notificationDrain = undefined;
+        // 发送结束时队列里还有新条目（并发入队），再补一轮
+        if (this.notificationQueue.length > 0) this.kickNotifications();
+      }
+    })();
+  }
+
+  private async drainNotifications(): Promise<void> {
+    if (!this.notificationSender) return;
+
+    while (this.notificationQueue.length > 0) {
+      const change = this.notificationQueue.shift()!;
+      let text: string;
+      try {
+        text = await this.buildGitHubStyleMessage(change);
       } catch (error) {
         logger.error(
           `[通知] 构建「${change.title}」的卡片失败：${getErrorMessage(error)}`,
@@ -2032,13 +2236,30 @@ export class SyncService {
         continue;
       }
 
+      const payload: NotificationPayload = {
+        text,
+        actions:
+          change.type === "log"
+            ? [{ label: "同步记录", url: this.consoleUrl }]
+            : [
+                {
+                  label: "查看对比",
+                  url: this.wiki.buildDiffUrl(
+                    change.title,
+                    change.parentid,
+                    change.revid,
+                  ),
+                },
+                { label: "同步记录", url: this.consoleUrl },
+              ],
+      };
+
       for (const channelId of this.notificationChannels) {
         const result = await this.sendNotificationWithRetry(
           channelId,
-          message,
+          payload,
           change,
         );
-        // 没有可用 bot 时整条队列直接停掉，避免继续抓 diff、白白等待
         if (result === "unavailable") return;
         await sleep(NOTIFY_INTERVAL_MS);
       }
@@ -2047,7 +2268,7 @@ export class SyncService {
 
   private async sendNotificationWithRetry(
     channelId: string,
-    message: string,
+    payload: NotificationPayload,
     change: ChangeItem,
   ): Promise<"sent" | "failed" | "unavailable"> {
     const sender = this.notificationSender;
@@ -2055,7 +2276,8 @@ export class SyncService {
 
     for (let attempt = 0; attempt <= NOTIFY_MAX_RETRIES; attempt++) {
       try {
-        await sender(channelId, message);
+        await this.waitForNotificationSlot(channelId);
+        await sender(channelId, payload);
         logger.info(
           `[通知] 已推送「${change.title}」到 ${channelId}` +
             (attempt > 0 ? `（第 ${attempt} 次重试成功）` : ""),
@@ -2073,15 +2295,41 @@ export class SyncService {
           );
           return "failed";
         }
+        const delay = this.retryDelayFor(error);
         logger.warn(
           `[通知] 推送「${change.title}」失败（${attempt + 1}/${NOTIFY_MAX_RETRIES}），` +
-            `等待 ${NOTIFY_RETRY_DELAY_MS / 1000}s 后重试：${getErrorMessage(error)}`,
+            `等待 ${Math.round(delay / 1000)}s 后重试：${getErrorMessage(error)}`,
         );
-        await sleep(NOTIFY_RETRY_DELAY_MS);
+        await sleep(delay);
       }
     }
 
     return "failed";
+  }
+
+  /**
+   * 主动消息配额：每频道每分钟最多 `notifyPerMinute` 条。
+   * 超出时等到窗口滑动出空位，避免平台 429 / 风控。
+   */
+  private async waitForNotificationSlot(channelId: string): Promise<void> {
+    const delay = this.notifyLimiter.delayFor(channelId);
+    if (delay > 0) {
+      logger.info(
+        `[通知] ${channelId} 已达 ${this.notifyPerMinute} 条/分钟上限，等待 ${Math.ceil(delay / 1000)}s`,
+      );
+      await sleep(delay);
+    }
+    // 重试同样占用配额，所以在这里（真正发出前）记录
+    this.notifyLimiter.record(channelId);
+  }
+
+  /** 平台限流错误退避更久，避免连续撞风控 */
+  private retryDelayFor(error: unknown): number {
+    const message = getErrorMessage(error);
+    if (/429|22009|11244|频率|rate limit|too many/i.test(message)) {
+      return 60_000;
+    }
+    return NOTIFY_RETRY_DELAY_MS;
   }
 
   /** 生成 GitHub 风格的单条页面变动卡片 */
@@ -2092,7 +2340,9 @@ export class SyncService {
       changeItem.parentid === "0";
 
     let diffText: string;
-    if (isNew) {
+    if (changeItem.type === "log") {
+      diffText = `🗒️ 日志事件：${changeItem.comment || "无摘要"}`;
+    } else if (isNew) {
       const preview = await this.wiki.getPagePreview(
         changeItem.title,
         NEW_PAGE_PREVIEW_LENGTH,
@@ -2103,7 +2353,7 @@ export class SyncService {
         changeItem.parentid,
         changeItem.revid,
       );
-      diffText = diff || "（源站未返回可显示的差异，请点击下方链接查看）";
+      diffText = diff || "（源站未返回可显示的差异，请点击下方按钮查看）";
     }
 
     return formatPageChangeCard({
@@ -2113,11 +2363,15 @@ export class SyncService {
       sizeDiff: changeItem.sizeDiff,
       comment: changeItem.comment,
       diffText,
-      diffUrl: this.wiki.buildDiffUrl(
-        changeItem.title,
-        changeItem.parentid,
-        changeItem.revid,
-      ),
+      diffUrl:
+        changeItem.type === "log"
+          ? this.consoleUrl
+          : this.wiki.buildDiffUrl(
+              changeItem.title,
+              changeItem.parentid,
+              changeItem.revid,
+            ),
+      diffLabel: changeItem.type === "log" ? "点击查看同步记录" : undefined,
     });
   }
 
@@ -2146,14 +2400,28 @@ export class SyncService {
   }
 }
 
-function runStateOf(error: unknown): "completed" | "stopped" | "failed" {
-  if (
-    error instanceof SyncAbortedError ||
-    (error as { name?: string } | null)?.name === "SyncAbortedError"
-  ) {
-    return "stopped";
-  }
-  return "failed";
+
+function toChangeRecord(
+  item: RecentChangeItem,
+  type: SnapshotType,
+  kind: string,
+): ChangeItem {
+  const ns = item.ns ?? 0;
+  return {
+    id: String(item.rcid ?? `${ns}:${item.title}:${item.timestamp}`),
+    title: item.title ?? "",
+    user: item.user || "未知",
+    timestamp: item.timestamp || new Date().toISOString(),
+    comment: item.comment || "",
+    sizeDiff: (item.newlen ?? 0) - (item.oldlen ?? 0),
+    revid: String(item.revid ?? ""),
+    parentid: String(item.parentid ?? item.old_revid ?? ""),
+    ns,
+    type: item.type === "new" ? "new" : item.type === "log" ? "log" : "edit",
+    pageid: item.pageid ?? 0,
+    logKind: kind,
+    entityType: type,
+  };
 }
 
 export type { RecentChangeItem };

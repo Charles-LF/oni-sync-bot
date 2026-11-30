@@ -64,12 +64,14 @@ describe("插件配置 schema", () => {
       // 通知
       "notifyGroupIds",
       "notifyBotPlatform",
+      "notifyConsoleUrl",
+      "notifyPerMinute",
       // 定时任务
       "updateCron",
+      "syncFallbackCron",
       // 增量同步
       "syncCron",
       "syncLogLimit",
-      "syncCheckImages",
       "syncMaxPagesPerRun",
       "syncMaxImagesPerRun",
       "syncOverlapSeconds",

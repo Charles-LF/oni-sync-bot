@@ -36,9 +36,13 @@ export interface ChangeItem {
   revid: string;
   parentid: string;
   ns: number;
-  /** recentchanges 的 type：edit / new */
-  type: "edit" | "new";
+  /** recentchanges 的 type：edit / new / log */
+  type: "edit" | "new" | "log";
   pageid?: number;
+  /** log 事件的具体动作（delete / move …） */
+  logKind?: string;
+  /** 该条目对应的快照类型 */
+  entityType?: SnapshotType;
 }
 
 export interface SyncLogRow {
@@ -59,11 +63,34 @@ export interface SyncConfigRow {
   value: string;
 }
 
-export interface SyncImageFingerprint {
+/** 本地快照：一行 = 一个页面 / 图片 / 模块的“已同步到哪个源站版本” */
+export type SnapshotType = "page" | "image" | "module";
+export type SnapshotStatus = "synced" | "pending" | "error";
+
+export interface SyncSnapshotRow {
+  /** `${type}:${title}`，主键（防止同名的页面与图片互相覆盖） */
+  snapshotId: string;
   title: string;
-  timestamp: string;
-  sha1: string;
-  synced_at: number;
+  type: SnapshotType;
+  /** 页面 / 模块存原站 revid，图片存 sha1 */
+  last_synced_version: string;
+  /** 连续失败次数，达到上限后转为 error（熔断） */
+  retry_count: number;
+  sync_status: SnapshotStatus;
+  updatedAt: number;
+}
+
+export interface SnapshotListQuery {
+  status?: SnapshotStatus;
+  type?: SnapshotType;
+  offset?: number;
+  limit?: number;
+  keyword?: string;
+}
+
+export interface SnapshotListPage {
+  entries: SyncSnapshotRow[];
+  total: number;
 }
 
 export interface SyncIgnoreRow {
@@ -113,6 +140,10 @@ export interface SyncChangeListItem {
   timestamp: string;
   comment: string;
   sizeDiff: number;
+  /** 该条目对应的快照状态（由 SyncService 关联后填充） */
+  ns?: number;
+  syncStatus?: SnapshotStatus | "unknown";
+  retryCount?: number;
 }
 
 export interface SyncLogQuery {
@@ -156,7 +187,7 @@ declare module "koishi" {
     wikipages: WikiPages;
     sync_logs: SyncLogRow;
     sync_config: SyncConfigRow;
-    sync_images: SyncImageFingerprint;
+    sync_snapshot: SyncSnapshotRow;
     sync_ignore: SyncIgnoreRow;
     sync_runs: SyncRunRow;
     sync_run_items: SyncRunItemRow;
@@ -166,16 +197,33 @@ declare module "koishi" {
 
 /** `sync_config` 里用到的键集中在此 */
 export const SYNC_CONFIG_KEYS = {
-  lastSyncTime: "last_sync_time",
-  lastResultPrefix: "last_result:",
+  /**
+   * recentchanges 的查询游标（只是省流量的起点，**不是正确性水位**）。
+   * 漏掉的变更由每日兜底对账与快照比对补齐。
+   */
+  recentChangesCursor: "recent_changes_cursor",
+  /** 上次完整对账完成时间 */
+  lastReconcileAt: "last_reconcile_at",
+  /** v2 前缀：早期版本写下的结果文案不再展示 */
+  lastResultPrefix: "last_result:v2:",
   ignoreSeedVersion: "ignore_seed_version",
+  /** 一次性迁移标记：模块改为「只手动同步」后清掉旧的模块快照 */
+  moduleManualOnly: "module_manual_only",
 } as const;
 
 /** 一次批量的插入上限 */
 const WRITE_CHUNK = 200;
 /** 写满这么多条才做一次裁剪 */
 const TRIM_EVERY = 200;
-const LIST_FIELDS = ["id", "title", "user", "timestamp", "comment", "sizeDiff"] as const;
+const LIST_FIELDS = [
+  "id",
+  "title",
+  "user",
+  "timestamp",
+  "comment",
+  "sizeDiff",
+  "ns",
+] as const;
 
 /**
  * 数据访问层：表结构 + 所有 CRUD。
@@ -185,7 +233,7 @@ const LIST_FIELDS = ["id", "title", "user", "timestamp", "comment", "sizeDiff"] 
  */
 export class DatabaseService {
   private configCache = new Map<string, string>();
-  private imageCount?: number;
+  private snapshotCount?: number;
   private writtenSinceTrim = 0;
 
   constructor(private readonly ctx: Context) {
@@ -229,9 +277,17 @@ export class DatabaseService {
     );
 
     ctx.model.extend(
-      "sync_images",
-      { title: "string", timestamp: "string", sha1: "string", synced_at: "integer" },
-      { primary: "title" },
+      "sync_snapshot",
+      {
+        snapshotId: "string",
+        title: "string",
+        type: "string",
+        last_synced_version: "string",
+        retry_count: "integer",
+        sync_status: "string",
+        updatedAt: "integer",
+      },
+      { primary: "snapshotId" },
     );
 
     ctx.model.extend(
@@ -384,7 +440,7 @@ export class DatabaseService {
     }
   }
 
-  // ------------------------------------------------------------ 配置 / 水位
+  // ------------------------------------------------------------ 配置 / 游标
 
   async loadConfig(): Promise<void> {
     try {
@@ -404,16 +460,29 @@ export class DatabaseService {
     await this.ctx.database.upsert("sync_config", [{ key, value }]);
   }
 
-  getLastSyncTime(): number | undefined {
-    const raw = this.configCache.get(SYNC_CONFIG_KEYS.lastSyncTime);
+  /** recentchanges 的查询起点（毫秒）；从未跑过返回 undefined */
+  getRecentChangesCursor(): number | undefined {
+    const raw = this.configCache.get(SYNC_CONFIG_KEYS.recentChangesCursor);
     if (!raw) return undefined;
     const time = Date.parse(raw);
     return Number.isFinite(time) ? time : undefined;
   }
 
-  async setLastSyncTime(time: number | string): Promise<void> {
+  async setRecentChangesCursor(time: number | string): Promise<void> {
     const iso = typeof time === "string" ? time : new Date(time).toISOString();
-    await this.setConfig(SYNC_CONFIG_KEYS.lastSyncTime, iso);
+    await this.setConfig(SYNC_CONFIG_KEYS.recentChangesCursor, iso);
+  }
+
+  getLastReconcileAt(): number | undefined {
+    const raw = this.configCache.get(SYNC_CONFIG_KEYS.lastReconcileAt);
+    if (!raw) return undefined;
+    const time = Date.parse(raw);
+    return Number.isFinite(time) ? time : undefined;
+  }
+
+  async setLastReconcileAt(time: number | string = Date.now()): Promise<void> {
+    const iso = typeof time === "string" ? time : new Date(time).toISOString();
+    await this.setConfig(SYNC_CONFIG_KEYS.lastReconcileAt, iso);
   }
 
   // ------------------------------------------------------------ 最近更改
@@ -544,31 +613,197 @@ export class DatabaseService {
     return ids.length;
   }
 
-  // ------------------------------------------------------------ 图片指纹
+  // ------------------------------------------------------------ 本地快照
 
-  async countImages(): Promise<number> {
-    if (this.imageCount !== undefined) return this.imageCount;
-    const rows = await this.ctx.database.get("sync_images", {}, ["title"]);
-    this.imageCount = rows.length;
-    return this.imageCount;
+  static snapshotIdOf(type: SnapshotType, title: string): string {
+    return `${type}:${title}`;
   }
 
-  async loadImageIndex(): Promise<Map<string, SyncImageFingerprint>> {
-    const rows = await this.ctx.database.get("sync_images", {});
-    this.imageCount = rows.length;
-    return new Map(rows.map((row) => [row.title, row]));
+  async countSnapshots(): Promise<number> {
+    if (this.snapshotCount !== undefined) return this.snapshotCount;
+    const rows = await this.ctx.database.get("sync_snapshot", {}, ["snapshotId"]);
+    this.snapshotCount = rows.length;
+    return this.snapshotCount;
   }
 
-  async upsertImages(rows: SyncImageFingerprint[]): Promise<void> {
+  /** 快照是否为空：为空说明需要跑一次首次基线（Baseline） */
+  async isSnapshotEmpty(): Promise<boolean> {
+    const rows = await this.ctx.database.get("sync_snapshot", {}, {
+      fields: ["snapshotId"],
+      limit: 1,
+    });
+    return rows.length === 0;
+  }
+
+  async getSnapshot(snapshotId: string): Promise<SyncSnapshotRow | undefined> {
+    const rows = await this.ctx.database.get("sync_snapshot", { snapshotId });
+    return rows[0];
+  }
+
+  /** 批量取快照（最近更改列表关联状态用） */
+  async getSnapshots(snapshotIds: string[]): Promise<Map<string, SyncSnapshotRow>> {
+    const unique = [...new Set(snapshotIds.filter(Boolean))];
+    const result = new Map<string, SyncSnapshotRow>();
+    for (let i = 0; i < unique.length; i += WRITE_CHUNK) {
+      const chunk = unique.slice(i, i + WRITE_CHUNK);
+      const rows = await this.ctx.database.get("sync_snapshot", {
+        snapshotId: { $in: chunk },
+      });
+      for (const row of rows) result.set(row.snapshotId, row);
+    }
+    return result;
+  }
+
+  async snapshotStats(): Promise<{
+    total: number;
+    synced: number;
+    pending: number;
+    error: number;
+  }> {
+    const rows = await this.ctx.database.get("sync_snapshot", {}, [
+      "snapshotId",
+      "sync_status",
+    ]);
+    const stats = { total: rows.length, synced: 0, pending: 0, error: 0 };
+    for (const row of rows) {
+      if (row.sync_status === "pending") stats.pending++;
+      else if (row.sync_status === "error") stats.error++;
+      else stats.synced++;
+    }
+    this.snapshotCount = stats.total;
+    return stats;
+  }
+
+  async upsertSnapshots(rows: SyncSnapshotRow[]): Promise<void> {
     if (rows.length === 0) return;
     for (let i = 0; i < rows.length; i += WRITE_CHUNK) {
-      await this.ctx.database.upsert("sync_images", rows.slice(i, i + WRITE_CHUNK));
+      await this.ctx.database.upsert(
+        "sync_snapshot",
+        rows.slice(i, i + WRITE_CHUNK),
+      );
     }
-    this.imageCount = undefined;
+    this.snapshotCount = undefined;
   }
 
-  invalidateImageCount(): void {
-    this.imageCount = undefined;
+  async patchSnapshot(
+    snapshotId: string,
+    patch: Partial<Omit<SyncSnapshotRow, "snapshotId">>,
+  ): Promise<void> {
+    await this.ctx.database.set(
+      "sync_snapshot",
+      { snapshotId },
+      { ...patch, updatedAt: patch.updatedAt ?? Date.now() },
+    );
+    this.snapshotCount = undefined;
+  }
+
+  async deleteSnapshot(snapshotId: string): Promise<void> {
+    await this.ctx.database.remove("sync_snapshot", { snapshotId });
+    this.snapshotCount = undefined;
+  }
+
+  /** 页面改名 / 删除时按标题清理（type 缺省表示三种类型都清） */
+  async deleteSnapshotsByTitle(
+    type: SnapshotType | undefined,
+    title: string,
+  ): Promise<number> {
+    const result = await this.ctx.database.remove(
+      "sync_snapshot",
+      type ? { type, title } : { title },
+    );
+    this.snapshotCount = undefined;
+    return result?.removed ?? 0;
+  }
+
+  /**
+   * 待同步队列：按 `page → image` 的顺序各取上限。
+   *
+   * 模块（命名空间 828）**不参与自动同步**，只能手动同步，
+   * 因此这里不返回 `module`，避免自动向 BWiki 灌模块。
+   */
+  async listPendingSnapshots(limits: {
+    page: number;
+    image: number;
+  }): Promise<SyncSnapshotRow[]> {
+    const order: SnapshotType[] = ["page", "image"];
+    const result: SyncSnapshotRow[] = [];
+    for (const type of order) {
+      const limit = Math.max(0, limits[type] ?? 0);
+      if (limit === 0) continue;
+      const rows = await this.ctx.database.get(
+        "sync_snapshot",
+        { type, sync_status: "pending" },
+        { limit },
+      );
+      result.push(...rows);
+    }
+    return result;
+  }
+
+  /** 模块改为「只手动」后，清掉自动对账年代留下的模块快照 */
+  async purgeModuleSnapshots(): Promise<number> {
+    const result = await this.ctx.database.remove("sync_snapshot", {
+      type: "module",
+    });
+    this.snapshotCount = undefined;
+    return result?.removed ?? 0;
+  }
+
+  /**
+   * 控制台明细抽屉：按状态 / 类型 / 关键词分页查询。
+   *
+   * 关键词走内存过滤（条数上限是整站页面量级，一次取回几百 KB 可接受），
+   * 不依赖具体驱动的正则 / LIKE 语法。
+   */
+  async listSnapshots(query: SnapshotListQuery = {}): Promise<SnapshotListPage> {
+    const limit = Math.max(1, Math.min(query.limit ?? 50, 200));
+    const offset = Math.max(0, query.offset ?? 0);
+    const filter: Record<string, unknown> = {};
+    if (query.status) filter.sync_status = query.status;
+    if (query.type) filter.type = query.type;
+
+    const ids = await this.ctx.database.get("sync_snapshot", filter, ["snapshotId"]);
+    const total = ids.length;
+    const keyword = (query.keyword ?? "").trim().toLowerCase();
+
+    if (keyword) {
+      const rows = await this.ctx.database.get("sync_snapshot", filter);
+      const matched = rows
+        .filter((row) => row.title.toLowerCase().includes(keyword))
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+      return { entries: matched.slice(offset, offset + limit), total: matched.length };
+    }
+
+    const entries = await this.ctx.database.get("sync_snapshot", filter, {
+      sort: { updatedAt: "desc" },
+      limit,
+      offset,
+    });
+    return { entries, total };
+  }
+
+  /** 控制台点击「重试」：重置熔断标记，重新排队 */
+  async retrySnapshot(snapshotId: string): Promise<boolean> {
+    const row = await this.getSnapshot(snapshotId);
+    if (!row) return false;
+    await this.patchSnapshot(snapshotId, {
+      retry_count: 0,
+      sync_status: "pending",
+    });
+    return true;
+  }
+
+  async resetAllErrorSnapshots(): Promise<number> {
+    const rows = await this.ctx.database.get("sync_snapshot", {
+      sync_status: "error",
+    });
+    for (const row of rows) {
+      await this.patchSnapshot(row.snapshotId, {
+        retry_count: 0,
+        sync_status: "pending",
+      });
+    }
+    return rows.length;
   }
 
   // ------------------------------------------------------------ 忽略规则

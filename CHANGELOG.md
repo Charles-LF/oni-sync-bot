@@ -19,6 +19,77 @@
 
 ---
 
+## [0.23.0] — 2026-11-30
+
+> **破坏性变更**：废弃时间水位线，引入本地快照对账引擎。
+> 全量命令不再清空快照，也不再重复灌数据；停机十几天后靠每日兜底扫描自动补齐。
+
+### Added
+
+- `sync_snapshot` 表：`snapshotId`（`${type}:${title}`）、`last_synced_version`
+  （页面 / 模块存 `revid`，图片存 `sha1`）、`retry_count`、`sync_status`（synced / pending / error）
+- 首次基线（Baseline）：快照为空时自动跑一次**只读元数据**的全量对账（页面 + 图片），不读正文、不写 BWiki
+- 每日兜底扫描（`syncFallbackCron`，默认 04:00）：补齐停机期间漏掉的更改
+- 概览卡片「待同步」「已熔断」「忽略规则」可点击，打开明细抽屉：搜索、分页、单条**重试 / 立即同步 / 忽略**、
+  全部重试（控制台操作需要权限 2）
+- 忽略规则抽屉：规则增删从常驻面板搬进抽屉，权限降到 2
+- 最近更改列表新增「同步状态」列（已同步 / 待重试 / 已熔断）
+- QQ 卡片底部按钮：「查看对比」+「同步记录」（`notifyConsoleUrl`）
+
+### Changed
+
+- **模块改为只手动同步**：增量对账跳过 `rcnamespace=828`、全量对账不含模块、自动队列不含模块；
+  需要时用 `sync.module`（权限 2）或控制台「立即同步」逐条处理，升级时自动清理旧的模块快照
+- 增量对账改为 `recentchanges` + `rccontinue` 显式翻页，`rctype=edit|new|log`、`rcnamespace=0|6|828`（模块记录跳过）
+- 日志事件联动：`delete` 删除 BWiki 页面与快照；`move` 查 `logevents` 后删除旧标题并让新标题入队
+- 任务卡片收敛为：增量对账（自动）/ 每日兜底扫描（自动）/ 手动全量对账（可控），
+  状态新增 `reconciling`（比对中）与 `syncing`（同步中），展示已比对 / 差异 / 成功 / 失败
+- 队列按 `page → image` 串行执行，每条成功后随机停顿，降低 BWiki 风控风险
+- 全局互斥锁：`try...finally` 保证释放，1 小时超时强制回收
+- 推送队列上限 100 条，超出丢弃最早的并告警
+
+### Removed
+
+- `sync_config.last_sync_time` 时间水位与 `sync_images` 图片指纹表
+- `syncCheckImages` 配置（图片已是一等公民，始终参与对账）
+
+### Notes
+
+- 单页 / 单图 / 单模块命令（`sync.page` / `sync.image` / `sync.module`）为**强制同步**，忽略快照但仍尊重忽略名单
+- 全量对账命令（`sync.allpages` / `sync.allimages` / `sync.reconcile`）
+  只做「元数据比对 → 差异入队」，不会清空快照
+
+### Fixed
+
+- **插件加载失败 `duplicate command names: "sync"`**：`ctx.command("sync.page")` 会让 Koishi 自动建一个同名父命令 `sync`，
+  再 `.alias("sync")` 必然冲突（整插件加载中断）。改为命令名 `sync` + 别名 `sync.page`，
+  `sync <页面名>` / `sync.page <页面名>` 都能用
+- **「立即同步」不写快照**：成功 / 跳过（含忽略名单命中、内容一致、源站已删除）一律 upsert 回快照并记下源站版本；
+  执行抛错也照样落库——失败回到 `pending` 并累计 `retry_count`（页面 / 图片下一轮自动重试，模块提示手动重试），
+  累计 3 次转 `error` 熔断。提示文案区分「已写入快照 / 已重新排队 / 已熔断」
+- 移除 `list=allimages` 上无效的 `ainamespace` 参数，消除 `Unrecognized parameter` 日志刷屏
+- 任务详情抽屉的日志不再溢出容器：`min-height: 0` + `overflow-wrap: anywhere`，长行自动换行
+- 对账 / 队列执行期间快照统计实时更新（此前要等任务结束才刷新，「本地快照」长时间显示 0）
+- 主动消息按 QQ 官方限制限流：单频道 **5 条/分钟**（`notifyPerMinute`），429 / 频率错误退避 60 秒
+- 首次基线中途重启会自动续跑（用 `last_reconcile_at` 判断上次全量对账是否完成）
+- 插件重载 / HMR 时不再报 `cannot create effect on inactive context`：上下文释放会中止进行中的任务，
+  并停止节流推送与定时排期
+- 任务详情不展示上一个版本残留的旧结果（结果键升级为 `last_result:v2:`）
+- 抽屉底边不再被 padding 顶出视口：`.drawer` 改 `box-sizing: border-box` + `max-height: 100dvh`，
+  最后一行现在能完整看到（实测溢出从 30px 降到 0）
+
+---
+
+## [0.22.0] — 2026-11-29
+
+### Changed
+
+- 架构扁平化：`domain` / `application` / `infrastructure` / `interface` / `sync` 合并为
+  `services`（只干活）、`plugins`（传话筒）、`utils`（纯函数）
+- 最近更改改为 GitHub 风格单条卡片流，利用 QQ 原生 diff 代码块折叠
+
+---
+
 ## [0.21.0] — 2026-11-24
 
 > 补完 0.20.0 的清理：**AI 运营面板一并移除**，插件不再有任何 AI/模型相关代码。

@@ -2,7 +2,13 @@
   <div class="oni-sync">
     <!-- ───────────────────────── 概览 ───────────────────────── -->
     <section class="stats">
-      <div v-for="item in stats" :key="item.label" class="stat">
+      <div
+        v-for="item in stats"
+        :key="item.label"
+        class="stat"
+        :class="{ clickable: Boolean(item.kind) }"
+        @click="openStat(item.kind)"
+      >
         <span class="stat-label">{{ item.label }}</span>
         <span class="stat-value" :class="item.tone">{{ item.value }}</span>
         <span v-if="item.hint" class="stat-hint">{{ item.hint }}</span>
@@ -44,8 +50,9 @@
               :show-text="false"
             />
             <div class="counters">
-              <span class="ok">同步 {{ task.progress.synced }}</span>
-              <span class="skip">跳过 {{ task.progress.skipped }}</span>
+              <span class="cmp">比对 {{ task.progress.compared }}</span>
+              <span class="diff">差异 {{ task.progress.diffs }}</span>
+              <span class="ok">成功 {{ task.progress.synced }}</span>
               <span class="bad">失败 {{ task.progress.failed }}</span>
             </div>
             <p
@@ -73,11 +80,11 @@
         <footer v-if="task.controllable" class="task-actions" @click.stop>
           <button
             class="btn primary"
-            :disabled="isActive(task)"
+            :disabled="isActive(task) || status.locked"
             @click="control(task.id, 'start')"
           >
             <el-icon><VideoPlay /></el-icon>
-            开始
+            开始对账
           </button>
           <button
             v-if="task.state === 'paused'"
@@ -90,7 +97,7 @@
           <button
             v-else
             class="btn"
-            :disabled="task.state !== 'running'"
+            :disabled="task.state !== 'reconciling' && task.state !== 'syncing'"
             @click="control(task.id, 'pause')"
           >
             <el-icon><VideoPause /></el-icon>
@@ -151,6 +158,9 @@
           <span class="size" :class="sizeClass(item.sizeDiff)">
             {{ formatSize(item.sizeDiff) }}
           </span>
+          <span class="sync" :class="syncStatusClass(item.syncStatus)">
+            {{ syncStatusLabel(item.syncStatus) }}
+          </span>
           <span class="comment" :title="item.comment">{{ item.comment || "—" }}</span>
         </button>
 
@@ -160,13 +170,10 @@
 
         <div v-if="entries.length === 0" class="empty">
           <p>{{ loading ? "加载中…" : "暂无更改记录" }}</p>
-          <p class="empty-sub">增量同步运行后，这里按时间倒序展示原站编辑</p>
+          <p class="empty-sub">增量对账运行后，这里按时间倒序展示原站编辑</p>
         </div>
       </div>
     </section>
-
-    <!-- ───────────────────────── 忽略规则 ───────────────────────── -->
-    <IgnoreRulePanel @notify="notify" />
 
     <!-- ───────────────────────── 抽屉 ───────────────────────── -->
     <ChangeDiffDrawer
@@ -179,11 +186,26 @@
       :task="openedTask"
       @close="taskOpen = false"
     />
+    <SnapshotDrawer
+      ref="snapshotDrawer"
+      :open="snapshotOpen"
+      :status="snapshotFilter"
+      @close="snapshotOpen = false"
+      @notify="notify"
+      @changed="onSnapshotChanged"
+    />
+    <IgnoreDrawer
+      ref="ignoreDrawer"
+      :open="ignoreOpen"
+      :reload-token="ignoreToken"
+      @close="ignoreOpen = false"
+      @notify="notify"
+    />
   </div>
 </template>
 
 <script lang="ts" setup>
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { store } from "@koishijs/client";
 import {
   Close,
@@ -193,22 +215,41 @@ import {
   VideoPlay,
 } from "@element-plus/icons-vue";
 import ChangeDiffDrawer from "./components/ChangeDiffDrawer.vue";
-import IgnoreRulePanel from "./components/IgnoreRulePanel.vue";
+import IgnoreDrawer from "./components/IgnoreDrawer.vue";
+import SnapshotDrawer from "./components/SnapshotDrawer.vue";
 import TaskDetailDrawer from "./components/TaskDetailDrawer.vue";
 import { call } from "./rpc";
-import { formatISO, formatSize, formatTime, sizeClass, stateLabel } from "./format";
-import type { ChangeItem, SyncStatus, TaskId, TaskSnapshot } from "./types";
+import {
+  formatISO,
+  formatSize,
+  formatTime,
+  sizeClass,
+  stateLabel,
+  syncStatusClass,
+  syncStatusLabel,
+} from "./format";
+import type {
+  ChangeItem,
+  SnapshotFilter,
+  SyncStatus,
+  TaskId,
+  TaskSnapshot,
+} from "./types";
 
-/** 同步运维首页：任务卡片 + 最近更改；抽屉与忽略规则各自独立成组件 */
+/** 同步运维首页：对账状态 + 忽略规则 + 最近更改；明细与任务详情各自独立成抽屉 */
 const PAGE_SIZE = 50;
 
 const EMPTY: SyncStatus = {
   tasks: [],
   version: 0,
   deltaCron: "",
+  fallbackCron: "",
   logCount: 0,
-  imageIndexCount: 0,
+  snapshotCount: 0,
+  pendingCount: 0,
+  errorCount: 0,
   ignoreCount: 0,
+  locked: false,
 };
 
 const status = ref<SyncStatus>(EMPTY);
@@ -229,15 +270,51 @@ const selectedChange = ref<ChangeItem | null>(null);
 const taskOpen = ref(false);
 const openedTask = ref<TaskSnapshot | null>(null);
 
+/** 待同步 / 已熔断明细抽屉 */
+const snapshotOpen = ref(false);
+const snapshotFilter = ref<SnapshotFilter>("pending");
+const snapshotDrawer = ref<{ reload: () => Promise<void> } | null>(null);
+
+/** 忽略规则抽屉 */
+const ignoreOpen = ref(false);
+const ignoreDrawer = ref<{ reload: () => void } | null>(null);
+/** 在熔断抽屉里「忽略」后自增，抽屉下次打开时刷新 */
+const ignoreToken = ref(0);
+
 let toastTimer: number | undefined;
 let debounceTimer: number | undefined;
 
-const stats = computed(() => [
+const stats = computed<
+  Array<{
+    label: string;
+    value: string;
+    hint: string;
+    tone: string;
+    kind?: SnapshotFilter | "ignore";
+  }>
+>(() => [
   {
-    label: "同步水位",
-    value: status.value.lastSyncTime ? formatISO(status.value.lastSyncTime) : "未设置",
-    hint: "增量同步已覆盖到的时间点",
+    label: "本地快照",
+    value: `${status.value.snapshotCount}`,
+    hint: `已同步 ${Math.max(
+      0,
+      status.value.snapshotCount - status.value.pendingCount - status.value.errorCount,
+    )} · 页面 / 图片 / 模块的已同步版本`,
     tone: "",
+  },
+  {
+    label: "待同步",
+    value: `${status.value.pendingCount}`,
+    hint: "点击查看明细，可立即同步或忽略",
+    tone: status.value.pendingCount > 0 ? "is-warn" : "",
+    kind: "pending",
+  },
+  {
+    label: "已熔断",
+    value: `${status.value.errorCount}`,
+    hint: "点击查看明细，可重试或忽略",
+    tone: status.value.errorCount > 0 ? "is-danger" : "",
+    kind: "error",
   },
   {
     label: "下次增量",
@@ -246,22 +323,11 @@ const stats = computed(() => [
     tone: "",
   },
   {
-    label: "更改记录",
-    value: `${status.value.logCount}`,
-    hint: "最近更改库中条数",
-    tone: "",
-  },
-  {
-    label: "图片索引",
-    value: `${status.value.imageIndexCount}`,
-    hint: "参与增量比对的图片数",
-    tone: "",
-  },
-  {
     label: "忽略规则",
     value: `${status.value.ignoreCount ?? 0}`,
-    hint: "数据库驱动的跳过名单",
+    hint: "点击管理跳过名单",
     tone: "",
+    kind: "ignore",
   },
 ]);
 
@@ -285,12 +351,16 @@ function notify(payload: ToastPayload["type"] | ToastPayload, message?: string):
 }
 
 function isActive(task: TaskSnapshot): boolean {
-  return task.state === "running" || task.state === "paused";
+  return (
+    task.state === "reconciling" ||
+    task.state === "syncing" ||
+    task.state === "paused"
+  );
 }
 
 function percent(task: TaskSnapshot): number {
   const { current, total: all } = task.progress;
-  if (!all) return task.state === "running" ? 5 : 0;
+  if (!all) return isActive(task) ? 5 : 0;
   return Math.min(100, Math.round((current / all) * 100));
 }
 
@@ -352,6 +422,25 @@ async function control(
   notify(result.ok ? "success" : "warning", result.message);
 }
 
+/** 点击「待同步 / 已熔断 / 忽略规则」卡片打开对应抽屉 */
+function openStat(kind?: SnapshotFilter | "ignore"): void {
+  if (!kind) return;
+  if (kind === "ignore") {
+    ignoreOpen.value = true;
+    void nextTick(() => ignoreDrawer.value?.reload());
+    return;
+  }
+  snapshotFilter.value = kind;
+  snapshotOpen.value = true;
+  void nextTick(() => void snapshotDrawer.value?.reload());
+}
+
+function onSnapshotChanged(kind: "retry" | "ignore" | "sync"): void {
+  if (kind === "ignore") ignoreToken.value++;
+  void refreshStatus();
+  void reload();
+}
+
 function openDetail(item: ChangeItem): void {
   selectedChange.value = item;
   diffOpen.value = true;
@@ -367,10 +456,12 @@ watch(keyword, () => {
   debounceTimer = window.setTimeout(() => void reload(), 300);
 });
 
-// 任务结束后刷新列表（进度推送很频繁，不能每次都查）
+// 任务结束后刷新列表（进度推送很频繁，不能每次都查库）
 watch(
   () => status.value.tasks.map((task) => task.lastSummary).join("|"),
-  () => void reload(),
+  () => {
+    void reload();
+  },
 );
 
 watch(
@@ -425,6 +516,14 @@ onMounted(() => {
   font-size: 16px;
   font-weight: 600;
   color: var(--el-text-color-primary);
+
+  &.is-warn {
+    color: var(--el-color-warning);
+  }
+
+  &.is-danger {
+    color: var(--el-color-danger);
+  }
 }
 
 .stat-hint {
@@ -455,7 +554,8 @@ onMounted(() => {
     box-shadow: 0 4px 16px rgb(0 0 0 / 6%);
   }
 
-  &.state-running {
+  &.state-reconciling,
+  &.state-syncing {
     border-color: var(--el-color-primary-light-5);
   }
 
@@ -486,7 +586,8 @@ onMounted(() => {
   border-radius: 50%;
   background: var(--el-text-color-placeholder);
 
-  &.is-running {
+  &.is-reconciling,
+  &.is-syncing {
     background: var(--el-color-success);
     animation: pulse 1.6s infinite;
   }
@@ -549,15 +650,20 @@ onMounted(() => {
 
 .counters {
   display: flex;
+  flex-wrap: wrap;
   gap: 10px;
   font-size: 11px;
 
-  .ok {
-    color: var(--el-color-success);
+  .cmp {
+    color: var(--el-text-color-secondary);
   }
 
-  .skip {
-    color: var(--el-text-color-secondary);
+  .diff {
+    color: var(--el-color-warning);
+  }
+
+  .ok {
+    color: var(--el-color-success);
   }
 
   .bad {
@@ -594,6 +700,17 @@ onMounted(() => {
   gap: 6px;
   padding-top: 8px;
   border-top: 1px dashed var(--el-border-color-lighter);
+}
+
+/* ───────────────────────── 概览 ───────────────────────── */
+.stat.clickable {
+  cursor: pointer;
+  transition: border-color 0.2s, box-shadow 0.2s;
+
+  &:hover {
+    border-color: var(--el-color-primary-light-5);
+    box-shadow: 0 4px 16px rgb(0 0 0 / 6%);
+  }
 }
 
 .toast {
@@ -663,7 +780,8 @@ onMounted(() => {
 
 .change-row {
   display: grid;
-  grid-template-columns: 96px minmax(120px, 1.3fr) 100px 64px minmax(100px, 1.8fr);
+  grid-template-columns:
+    96px minmax(120px, 1.3fr) 100px 64px 68px minmax(100px, 1.8fr);
   gap: 10px;
   align-items: center;
   width: 100%;
@@ -728,6 +846,32 @@ onMounted(() => {
   }
 }
 
+.sync {
+  font-size: 11px;
+  text-align: center;
+  border-radius: 8px;
+
+  &.is-synced {
+    color: var(--el-color-success);
+    background: color-mix(in srgb, var(--el-color-success) 14%, transparent);
+  }
+
+  &.is-pending {
+    color: var(--el-color-warning);
+    background: color-mix(in srgb, var(--el-color-warning) 16%, transparent);
+  }
+
+  &.is-error {
+    color: var(--el-color-danger);
+    background: color-mix(in srgb, var(--el-color-danger) 16%, transparent);
+  }
+
+  &.is-unknown {
+    color: var(--el-text-color-placeholder);
+    background: var(--el-fill-color-light);
+  }
+}
+
 .load-more {
   width: 100%;
   padding: 10px;
@@ -766,7 +910,6 @@ onMounted(() => {
 
   .change-row {
     grid-template-columns: 1fr auto;
-    gap: 2px 8px;
 
     .time {
       grid-column: 1;
@@ -784,6 +927,12 @@ onMounted(() => {
     .user,
     .comment {
       grid-column: 1 / -1;
+    }
+
+    .sync {
+      grid-column: 2;
+      grid-row: 1;
+      padding: 0 6px;
     }
   }
 }

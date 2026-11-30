@@ -7,15 +7,21 @@
   z-index: 3000;
   display: flex;
   justify-content: flex-end;
+  overflow: hidden;
   background: rgb(0 0 0 / 35%);
 }
 
 .drawer {
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   width: min(760px, 94vw);
+  /* border-box + max-height：padding 不再把抽屉底边顶出视口（最后一行被裁掉） */
   height: 100%;
-  padding: 16px 18px;
+  max-height: 100vh;
+  max-height: 100dvh;
+  padding: 14px 18px 16px;
+  overflow: hidden;
   background: var(--el-bg-color);
   border-left: 1px solid var(--el-border-color-lighter);
 }
@@ -48,6 +54,7 @@
   margin: 10px 0 0;
   font-size: 12px;
   color: var(--el-text-color-regular);
+  overflow-wrap: anywhere;
 }
 
 .muted {
@@ -131,7 +138,9 @@
   background: var(--el-fill-color-light);
   border-radius: 9px;
 
-  &.is-running {
+  &.is-running,
+  &.is-reconciling,
+  &.is-syncing {
     color: var(--el-color-success);
     background: color-mix(in srgb, var(--el-color-success) 18%, transparent);
   }

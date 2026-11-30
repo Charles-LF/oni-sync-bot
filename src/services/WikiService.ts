@@ -42,6 +42,34 @@ export interface RecentChangeItem {
   newlen?: number;
   ns?: number;
   type?: string;
+  /** log 事件的类型：delete / move / upload … */
+  logtype?: string;
+  logaction?: string;
+  logid?: number;
+}
+
+/** 源站元数据（只读元数据，绝不读正文） */
+export interface PageMeta {
+  title: string;
+  pageid: number;
+  revid: string;
+  length: number;
+}
+
+/** 目标站元数据：有 `missing` 表示页面不存在 */
+export interface TargetPageMeta {
+  title: string;
+  missing: boolean;
+  revid: string;
+  length: number;
+  /** 最新一次编辑摘要（用于解析快照标记） */
+  comment: string;
+}
+
+export interface ImageMeta {
+  title: string;
+  sha1: string;
+  timestamp: string;
 }
 
 export interface ImageInfo {
@@ -443,7 +471,6 @@ export class WikiService {
       list: "allimages",
       ailimit: "max",
       aidir: "ascending",
-      ainamespace: 6,
       aiprop: "timestamp|url",
     });
 
@@ -516,6 +543,224 @@ export class WikiService {
       }
     }
     return result;
+  }
+
+  // ------------------------------------------------------------ 元数据（对账用）
+
+  /**
+   * 流式列出一个命名空间的页面元数据（pageid / 最新 revid / 字节数）。
+   *
+   * 用 `generator=allpages + prop=info` 一次拿齐，**不读取正文**；
+   * 每批 `batchSize` 条，调用方边处理边释放，内存占用与页面总数无关。
+   */
+  async *iteratePagesWithInfo(
+    side: WikiSide,
+    namespace: number,
+    batchSize = 50,
+  ): AsyncGenerator<PageMeta[]> {
+    const queryGen = this.getBot(side).continuedQueryGen({
+      action: "query",
+      generator: "allpages",
+      gapnamespace: namespace,
+      gaplimit: batchSize,
+      gapdir: "ascending",
+      prop: "info",
+    });
+
+    for await (const res of queryGen) {
+      const pages = normalizePages((res as any).query?.pages);
+      const batch: PageMeta[] = [];
+      for (const page of pages) {
+        if (!page?.title) continue;
+        batch.push({
+          title: String(page.title),
+          pageid: Number(page.pageid) || 0,
+          revid: String(page.lastrevid ?? ""),
+          length: Number(page.length) || 0,
+        });
+      }
+      if (batch.length > 0) yield batch;
+    }
+  }
+
+  /** 目标站页面元数据（含最新编辑摘要，用于解析同步标记） */
+  async getTargetPagesMeta(titles: string[]): Promise<Map<string, TargetPageMeta>> {
+    const result = new Map<string, TargetPageMeta>();
+    const unique = [...new Set(titles.filter(Boolean))];
+
+    for (let i = 0; i < unique.length; i += 50) {
+      const chunk = unique.slice(i, i + 50);
+      try {
+        const res: any = await this.getBot("target").request({
+          action: "query",
+          format: "json",
+          formatversion: "2",
+          prop: "revisions",
+          titles: chunk.join("|"),
+          rvprop: "ids|comment",
+          rvslots: "main",
+        });
+        for (const page of normalizePages(res?.query?.pages)) {
+          if (!page?.title) continue;
+          const revision = page.revisions?.[0];
+          result.set(String(page.title), {
+            title: String(page.title),
+            missing: Boolean(page.missing),
+            revid: String(revision?.revid ?? ""),
+            length: Number(page.length) || 0,
+            comment: String(revision?.comment ?? ""),
+          });
+        }
+      } catch (error) {
+        logger.debug(`[Wiki] 批量查询目标站页面元数据失败：${getErrorMessage(error)}`);
+      }
+    }
+    return result;
+  }
+
+  /** 流式列出源站图片元数据（标题 / sha1 / 时间戳） */
+  async *iterateImagesWithSha1(batchSize = 50): AsyncGenerator<ImageMeta[]> {
+    const queryGen = this.getBot("source").continuedQueryGen({
+      action: "query",
+      list: "allimages",
+      ailimit: batchSize,
+      aidir: "ascending",
+      aiprop: "sha1|timestamp|url",
+    });
+
+    for await (const res of queryGen) {
+      const batch = ((res as any).query?.allimages ?? []) as any[];
+      const images: ImageMeta[] = batch
+        .filter((image) => image?.title)
+        .map((image) => ({
+          title: String(image.title),
+          sha1: String(image.sha1 ?? ""),
+          timestamp: String(image.timestamp ?? ""),
+        }));
+      if (images.length > 0) yield images;
+    }
+  }
+
+  /** 目标站图片 sha1（缺图时 missing 为 true） */
+  async getTargetImagesSha1(
+    titles: string[],
+  ): Promise<Map<string, { sha1: string; missing: boolean }>> {
+    const result = new Map<string, { sha1: string; missing: boolean }>();
+    const unique = [...new Set(titles.filter(Boolean))];
+
+    for (let i = 0; i < unique.length; i += 50) {
+      const chunk = unique.slice(i, i + 50);
+      try {
+        const res: any = await this.getBot("target").request({
+          action: "query",
+          format: "json",
+          formatversion: "2",
+          prop: "imageinfo",
+          titles: chunk.join("|"),
+          iiprop: "sha1",
+        });
+        for (const page of normalizePages(res?.query?.pages)) {
+          if (!page?.title) continue;
+          const info = page.imageinfo?.[0];
+          result.set(String(page.title), {
+            sha1: String(info?.sha1 ?? ""),
+            missing: Boolean(page.missing) || !info,
+          });
+        }
+      } catch (error) {
+        logger.debug(`[Wiki] 批量查询目标站图片 sha1 失败：${getErrorMessage(error)}`);
+      }
+    }
+    return result;
+  }
+
+  /** 读取页面正文 + 源站最新 revid（一次请求，省一次往返） */
+  async getPageContentWithRevision(
+    side: WikiSide,
+    title: string,
+  ): Promise<{ content: string; revid: string; timestamp: string }> {
+    const res: any = await this.getBot(side).request({
+      action: "query",
+      format: "json",
+      formatversion: "2",
+      prop: "revisions",
+      titles: title,
+      rvprop: "content|ids|timestamp",
+      rvslots: "main",
+    });
+    const page = normalizePages(res?.query?.pages)[0];
+    if (!page || page.missing) {
+      return { content: "", revid: "", timestamp: "" };
+    }
+    const revision = page.revisions?.[0];
+    const content =
+      revision?.slots?.main?.content ??
+      revision?.slots?.main?.["*"] ??
+      revision?.content ??
+      revision?.["*"] ??
+      "";
+    return {
+      content: cleanPageText(String(content)).trimEnd(),
+      revid: String(revision?.revid ?? ""),
+      timestamp: String(revision?.timestamp ?? ""),
+    };
+  }
+
+  /** 源站页面的最新 revid（强制同步后写回快照用） */
+  async getLatestRevision(title: string): Promise<string> {
+    try {
+      const res: any = await this.getBot("source").request({
+        action: "query",
+        format: "json",
+        formatversion: "2",
+        prop: "revisions",
+        titles: title,
+        rvprop: "ids",
+      });
+      const page = normalizePages(res?.query?.pages)[0];
+      return String(page?.revisions?.[0]?.revid ?? "");
+    } catch {
+      return "";
+    }
+  }
+
+  /** 删除目标站页面（已不存在视为成功） */
+  async deletePage(side: WikiSide, title: string, reason: string): Promise<boolean> {
+    try {
+      await this.getBot(side).delete(title, reason);
+      return true;
+    } catch (error) {
+      const message = getErrorMessage(error);
+      if (/missingtitle|does not exist|nosuchpage/i.test(message)) return true;
+      logger.debug(`[Wiki] 删除 ${title} 失败：${message}`);
+      return false;
+    }
+  }
+
+  /** 查移动日志的目标标题（recentchanges 不含 rcparams，单独查一次） */
+  async getMoveTarget(oldTitle: string): Promise<string> {
+    try {
+      const res: any = await this.getBot("source").request({
+        action: "query",
+        format: "json",
+        formatversion: "2",
+        list: "logevents",
+        letype: "move",
+        letitle: oldTitle,
+        leprop: "details|title",
+        lelimit: 1,
+        ledir: "older",
+      });
+      const event = res?.query?.logevents?.[0];
+      const target =
+        event?.params?.target_title ??
+        event?.params?.target ??
+        (Array.isArray(event?.params) ? event.params[4] : "");
+      return String(target ?? "");
+    } catch (error) {
+      logger.debug(`[Wiki] 查询 ${oldTitle} 的移动目标失败：${getErrorMessage(error)}`);
+      return "";
+    }
   }
 
   async downloadImage(url: string): Promise<Buffer> {
@@ -611,24 +856,43 @@ export class WikiService {
 
   // ------------------------------------------------------------ recentchanges / 贡献者
 
+  /**
+   * 按 `rccontinue` 游标翻页拉取最近更改（显式 while 循环，不依赖 continuedQueryGen）。
+   *
+   * 类型包含 `edit|new|log`：删除 / 移动都是 log 事件，必须单独处理；
+   * 命名空间包含 `0|6|828`：主命名空间页面、文件、模块。
+   */
   async *iterateRecentChanges(
     startIso: string,
     endIso: string,
   ): AsyncGenerator<RecentChangeItem[]> {
-    const queryGen = this.getBot("source").continuedQueryGen({
-      action: "query",
-      list: "recentchanges",
-      rcstart: startIso,
-      rcend: endIso,
-      rcdir: "newer",
-      rctype: "edit|new",
-      rcnamespace: 0,
-      rclimit: "max",
-      rcprop: "title|user|comment|timestamp|ids|sizes",
-    });
+    let rccontinue: string | undefined;
+    let guard = 0;
 
-    for await (const res of queryGen) {
-      yield ((res as any).query?.recentchanges ?? []) as RecentChangeItem[];
+    while (guard++ < 200) {
+      const params: Record<string, any> = {
+        action: "query",
+        format: "json",
+        formatversion: "2",
+        list: "recentchanges",
+        rcstart: startIso,
+        rcend: endIso,
+        rcdir: "newer",
+        rctype: "edit|new|log",
+        rcnamespace: "0|6|828",
+        rclimit: "max",
+        rcprop: "title|user|comment|timestamp|ids|sizes|loginfo",
+      };
+      if (rccontinue) params.rccontinue = rccontinue;
+
+      const res: any = await this.getBot("source").request(params);
+
+      const batch = (res?.query?.recentchanges ?? []) as RecentChangeItem[];
+      if (batch.length > 0) yield batch;
+
+      const next = res?.continue?.rccontinue;
+      if (!next) return;
+      rccontinue = String(next);
     }
   }
 
@@ -700,7 +964,28 @@ export class WikiService {
   }
 }
 
+/** 写入 BWiki 的编辑摘要里带上源站版本，基线对账时可直接比对 */
+export function buildSyncSummary(user: string, revid?: string): string {
+  const base = `由：${user} 触发更改，此时同步`;
+  return revid ? `${base}（oni-sync rev ${revid}）` : base;
+}
+
+const REVISION_MARKER_RE = /oni-sync rev (\d+)/;
+
+/** 从编辑摘要里解析源站 revid（老数据没有标记时返回空串） */
+export function parseRevisionMarker(comment: string | undefined): string {
+  const match = REVISION_MARKER_RE.exec(comment ?? "");
+  return match ? match[1] : "";
+}
+
 // ------------------------------------------------------------ 纯辅助
+
+/** formatversion=2 返回数组，旧版返回以 pageid 为键的对象；统一成数组 */
+function normalizePages(pages: unknown): any[] {
+  if (!pages) return [];
+  if (Array.isArray(pages)) return pages;
+  return Object.values(pages as Record<string, any>);
+}
 
 function extractPageText(res: any): string {
   if (!res) return "";

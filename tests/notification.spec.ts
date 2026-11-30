@@ -7,13 +7,17 @@ import type { ChangeItem } from "../src/services/DatabaseService";
 
 const ctx = {
   setTimeout: (_fn: () => void, _ms: number) => () => {},
+  on: () => () => {},
 } as any;
 
 function createService(options: {
   channels?: string[];
   preview?: string;
   diff?: string;
-  sender?: (channelId: string, message: string) => Promise<unknown>;
+  sender?: (
+    channelId: string,
+    payload: { text: string; actions: Array<{ label: string; url: string }> },
+  ) => Promise<unknown>;
 }) {
   const config = {
     syncCron: "15 * * * *",
@@ -167,13 +171,16 @@ describe("SyncService.buildGitHubStyleMessage", () => {
 });
 
 describe("SyncService.processNotificationQueue", () => {
-  it("逐条发送到规范化后的频道，并在发送后等待限流间隔", async () => {
-    const sent: Array<{ channelId: string; message: string }> = [];
+  it("逐条发送到规范化后的频道，附带两个按钮，并等待限流间隔", async () => {
+    const sent: Array<{
+      channelId: string;
+      payload: { text: string; actions: Array<{ label: string; url: string }> };
+    }> = [];
     const service = createService({
       channels: ["group:123"],
       diff: "-old\n+new",
-      sender: async (channelId, message) => {
-        sent.push({ channelId, message });
+      sender: async (channelId, payload) => {
+        sent.push({ channelId, payload });
       },
     });
 
@@ -183,7 +190,11 @@ describe("SyncService.processNotificationQueue", () => {
 
     assert.equal(sent.length, 1);
     assert.equal(sent[0].channelId, "123", "group: 前缀应被去掉");
-    assert.ok(sent[0].message.includes("🏷️ 页面：电解器"));
+    assert.ok(sent[0].payload.text.includes("🏷️ 页面：电解器"));
+    assert.deepEqual(
+      sent[0].payload.actions.map((action) => action.label),
+      ["查看对比", "同步记录"],
+    );
     assert.ok(elapsed >= 1400, `应等待约 1.5s，实际 ${elapsed}ms`);
   });
 

@@ -60,16 +60,25 @@ function createCronScheduler(ctx: Context): CronScheduler {
     job.info.next = next;
 
     const delay = Math.max(0, next.getTime() - Date.now());
-    job.timer = ctx.setTimeout(
-      () => {
-        if (delay > MAX_DELAY) {
-          scheduleNext(id);
-          return;
-        }
-        void fire(id);
-      },
-      Math.min(delay, MAX_DELAY),
-    );
+    try {
+      job.timer = ctx.setTimeout(
+        () => {
+          if (delay > MAX_DELAY) {
+            scheduleNext(id);
+            return;
+          }
+          void fire(id);
+        },
+        Math.min(delay, MAX_DELAY),
+      );
+    } catch (error) {
+      // 上下文已失活（HMR / 插件卸载）
+      job.cancelled = true;
+      job.timer = undefined;
+      logger.debug(
+        `定时任务「${job.info.name}」停止排期：${getErrorMessage(error)}`,
+      );
+    }
   };
 
   const fire = async (id: string): Promise<void> => {
@@ -148,6 +157,7 @@ export class SyncPlugin {
   };
 
   private deltaJobId = "";
+  private fallbackJobId = "";
   private readonly platform: string;
   private readonly cron: CronScheduler;
 
@@ -164,7 +174,7 @@ export class SyncPlugin {
   }
 
   private setupNotification(ctx: Context): void {
-    ctx.oniSync.setNotificationSender(async (channelId, message) => {
+    ctx.oniSync.setNotificationSender(async (channelId, payload) => {
       const bots = [...ctx.bots].filter(
         (bot) => bot.platform === this.platform && bot.isActive,
       );
@@ -174,10 +184,32 @@ export class SyncPlugin {
         );
       }
 
-      // QQ 必须走 `qq:markdown` 元素，适配器才会设置 msg_type=MARKDOWN，
-      // 客户端的原生代码块折叠才会生效；纯字符串只会发成普通文本。
+      // QQ 必须走 `qq:markdown` + `button` 元素：适配器才会设置 msg_type=MARKDOWN，
+      // 客户端原生代码块折叠与底部按钮才会生效；纯字符串只会发成普通文本。
       const content =
-        this.platform === "qq" ? h("qq:markdown", {}, message) : message;
+        this.platform === "qq"
+          ? [
+              h("qq:markdown", {}, payload.text),
+              h("button-group", {}, [
+                ...payload.actions.map((action, index) =>
+                  h(
+                    "button",
+                    {
+                      id: `oni-sync-${index}`,
+                      type: "link",
+                      href: action.url,
+                      class: index === 0 ? "primary" : undefined,
+                    },
+                    action.label,
+                  ),
+                ),
+              ]),
+            ]
+          : [
+              payload.text,
+              "",
+              ...payload.actions.map((action) => `${action.label}：${action.url}`),
+            ].join("\n");
 
       let lastError: unknown;
       for (const bot of bots) {
@@ -204,21 +236,43 @@ export class SyncPlugin {
       async () => {
         const result = await ctx.oniSync.startDelta("cron");
         if (!result.ok) {
-          logger.warn(`[同步任务] 定时增量同步被跳过：${result.message}`);
+          logger.warn(`[同步任务] 定时增量对账被跳过：${result.message}`);
         }
       },
-      "增量同步（页面 + 图片）",
+      "增量对账（recentchanges + 快照比对）",
     );
 
     if (!this.deltaJobId) {
       logger.error(
-        `[同步任务] 增量同步的 cron 表达式非法「${this.config.syncCron}」，定时同步已停用`,
+        `[同步任务] 增量对账的 cron 表达式非法「${this.config.syncCron}」，定时同步已停用`,
       );
     }
 
     ctx.oniSync.setNextDeltaProvider(
       () =>
         this.cron.list().find((job) => job.id === this.deltaJobId)?.next?.getTime(),
+    );
+
+    this.fallbackJobId = cron(
+      this.config.syncFallbackCron || "0 4 * * *",
+      async () => {
+        const result = await ctx.oniSync.startFallback("cron");
+        if (!result.ok) {
+          logger.warn(`[同步任务] 每日兜底扫描被跳过：${result.message}`);
+        }
+      },
+      "每日兜底扫描（全量元数据对账）",
+    );
+
+    if (!this.fallbackJobId) {
+      logger.error(
+        `[同步任务] 兜底扫描的 cron 表达式非法「${this.config.syncFallbackCron}」，兜底对账已停用`,
+      );
+    }
+
+    ctx.oniSync.setNextFallbackProvider(
+      () =>
+        this.cron.list().find((job) => job.id === this.fallbackJobId)?.next?.getTime(),
     );
 
     cron(
@@ -259,26 +313,64 @@ export class SyncPlugin {
     return false;
   }
 
+  /** 把单条强制同步的结果转成一句回复 */
+  private describeResult(
+    label: string,
+    title: string,
+    result: { success: boolean; reason?: string; detail?: string },
+  ): string {
+    if (result.success) {
+      return `✅ 已强制同步${label}：${title}`;
+    }
+    if (result.reason === "busy") {
+      return `⚠️ ${result.detail ?? "同步任务正在运行，请稍后再试"}`;
+    }
+    return `❌ 同步${label}失败：${title}（${result.detail ?? result.reason ?? "未知错误"}）`;
+  }
+
   private registerCommands(ctx: Context): void {
     ctx
-      .command("sync <pageTitle:string>", "同步指定页面", { authority: 4 })
+      // 命令名直接用 `sync`：Koishi 会为 `sync.page` 之类的名字自动建一个同名父命令，
+      // 再给 `sync.page` 加 `sync` 别名就会撞车（duplicate command names: "sync"）。
+      .command("sync <pageTitle:text>", "强制同步指定页面（忽略快照）", {
+        authority: 4,
+      })
+      .alias("sync.page")
       .action(async (_argv, pageTitle) => {
         if (!(await this.ensureReady())) {
           return "❌ Wiki 机器人未就绪，请检查登录配置或查看日志";
         }
-        try {
-          const result = await ctx.oniSync.syncSinglePage(pageTitle, "sync-bot");
-          return result.success
-            ? `✅ 已尝试同步页面：${pageTitle}`
-            : `❌ 同步页面失败：${pageTitle}（${result.reason ?? "未知错误"}）`;
-        } catch (error) {
-          logger.error(`同步页面 ${pageTitle} 失败，错误信息：${error}`);
-          return `❌ 同步页面失败：${pageTitle}`;
-        }
+        const result = await ctx.oniSync.syncSinglePage(pageTitle, "sync-bot");
+        return this.describeResult("页面", pageTitle, result);
       });
 
     ctx
-      .command("sync.incrementalUpdate", "按水位同步最近的编辑与图片", {
+      .command("sync.image <imgTitle:text>", "强制同步指定图片（忽略快照）", {
+        authority: 4,
+      })
+      .alias("sync.img")
+      .action(async (_argv, imgTitle) => {
+        if (!(await this.ensureReady())) {
+          return "❌ Wiki 机器人未就绪，请检查登录配置或查看日志";
+        }
+        const result = await ctx.oniSync.syncSingleImage(imgTitle);
+        return this.describeResult("图片", imgTitle, result);
+      });
+
+    ctx
+      .command("sync.module <moduleTitle:text>", "强制同步指定模块（忽略快照）", {
+        authority: 2,
+      })
+      .action(async (_argv, moduleTitle) => {
+        if (!(await this.ensureReady())) {
+          return "❌ Wiki 机器人未就绪，请检查登录配置或查看日志";
+        }
+        const result = await ctx.oniSync.syncSingleModule(moduleTitle, "sync-bot");
+        return this.describeResult("模块", moduleTitle, result);
+      });
+
+    ctx
+      .command("sync.incrementalUpdate", "按 recentchanges 对账并入队", {
         authority: 1,
       })
       .alias("增量更新")
@@ -290,29 +382,66 @@ export class SyncPlugin {
       });
 
     ctx
-      .command("sync.status", "查看同步任务状态", { authority: 1 })
+      .command("sync.reconcile [scope:string]", "全量对账（默认 all）", {
+        authority: 4,
+      })
+      .alias("对账")
+      .action(async (_argv, scope = "all") => {
+        const normalized = scope.trim().toLowerCase();
+        const allowed = ["all", "page", "image", "module"];
+        if (!allowed.includes(normalized)) {
+          return "📖 用法：sync.reconcile [all|page|image|module]";
+        }
+        const result = await ctx.oniSync.startReconcile(
+          normalized as "all" | "page" | "image" | "module",
+          "command",
+        );
+        const hint =
+          normalized === "module" ? "（模块不自动同步，请在控制台逐条手动同步）" : "";
+        return result.ok
+          ? `✅ ${result.message}${hint}，详见控制台「同步运维」`
+          : `⚠️ ${result.message}`;
+      });
+
+    ctx
+      .command("sync.status", "查看同步任务与快照状态", { authority: 1 })
       .action(async () => {
         const status = ctx.oniSync.status();
         const stateText: Record<string, string> = {
           idle: "空闲",
-          running: "运行中",
+          reconciling: "比对中",
+          syncing: "同步中",
           paused: "已暂停",
           stopped: "已停止",
         };
-        const nextRun = status.nextDeltaAt
+        const nextDelta = status.nextDeltaAt
           ? new Date(status.nextDeltaAt).toLocaleString()
+          : "未排期";
+        const nextFallback = status.nextFallbackAt
+          ? new Date(status.nextFallbackAt).toLocaleString()
           : "未排期";
 
         const lines = [
-          `📊 下次增量同步：${nextRun}（${status.deltaCron}）`,
-          status.lastSyncTime ? `水位：${status.lastSyncTime}` : "水位：未设置",
+          `📊 快照：${status.snapshotCount} 条（待同步 ${status.pendingCount} / 已熔断 ${status.errorCount}）`,
+          `📊 下次增量：${nextDelta}（${status.deltaCron}）`,
+          `📊 下次兜底：${nextFallback}（${status.fallbackCron}）`,
+          status.locked
+            ? `🔒 正在执行：${status.lockLabel ?? "同步任务"}`
+            : "🔓 当前无同步任务",
         ];
+
+        if (status.lastReconcileAt) {
+          lines.push(`上次对账：${status.lastReconcileAt}`);
+        }
+
         for (const task of status.tasks) {
           const progress = task.progress;
           lines.push(
             `${task.label}：${stateText[task.state] ?? task.state}` +
-              (task.state === "running" || task.state === "paused"
-                ? ` ${progress.phase} ${progress.current}/${progress.total || "?"}`
+              (task.state === "reconciling" ||
+              task.state === "syncing" ||
+              task.state === "paused"
+                ? ` ${progress.phase} 比对 ${progress.compared} / 差异 ${progress.diffs} / 成功 ${progress.synced}`
                 : task.lastSummary
                   ? `（${task.lastSummary}）`
                   : ""),
@@ -322,78 +451,40 @@ export class SyncPlugin {
       });
 
     ctx
-      .command("sync.allpages", "同步所有页面", { authority: 4 })
+      .command("sync.allpages", "全量对账页面并按差异入队", { authority: 4 })
       .action(async () => {
-        const result = await ctx.oniSync.control({
-          taskId: "pages",
-          action: "start",
-        });
+        const result = await ctx.oniSync.startReconcile("page", "command");
         return result.ok
           ? `✅ ${result.message}，详见控制台「同步运维」`
           : `⚠️ ${result.message}`;
       });
 
     ctx
-      .command("sync.module <moduleTitle:string>", "同步指定模块", {
-        authority: 4,
+      .command("sync.allimages", "全量对账图片并按差异入队", { authority: 4 })
+      .alias("sync.allimgs")
+      .action(async () => {
+        const result = await ctx.oniSync.startReconcile("image", "command");
+        return result.ok
+          ? `✅ ${result.message}，详见控制台「同步运维」`
+          : `⚠️ ${result.message}`;
+      });
+
+    ctx
+      .command("sync.allmodules", "手动比对模块差异（模块不自动同步）", {
+        authority: 2,
       })
-      .action(async (_argv, moduleTitle) => {
-        if (!(await this.ensureReady())) {
-          return "❌ Wiki 机器人未就绪，请检查登录配置或查看日志";
-        }
-        try {
-          const result = await ctx.oniSync.syncSingleModule(
-            moduleTitle,
-            "sync-bot",
-          );
-          return result.success
-            ? `✅ 已尝试同步模块：${moduleTitle}`
-            : `❌ 同步模块失败：${moduleTitle}（${result.reason ?? "未知错误"}）`;
-        } catch (error) {
-          logger.error(`同步模块 ${moduleTitle} 失败，错误信息：${error}`);
-          return `❌ 同步模块失败：${moduleTitle}`;
-        }
-      });
-
-    ctx
-      .command("sync.allmodules", "同步所有模块", { authority: 4 })
       .action(async () => {
-        const result = await ctx.oniSync.control({
-          taskId: "modules",
-          action: "start",
-        });
+        const result = await ctx.oniSync.startReconcile("module", "command");
         return result.ok
-          ? `✅ ${result.message}，详见控制台「同步运维」`
+          ? `✅ ${result.message}（模块不自动同步，请在控制台「待同步」逐条手动同步）`
           : `⚠️ ${result.message}`;
       });
 
     ctx
-      .command("sync.img <imgTitle:string>", "同步指定图片", { authority: 4 })
-      .action(async (_argv, imgTitle) => {
-        if (!(await this.ensureReady())) {
-          return "❌ Wiki 机器人未就绪，请检查登录配置或查看日志";
-        }
-        try {
-          const result = await ctx.oniSync.syncSingleImage(imgTitle);
-          return result.success
-            ? `✅ 已尝试同步图片：${imgTitle}`
-            : `❌ 同步图片失败：${imgTitle}（${result.reason ?? "未知错误"}）`;
-        } catch (error) {
-          logger.error(`同步图片 ${imgTitle} 失败，错误信息：${error}`);
-          return `❌ 同步图片失败：${imgTitle}`;
-        }
-      });
-
-    ctx
-      .command("sync.allimgs", "同步所有图片", { authority: 4 })
+      .command("sync.retryAlerts", "重试全部已熔断条目", { authority: 4 })
       .action(async () => {
-        const result = await ctx.oniSync.control({
-          taskId: "images",
-          action: "start",
-        });
-        return result.ok
-          ? `✅ ${result.message}，详见控制台「同步运维」`
-          : `⚠️ ${result.message}`;
+        const result = await ctx.oniSync.retryAllSnapshots();
+        return result.ok ? `✅ ${result.message}` : `⚠️ ${result.message}`;
       });
 
     ctx
@@ -418,7 +509,7 @@ export class SyncPlugin {
       .command(
         "sync.ignore.add <type:string> <name:string> [reason:text]",
         "添加忽略规则：不再同步指定的页面 / 图片 / 模块",
-        { authority: 4 },
+        { authority: 2 },
       )
       .alias("忽略添加")
       .action(async (_argv, type, name, reason) => {
@@ -433,7 +524,7 @@ export class SyncPlugin {
       .command(
         "sync.ignore.remove <type:string> <name:string>",
         "移除忽略规则",
-        { authority: 4 },
+        { authority: 2 },
       )
       .alias("忽略移除")
       .action(async (_argv, type, name) => {
@@ -446,7 +537,7 @@ export class SyncPlugin {
 
     ctx
       .command("sync.ignore.list [type:string]", "查看忽略规则", {
-        authority: 4,
+        authority: 2,
       })
       .alias("忽略列表")
       .action(async (_argv, type) => {

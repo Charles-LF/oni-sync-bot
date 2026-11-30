@@ -5,6 +5,9 @@ import {} from "@koishijs/plugin-server";
 import type { Config } from "../config";
 import type {
   ControlResult,
+  SnapshotActionResult,
+  SnapshotListPayload,
+  SnapshotListResult,
   SyncControlPayload,
   SyncIgnorePayload,
   SyncIgnoreResult,
@@ -41,6 +44,19 @@ declare module "@koishijs/console" {
     "sync/ignore/list"(payload?: { type?: string }): Promise<StoredIgnoreRule[]>;
     "sync/ignore/add"(payload: SyncIgnorePayload): Promise<SyncIgnoreResult>;
     "sync/ignore/remove"(payload: SyncIgnorePayload): Promise<SyncIgnoreResult>;
+    /** 待同步 / 熔断明细列表 */
+    "sync/snapshot/list"(payload: SnapshotListPayload): Promise<SnapshotListResult>;
+    /** 重试单条（重置熔断） */
+    "sync/snapshot/retry"(payload: { snapshotId: string }): Promise<SnapshotActionResult>;
+    /** 重试全部熔断条目 */
+    "sync/snapshot/retryAll"(): Promise<SnapshotActionResult>;
+    /** 立即同步单条 */
+    "sync/snapshot/sync"(payload: { snapshotId: string }): Promise<SnapshotActionResult>;
+    /** 加入忽略名单 */
+    "sync/snapshot/ignore"(payload: {
+      snapshotId: string;
+      reason?: string;
+    }): Promise<SnapshotActionResult>;
     /** 仅用于文档：服务端通过 broadcast 推送实时日志 */
     "sync/log"(payload: SyncLogEvent): void;
   }
@@ -81,9 +97,7 @@ export class ConsolePlugin {
       try {
         void ctx.get("console")?.broadcast("sync/log", event, { authority: 0 });
       } catch (error) {
-        this.ctx
-          .logger("oni-sync-bot")
-          .debug("广播同步日志失败", error);
+        this.ctx.logger("oni-sync-bot").debug("广播同步日志失败", error);
       }
     });
 
@@ -95,9 +109,11 @@ export class ConsolePlugin {
     ctx.console.addListener("sync/status", () => ctx.oniSync.status(), {
       authority: 0,
     });
-    ctx.console.addListener("sync/logs", (payload) => ctx.oniSync.listChanges(payload), {
-      authority: 0,
-    });
+    ctx.console.addListener(
+      "sync/logs",
+      (payload) => ctx.oniSync.listChanges(payload),
+      { authority: 0 },
+    );
     ctx.console.addListener(
       "sync/detail",
       (payload) => ctx.oniSync.getChangeDetail(payload.id),
@@ -117,18 +133,47 @@ export class ConsolePlugin {
       (payload) => ctx.oniSync.listIgnoreRules(payload?.type),
       { authority: 0 },
     );
-    ctx.console.addListener("sync/control", (payload) => ctx.oniSync.control(payload), {
-      authority: 4,
-    });
+    ctx.console.addListener(
+      "sync/snapshot/list",
+      (payload) => ctx.oniSync.listSnapshots(payload),
+      { authority: 0 },
+    );
+    ctx.console.addListener(
+      "sync/control",
+      (payload) => ctx.oniSync.control(payload),
+      { authority: 4 },
+    );
+    // 忽略名单是日常运维操作：权限 2 即可（增删都在「忽略规则」抽屉里）
     ctx.console.addListener(
       "sync/ignore/add",
       (payload) => ctx.oniSync.addIgnoreRule(payload),
-      { authority: 4 },
+      { authority: 2 },
     );
     ctx.console.addListener(
       "sync/ignore/remove",
       (payload) => ctx.oniSync.removeIgnoreRule(payload),
-      { authority: 4 },
+      { authority: 2 },
+    );
+    // 单条重试 / 立即同步 / 忽略：权限 2 即可
+    ctx.console.addListener(
+      "sync/snapshot/retry",
+      (payload) => ctx.oniSync.retrySnapshot(payload.snapshotId),
+      { authority: 2 },
+    );
+    ctx.console.addListener(
+      "sync/snapshot/retryAll",
+      () => ctx.oniSync.retryAllSnapshots(),
+      { authority: 2 },
+    );
+    ctx.console.addListener(
+      "sync/snapshot/sync",
+      (payload) => ctx.oniSync.syncSnapshotNow(payload.snapshotId),
+      { authority: 2 },
+    );
+    ctx.console.addListener(
+      "sync/snapshot/ignore",
+      (payload) => ctx.oniSync.ignoreSnapshot(payload.snapshotId, payload.reason),
+      { authority: 2 },
     );
   }
 
