@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   generatePinyinInfo,
   getErrorMessage,
+  isPermanentApiError,
   formatWikiTime,
   normalizeChannelId,
   truncateComment,
@@ -75,6 +76,57 @@ describe("utils/tools", () => {
 
     it("普通对象走 String()", () => {
       assert.equal(getErrorMessage({ a: 1 }), "[object Object]");
+    });
+
+    it("展开 AggregateError，并带出平台返回的 message / code", () => {
+      const httpError = Object.assign(new Error("Bad Request"), {
+        response: {
+          status: 400,
+          data: { message: "请求的资源不存在(用户/群已注销)", code: 11255 },
+        },
+      });
+      const aggregate = new AggregateError([httpError]);
+
+      assert.equal(aggregate.message, "", "适配器抛出的 AggregateError 自身没有 message");
+      assert.equal(
+        getErrorMessage(aggregate),
+        "Bad Request（请求的资源不存在(用户/群已注销) 11255）",
+      );
+    });
+
+    it("只有平台详情、没有 message 时直接给出详情", () => {
+      const error = { response: { status: 401, data: { message: "鉴权失败", code: 11201 } } };
+      assert.equal(getErrorMessage(error), "鉴权失败 11201");
+    });
+  });
+
+  describe("isPermanentApiError", () => {
+    const httpError = (status: number, message: string, code?: number) =>
+      Object.assign(new Error(status >= 500 ? "Server Error" : "Bad Request"), {
+        response: { status, data: { message, code } },
+      });
+
+    it("群 ID 失效等 4xx 判为不可恢复", () => {
+      const error = new AggregateError([
+        httpError(400, "请求的资源不存在(用户/群已注销)", 11255),
+      ]);
+      assert.equal(isPermanentApiError(error), true);
+    });
+
+    it("401 鉴权（token 预热）仍可重试", () => {
+      assert.equal(isPermanentApiError(httpError(401, "鉴权失败", 11201)), false);
+    });
+
+    it("429 频控仍可重试", () => {
+      assert.equal(isPermanentApiError(httpError(429, "too many requests")), false);
+    });
+
+    it("没有响应体的网络错误仍可重试", () => {
+      assert.equal(isPermanentApiError(new Error("ECONNRESET")), false);
+    });
+
+    it("5xx 仍可重试", () => {
+      assert.equal(isPermanentApiError(httpError(502, "Bad Gateway")), false);
     });
   });
 

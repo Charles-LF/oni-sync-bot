@@ -46,8 +46,19 @@ export interface NotifyConfig {
   notifyBotPlatform?: string;
   /** 卡片「同步记录」按钮跳转的控制台地址；留空用 https://<domain>/ */
   notifyConsoleUrl?: string;
-  /** 每个频道每分钟最多发送多少条主动消息（官方群推送限制 60 条/分钟） */
+  /** 每个频道每分钟最多发送多少条主动消息（QQ 官方单群 20 条/分钟） */
   notifyPerMinute?: number;
+  /** 每个频道每天最多发送多少条主动消息（QQ 官方单群 1000 条/天） */
+  notifyDailyLimit?: number;
+  /** 待推送队列超过这个条数就降级成一条汇总，不再逐条发 */
+  notifyBurstThreshold?: number;
+  /**
+   * 每个频道每月主动消息上限（0 = 不限制）。
+   *
+   * QQ 官方的「主动消息」按月计额度，管理员隔几小时回复工单时用的就是主动消息；
+   * 额度用尽后平台会直接拒发，这里提前拦住并告警，避免把配额耗在可聚合的通知上。
+   */
+  notifyMonthlyLimit?: number;
 }
 
 export const NotifyConfig: Schema<NotifyConfig> = Schema.object({
@@ -64,11 +75,63 @@ export const NotifyConfig: Schema<NotifyConfig> = Schema.object({
     .default(""),
   notifyPerMinute: Schema.natural()
     .description(
-      "每个频道每分钟最多发送多少条主动消息。QQ 官方群推送限制为 60 条/分钟；调低更保守，不要超过 60",
+      "每个频道每分钟最多发送多少条主动消息。QQ 官方单群限制 20 条/分钟，调低更保守",
     )
-    .default(60)
+    .default(20)
     .min(1)
     .max(60),
+  notifyDailyLimit: Schema.natural()
+    .description(
+      "每个频道每天最多发送多少条主动消息。QQ 官方单群限制 1000 条/天，默认留 10 条余量",
+    )
+    .default(990)
+    .min(1)
+    .max(100000),
+  notifyBurstThreshold: Schema.natural()
+    .description(
+      "待推送队列超过该条数时降级为一条汇总消息（只推前 5 条摘要），剩余详情仅入库",
+    )
+    .default(10)
+    .min(1)
+    .max(100),
+  notifyMonthlyLimit: Schema.natural()
+    .description(
+      "每个频道每月主动消息上限（0 = 不限制）。QQ 的主动消息按月计额度，用完平台会拒发；" +
+        "工单回复这类隔几小时才发的消息属于主动消息，留一点余量更稳妥",
+    )
+    .default(0)
+    .min(0)
+    .max(1000000),
+});
+
+/** 反馈工单 */
+export interface FeedbackConfig {
+  /** 同一用户两次提交的最小间隔（分钟），0 = 关闭冷却 */
+  feedbackCooldownMinutes?: number;
+  /** 新工单提醒推送到哪些群；留空则用 notifyGroupIds */
+  feedbackNotifyGroupIds?: string[];
+  /** 新工单提醒卡片里 @ 谁（管理员 openid），留空则不 @ */
+  feedbackNotifyUserIds?: string[];
+}
+
+export const FeedbackConfig: Schema<FeedbackConfig> = Schema.object({
+  feedbackCooldownMinutes: Schema.natural()
+    .description(
+      "同一用户两次提交反馈的最小间隔（分钟），0 表示不限制。用于防止恶意刷屏把库写爆",
+    )
+    .default(10)
+    .min(0)
+    .max(1440),
+  feedbackNotifyGroupIds: Schema.array(Schema.string())
+    .description(
+      '新工单提醒推送群（管理员群），留空则沿用 notifyGroupIds。填 ["group:xxx"] 这样的完整频道 ID',
+    )
+    .default([]),
+  feedbackNotifyUserIds: Schema.array(Schema.string())
+    .description(
+      "新工单提醒卡片里 @ 的管理员（QQ openid / 用户 ID），留空则不 @",
+    )
+    .default([]),
 });
 
 /** 定时任务 */
@@ -150,6 +213,7 @@ export interface Config
   extends AccountConfig,
     SiteConfig,
     NotifyConfig,
+    FeedbackConfig,
     ScheduleConfig,
     DeltaSyncConfig {}
 
@@ -157,6 +221,7 @@ export const Config: Schema<Config> = Schema.intersect([
   AccountConfig,
   SiteConfig,
   NotifyConfig,
+  FeedbackConfig,
   ScheduleConfig,
   DeltaSyncConfig,
 ] as const);

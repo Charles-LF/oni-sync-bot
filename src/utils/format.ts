@@ -54,6 +54,24 @@ export function sanitizeCodeBlock(text: string): string {
 }
 
 /**
+ * 给 diff 的 + / - / 空格标记后面补一个空格。
+ *
+ * QQ 的 monospace 代码块里 `+正文` 会贴在一起很难读，
+ * 补成 `+ 正文` 后行首标记与内容有固定间隔（已经是空格的不重复补）。
+ */
+export function padDiffGutter(lines: string[]): string[] {
+  return lines.map((line) => {
+    const marker = line[0];
+    if (!marker) return line;
+    if (marker !== "+" && marker !== "-" && marker !== " ") return line;
+
+    const rest = line.slice(1);
+    if (rest.startsWith(" ")) return line;
+    return `${marker} ${rest}`;
+  });
+}
+
+/**
  * 截断 diff：超过字符数或行数上限时截断，并追加固定提示。
  *
  * 返回“行数组”，调用方直接展开进 ```diff 代码块即可，
@@ -70,7 +88,8 @@ export function clipDiff(
 
   if (!normalized) return ["（未获取到差异内容）"];
 
-  const allLines = normalized.split("\n");
+  // 先补行首间距再算长度：截断后的每一行都已经是可读的 `+ 正文`
+  const allLines = padDiffGutter(normalized.split("\n"));
   let lines = allLines;
   let truncated = false;
 
@@ -127,6 +146,195 @@ export function formatPageChangeCard(input: PageChangeCardInput): string {
   ];
 
   return lines.join("\n");
+}
+
+export interface BurstSummaryInput {
+  /** 本轮候推送的总条数 */
+  total: number;
+  /** 已格式化的时间 */
+  time: string;
+  /** 摘要里展示的条目（调用方取前 N 条） */
+  shown: Array<{ title: string; sizeDiff: number; user: string }>;
+  /** 未展示 / 只入库的条数 */
+  remaining: number;
+}
+
+/**
+ * 大爆发时的汇总卡片：单条消息代替几十条卡片，避免触发 QQ 刷屏风控。
+ *
+ * 对比地址不放在正文里，统一交给底部「同步记录」按钮进控制台查看。
+ */
+export function formatBurstSummary(input: BurstSummaryInput): string {
+  const lines = [
+    "🐙 缺氧 BWiki | 批量页面变动",
+    `⏱️ 时间：${input.time}`,
+    `📊 本轮共 ${input.total} 条更改，为避免刷屏已折叠为一条汇总`,
+    "",
+    `📄 最新 ${input.shown.length} 条：`,
+    ...input.shown.map(
+      (item) =>
+        `• ${item.title || "未知页面"} ${formatSizeDiff(item.sizeDiff)} 字节 @${item.user || "未知"}`,
+    ),
+  ];
+
+  if (input.remaining > 0) {
+    lines.push(`… 其余 ${input.remaining} 条已完成入库`);
+  }
+
+  lines.push("", "👉 完整列表与逐条对比请点下方「同步记录」");
+  return lines.join("\n");
+}
+
+/**
+ * 工单回复回推文案。
+ *
+ * QQ 走 markdown：@ 必须用官方的 `<qqbot-at-user id="..." />` 才会真的提醒到人
+ * （纯文本 `@openid` 只会显示一串 ID）；其它平台退化成 `@id` 纯文本。
+ */
+export interface FeedbackReplyInput {
+  id: number;
+  userId?: string;
+  /** 平台标识，`qq` 时使用官方 at 标签 */
+  platform?: string;
+  content: string;
+  replyContent: string;
+  repliedBy?: string;
+  repliedAt?: number;
+}
+
+/** QQ 官方 markdown 的 @ 标签 */
+export function qqMention(userId?: string): string {
+  const id = (userId ?? "").trim();
+  if (!id) return "";
+  return `<qqbot-at-user id="${id}" />`;
+}
+
+/** 一行文本 → markdown 引用块（多行内容逐行加 `>`，避免引用被截断） */
+function quoteLines(text: string): string[] {
+  return text
+    .split("\n")
+    .map((line) => `> ${line}`.trimEnd());
+}
+
+/**
+ * 工单提醒卡片（推送给管理员群）。
+ *
+ * 与回复卡片同一套样式：粗体标题 + `---` 分隔线 + 引用块；
+ * 非 QQ 场景退化成纯文本。
+ */
+export interface FeedbackTicketInput {
+  id: number;
+  userId?: string;
+  channelId?: string;
+  /** 推送 bot 的平台标识，`qq` 时用 markdown 卡片 */
+  platform?: string;
+  content: string;
+  createdAt?: number;
+  /** 卡片开头 @ 的管理员（QQ openid），空则不 @ */
+  mentions?: string[];
+}
+
+export function formatFeedbackTicket(input: FeedbackTicketInput): string {
+  const isQQ = (input.platform ?? "").toLowerCase() === "qq";
+  const content = (input.content ?? "").trim() || "（空）";
+  const at = input.createdAt
+    ? formatWikiTime(new Date(input.createdAt).toISOString())
+    : "";
+  const mentions = (input.mentions ?? [])
+    .map((id) => String(id ?? "").trim())
+    .filter(Boolean);
+
+  if (!isQQ) {
+    return [
+      ...(mentions.length ? [`@${mentions.join(" @")}`, ""] : []),
+      `📩 新反馈工单 #${input.id}`,
+      `👤 提交者：${input.userId || "未知"}`,
+      `💬 来源群：${input.channelId || "未知"}`,
+      `⏱️ 时间：${at || "-"}`,
+      "",
+      "📝 反馈内容",
+      content,
+      "",
+      `回复：feedback.reply ${input.id} <内容>`,
+    ].join("\n");
+  }
+
+  const atTags = mentions.map(qqMention).filter(Boolean);
+
+  return [
+    ...(atTags.length ? [atTags.join(" "), ""] : []),
+    "**📩 缺氧 BWiki | 新反馈工单**",
+    "",
+    `**🎫 工单号：** #${input.id}`,
+    ...(input.userId ? [`**👤 提交者：** ${input.userId}`] : []),
+    ...(input.channelId ? [`**💬 来源群：** ${input.channelId}`] : []),
+    "",
+    "---",
+    "> **📝 反馈内容**",
+    ...quoteLines(content),
+    "",
+    "---",
+    ...(at ? [`> **⏱️ 提交时间：** ${at}`] : []),
+    `> **🛠️ 处理：** \`feedback.reply ${input.id} <回复内容>\` 或到控制台「反馈工单」`,
+  ].join("\n");
+}
+
+/**
+ * 工单回复回推文案。
+ *
+ * QQ 走「卡片」样式：粗体标题 + `---` 分隔线 + 引用块，和查词结果卡片一致；
+ * @ 必须用官方 `<qqbot-at-user id="..." />` 才会真的提醒到人。
+ * 其它场景（命令回执 / 手动转达）退化成纯文本，不出现星号与引用符。
+ */
+export function formatFeedbackReply(input: FeedbackReplyInput): string {
+  const isQQ = (input.platform ?? "").toLowerCase() === "qq";
+  const mention = isQQ
+    ? qqMention(input.userId)
+    : input.userId
+      ? `@${input.userId}`
+      : "";
+
+  const summary = (input.content ?? "").replace(/\s+/g, " ").trim();
+  const brief = summary.length > 120 ? `${summary.slice(0, 120)}…` : summary || "（空）";
+  const reply = (input.replyContent ?? "").trim() || "（空）";
+  const at = input.repliedAt
+    ? formatWikiTime(new Date(input.repliedAt).toISOString())
+    : "";
+  const who = input.repliedBy || "管理员";
+
+  if (!isQQ) {
+    return [
+      ...(mention ? [mention, ""] : []),
+      `📮 工单 #${input.id} 已回复`,
+      "",
+      "💬 原反馈",
+      brief,
+      "",
+      "📝 管理员回复",
+      reply,
+      "",
+      `⏱️ ${at ? `${at} · ` : ""}来自 ${who}`,
+    ].join("\n");
+  }
+
+  return [
+    ...(mention ? [mention, ""] : []),
+    "**📮 缺氧 BWiki | 反馈回复**",
+    "",
+    `**🎫 工单号：** #${input.id}`,
+    "",
+    "---",
+    "> **💬 原反馈**",
+    ...quoteLines(brief),
+    "",
+    "---",
+    "> **📝 管理员回复**",
+    ...quoteLines(reply),
+    "",
+    "---",
+    ...(at ? [`> **⏱️ 回复时间：** ${at}`] : []),
+    `> **👤 回复人：** ${who}`,
+  ].join("\n");
 }
 
 /** 全量同步的结束摘要：控制台、群通知与 last_result 共用 */

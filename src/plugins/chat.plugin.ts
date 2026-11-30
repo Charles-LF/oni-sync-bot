@@ -251,6 +251,13 @@ export class ChatPlugin {
 
         if (!rawKey) return this.renderer.usageMessage(session);
 
+        // 数据看板统计：查词必须先入库，写失败也只记 debug，不影响查词
+        void ctx.oniDb.logQuery({
+          keyword: rawKey,
+          userId: session?.userId,
+          platform: session?.platform,
+        });
+
         const specialCase = SPECIAL_CASES.get(queryKey);
         if (specialCase) {
           return this.renderer.send(session, specialCase(this.config.domain));

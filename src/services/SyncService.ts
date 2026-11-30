@@ -30,12 +30,16 @@ import {
 } from "../utils/ignore";
 import {
   getErrorMessage,
+  isDuplicateUploadError,
+  isPermanentApiError,
   logger,
   normalizeImageTitle,
   stripImagePrefix,
   generatePinyinInfo,
 } from "../utils/tools";
 import {
+  formatBurstSummary,
+  formatFeedbackReply,
   formatPageChangeCard,
   formatWikiTime,
   normalizeChannelId,
@@ -151,6 +155,15 @@ export interface SyncIgnoreResult {
   ok: boolean;
   message: string;
   rules: import("../utils/ignore").StoredIgnoreRule[];
+}
+
+/** 控制台 / 插件推给群里的普通消息（走同一套安全队列） */
+export interface OutboundMessage {
+  channelId: string;
+  text: string;
+  actions?: Array<{ label: string; url: string }>;
+  /** 日志里显示的名字，如「工单 #12 回复」 */
+  label: string;
 }
 
 /** 控制台明细抽屉用：快照行 + 操作结果 */
@@ -288,10 +301,14 @@ const RC_OVERLAP_MS = 10 * 60 * 1000;
 const NOTIFY_QUEUE_MAX = 100;
 /** 每条消息之后的限流间隔 */
 const NOTIFY_INTERVAL_MS = 1500;
-/** 失败退避 */
+/** 普通失败退避 */
 const NOTIFY_RETRY_DELAY_MS = 5000;
+/** 命中 429 / 频率风控时的指数退避：15s → 45s（后续保持 45s） */
+const NOTIFY_RATE_LIMIT_BACKOFF = [15_000, 45_000];
 /** 最多重试 3 次 */
 const NOTIFY_MAX_RETRIES = 3;
+/** 降级汇总里展示多少条摘要 */
+const NOTIFY_SUMMARY_ITEMS = 5;
 
 const TASK_META: SyncTaskMeta[] = [
   {
@@ -496,8 +513,23 @@ export class SyncService {
   private readonly notificationChannels: string[];
   private readonly consoleUrl: string;
   private readonly notifyPerMinute: number;
+  private readonly notifyDailyLimit: number;
+  private readonly notifyMonthlyLimit: number;
+  private readonly notifyBurstThreshold: number;
   private readonly notifyLimiter: MinuteRateLimiter;
+  /** 单频道当日已发条数，跨天自动清零 */
+  private readonly notifyDailyUsage = new Map<
+    string,
+    { day: string; count: number }
+  >();
+  /** 单频道当月已发条数（主动消息额度），跨月自动清零 */
+  private readonly notifyMonthlyUsage = new Map<
+    string,
+    { month: string; count: number }
+  >();
   private notificationQueue: ChangeItem[] = [];
+  /** 直发消息队列（工单回复等），与卡片流共用限流 / 日配额 */
+  private readonly messageQueue: OutboundMessage[] = [];
   private notificationDrain?: Promise<void>;
 
   constructor(
@@ -510,8 +542,11 @@ export class SyncService {
     this.fallbackCron = config.syncFallbackCron || "0 4 * * *";
     this.consoleUrl =
       (config.notifyConsoleUrl ?? "").trim() || `${siteUrl(config.domain)}/`;
-    // QQ 官方机器人主动消息限制：单频道 5 条/分钟（被动回复才是 60 条/分钟）
-    this.notifyPerMinute = Math.max(1, config.notifyPerMinute ?? 60);
+    // QQ 官方单群限制：20 条/分钟、1000 条/天，默认留一点余量
+    this.notifyPerMinute = Math.max(1, config.notifyPerMinute ?? 20);
+    this.notifyDailyLimit = Math.max(1, config.notifyDailyLimit ?? 990);
+    this.notifyMonthlyLimit = Math.max(0, config.notifyMonthlyLimit ?? 0);
+    this.notifyBurstThreshold = Math.max(1, config.notifyBurstThreshold ?? 10);
     this.notifyLimiter = new MinuteRateLimiter(this.notifyPerMinute);
     this.notificationChannels = [
       ...new Set(
@@ -1725,7 +1760,24 @@ export class SyncService {
     }
 
     const buffer = await this.wiki.downloadImage(source.url);
-    await this.wiki.uploadImage(bareName, buffer, source.mime);
+    try {
+      await this.wiki.uploadImage(bareName, buffer, source.mime);
+    } catch (error) {
+      // 目标站已存在完全相同的文件（fileexists-no-change / duplicate）：
+      // 这是「已是最新」而不是失败，直接当跳过处理，绝不累加 retry_count
+      if (isDuplicateUploadError(error)) {
+        logger.debug(
+          `[图片] ${bareName} 目标站已是最新，跳过上传：${getErrorMessage(error)}`,
+        );
+        return {
+          success: true,
+          reason: "image_exists",
+          detail: "图片已是最新，跳过上传",
+          version: source.sha1,
+        };
+      }
+      throw error;
+    }
     await this.wiki.deleteOldImageVersions(bareName);
     return { success: true, reason: "synced", version: source.sha1 };
   }
@@ -2170,7 +2222,13 @@ export class SyncService {
 
   /**
    * 最近更改推送：先入有界队列（>100 丢弃最早的），再串行发送。
-   * 每发送一条消息后固定 `await sleep(1500)`；异常等待 5 秒重试，最多 3 次。
+   *
+   * 两级策略：
+   * - 队列 ≤ `notifyBurstThreshold`：逐条发 GitHub 风格卡片（每条间隔 1.5s）；
+   * - 队列 > `notifyBurstThreshold`（原站大爆发）：**禁止逐条发**，
+   *   只发一条汇总（前 5 条摘要 + 控制台按钮），其余详情仅入库。
+   *
+   * 另外每个频道还有「每分钟 N 条」滑动窗口与「每天 M 条」硬熔断，防封号。
    */
   enqueueNotifications(changes: ChangeItem[]): void {
     if (changes.length === 0) return;
@@ -2183,7 +2241,7 @@ export class SyncService {
     const dropped = this.trimNotificationQueue();
     if (dropped > 0) {
       logger.warn(
-        `[通知] 推送队列超过 ${NOTIFY_QUEUE_MAX} 条，丢弃最早的 ${dropped} 条`,
+        `[通知] 推送队列超过 ${NOTIFY_QUEUE_MAX} 条，丢弃最早的 ${dropped} 条（详情仍已入库）`,
       );
     }
 
@@ -2198,6 +2256,62 @@ export class SyncService {
       dropped++;
     }
     return dropped;
+  }
+
+  // ------------------------------------------------------------ 直发消息（工单回复等）
+
+  /**
+   * 把一条普通消息塞进同一个安全队列。
+   *
+   * 复用最近更改推送的限流器 / 日配额 / 指数退避，所以工单回复也享受
+   * 「每频道 20 条/分钟、990 条/天、429 自动退避」的保护，不会因为管理员连点被封号。
+   */
+  enqueueDirectMessage(message: OutboundMessage): boolean {
+    if (!this.notificationSender) {
+      logger.warn(`[通知] 未配置推送 bot，无法发送「${message.label}」`);
+      return false;
+    }
+    // 主动消息月额度：先用完的频道直接拒收，调用方会给出「手动转达」提示
+    if (!this.checkMonthlyQuota(message.channelId)) {
+      logger.warn(
+        `[通知] ${message.channelId} 本月主动消息额度已用尽，「${message.label}」未推送`,
+      );
+      return false;
+    }
+
+    this.messageQueue.push(message);
+    while (this.messageQueue.length > NOTIFY_QUEUE_MAX) {
+      this.messageQueue.shift();
+      logger.warn(`[通知] 直发队列超过 ${NOTIFY_QUEUE_MAX} 条，丢弃最早的一条`);
+    }
+
+    this.kickNotifications();
+    return true;
+  }
+
+  /**
+   * 工单回复回推：@提交者 + 原反馈摘要 + 回复内容，走同一个安全队列。
+   * 返回 false 表示推送队列不可用（未配置 bot）。
+   */
+  pushFeedbackReply(row: {
+    id: number;
+    userId?: string;
+    channelId: string;
+    platform?: string;
+    content: string;
+    replyContent: string;
+    repliedBy?: string;
+    repliedAt?: number;
+  }): boolean {
+    // 老工单可能没记 platform：回落到推送 bot 的平台，保证 @ 标签可用
+    const platform =
+      (row.platform || this.config.notifyBotPlatform || "qq").toLowerCase();
+
+    return this.enqueueDirectMessage({
+      channelId: row.channelId,
+      text: formatFeedbackReply({ ...row, platform }),
+      label: `工单 #${row.id} 回复`,
+    });
   }
 
   /** 兼容旧调用：入队并等待本轮发送完成（测试与命令用） */
@@ -2216,7 +2330,9 @@ export class SyncService {
       } finally {
         this.notificationDrain = undefined;
         // 发送结束时队列里还有新条目（并发入队），再补一轮
-        if (this.notificationQueue.length > 0) this.kickNotifications();
+        if (this.notificationQueue.length > 0 || this.messageQueue.length > 0) {
+          this.kickNotifications();
+        }
       }
     })();
   }
@@ -2224,7 +2340,32 @@ export class SyncService {
   private async drainNotifications(): Promise<void> {
     if (!this.notificationSender) return;
 
-    while (this.notificationQueue.length > 0) {
+    while (
+      this.notificationQueue.length > 0 ||
+      this.messageQueue.length > 0
+    ) {
+      // 直发消息（工单回复等）优先：它们是一次性的人工动作，不该排在卡片流后面
+      const direct = this.messageQueue.shift();
+      if (direct) {
+        await this.sendDirectMessage(direct);
+        continue;
+      }
+
+      // 所有频道当天配额都触顶：剩余推送直接放弃（详情已入库，不再空转）
+      if (!this.notificationChannels.some((id) => this.checkDailyQuota(id))) {
+        logger.warn(
+          `[通知] 所有频道今日配额已用尽，放弃剩余 ${this.notificationQueue.length} 条推送（详情请到控制台查看）`,
+        );
+        this.notificationQueue.length = 0;
+        return;
+      }
+
+      // 大爆发：一次性折叠成汇总，发完直接清空，剩余详情只留在数据库
+      if (this.notificationQueue.length > this.notifyBurstThreshold) {
+        await this.flushBurstSummary();
+        continue;
+      }
+
       const change = this.notificationQueue.shift()!;
       let text: string;
       try {
@@ -2255,10 +2396,11 @@ export class SyncService {
       };
 
       for (const channelId of this.notificationChannels) {
+        if (!this.checkDailyQuota(channelId)) continue;
         const result = await this.sendNotificationWithRetry(
           channelId,
           payload,
-          change,
+          change.title,
         );
         if (result === "unavailable") return;
         await sleep(NOTIFY_INTERVAL_MS);
@@ -2266,10 +2408,68 @@ export class SyncService {
     }
   }
 
+  /**
+   * 直发一条普通消息（工单回复等）：单频道、单条，同样受限流与日配额保护。
+   */
+  private async sendDirectMessage(message: OutboundMessage): Promise<void> {
+    if (!this.checkDailyQuota(message.channelId)) return;
+
+    const result = await this.sendNotificationWithRetry(
+      message.channelId,
+      { text: message.text, actions: message.actions ?? [] },
+      message.label,
+    );
+    if (result !== "unavailable") await sleep(NOTIFY_INTERVAL_MS);
+  }
+
+  /**
+   * 大爆发降级：只发一条汇总（前 5 条摘要），然后清空队列。
+   *
+   * 清空是刻意的——几百条逐条推送必然触发 QQ 风控甚至封号，
+   * 剩余条目的详情已经写进 `sync_logs`，控制台随时可查。
+   */
+  private async flushBurstSummary(): Promise<void> {
+    const batch = this.notificationQueue.slice();
+    this.notificationQueue.length = 0;
+
+    const total = batch.length;
+    const shown = batch.slice(0, NOTIFY_SUMMARY_ITEMS);
+    const text = formatBurstSummary({
+      total,
+      time: formatWikiTime(new Date().toISOString()),
+      shown: shown.map((item) => ({
+        title: item.title,
+        sizeDiff: item.sizeDiff,
+        user: item.user,
+      })),
+      remaining: total - shown.length,
+    });
+    const payload: NotificationPayload = {
+      text,
+      actions: [{ label: "同步记录", url: this.consoleUrl }],
+    };
+
+    logger.warn(
+      `[通知] 待推送 ${total} 条（超过阈值 ${this.notifyBurstThreshold}），` +
+        `已降级为一条汇总，剩余详情仅入库`,
+    );
+
+    for (const channelId of this.notificationChannels) {
+      if (!this.checkDailyQuota(channelId)) continue;
+      const result = await this.sendNotificationWithRetry(
+        channelId,
+        payload,
+        `批量汇总（${total} 条）`,
+      );
+      if (result === "unavailable") return;
+      await sleep(NOTIFY_INTERVAL_MS);
+    }
+  }
+
   private async sendNotificationWithRetry(
     channelId: string,
     payload: NotificationPayload,
-    change: ChangeItem,
+    label: string,
   ): Promise<"sent" | "failed" | "unavailable"> {
     const sender = this.notificationSender;
     if (!sender) return "unavailable";
@@ -2278,8 +2478,9 @@ export class SyncService {
       try {
         await this.waitForNotificationSlot(channelId);
         await sender(channelId, payload);
+        this.recordDailySend(channelId);
         logger.info(
-          `[通知] 已推送「${change.title}」到 ${channelId}` +
+          `[通知] 已推送「${label}」到 ${channelId}` +
             (attempt > 0 ? `（第 ${attempt} 次重试成功）` : ""),
         );
         return "sent";
@@ -2288,16 +2489,24 @@ export class SyncService {
           logger.warn(`[通知] 跳过 ${channelId}：${getErrorMessage(error)}`);
           return "unavailable";
         }
-        if (attempt >= NOTIFY_MAX_RETRIES) {
+        // 群 ID 失效、参数错误这类 4xx 重试也没用，直接把平台给的原因写进日志
+        if (isPermanentApiError(error)) {
           logger.error(
-            `[通知] 推送「${change.title}」到 ${channelId} 失败（已重试 ${NOTIFY_MAX_RETRIES} 次）：` +
+            `[通知] 推送「${label}」到 ${channelId} 失败（不可恢复，已放弃重试）：` +
               getErrorMessage(error),
           );
           return "failed";
         }
-        const delay = this.retryDelayFor(error);
+        if (attempt >= NOTIFY_MAX_RETRIES) {
+          logger.error(
+            `[通知] 推送「${label}」到 ${channelId} 失败（已重试 ${NOTIFY_MAX_RETRIES} 次）：` +
+              getErrorMessage(error),
+          );
+          return "failed";
+        }
+        const delay = this.retryDelayFor(error, attempt);
         logger.warn(
-          `[通知] 推送「${change.title}」失败（${attempt + 1}/${NOTIFY_MAX_RETRIES}），` +
+          `[通知] 推送「${label}」失败（${attempt + 1}/${NOTIFY_MAX_RETRIES}），` +
             `等待 ${Math.round(delay / 1000)}s 后重试：${getErrorMessage(error)}`,
         );
         await sleep(delay);
@@ -2323,11 +2532,109 @@ export class SyncService {
     this.notifyLimiter.record(channelId);
   }
 
-  /** 平台限流错误退避更久，避免连续撞风控 */
-  private retryDelayFor(error: unknown): number {
-    const message = getErrorMessage(error);
+  // ------------------------------------------------------------ 日限额
+
+  /** 本地日期键（YYYY-MM-DD），跨天即视为新配额 */
+  private todayKey(now = new Date()): string {
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  }
+
+  /** 当日已发条数；跨天自动清零 */
+  private dailyUsed(channelId: string): number {
+    const day = this.todayKey();
+    const usage = this.notifyDailyUsage.get(channelId);
+    if (!usage || usage.day !== day) {
+      this.notifyDailyUsage.set(channelId, { day, count: 0 });
+      return 0;
+    }
+    return usage.count;
+  }
+
+  private recordDailySend(channelId: string): void {
+    const used = this.dailyUsed(channelId);
+    this.notifyDailyUsage.set(channelId, {
+      day: this.todayKey(),
+      count: used + 1,
+    });
+    this.recordMonthlySend(channelId);
+  }
+
+  /** 日限额熔断：超出后当天不再向该频道发送，并告警（每个频道只警告一次） */
+  private checkDailyQuota(channelId: string): boolean {
+    const used = this.dailyUsed(channelId);
+    if (used < this.notifyDailyLimit) return true;
+
+    if (used === this.notifyDailyLimit) {
+      logger.error(
+        `[通知] ${channelId} 今日已推送 ${used} 条，达到上限 ${this.notifyDailyLimit} 条，` +
+          `暂停发送至次日 0 点（详情请到控制台查看）`,
+      );
+      // 记一条超额标记，避免同一天反复刷日志
+      this.notifyDailyUsage.set(channelId, {
+        day: this.todayKey(),
+        count: used + 1,
+      });
+    }
+    return false;
+  }
+
+  /** 本地月份键（YYYY-MM），跨月即视为新额度 */
+  private monthKey(now = new Date()): string {
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}`;
+  }
+
+  /** 当月已发条数；跨月自动清零。`notifyMonthlyLimit = 0` 表示不限制 */
+  private monthlyUsed(channelId: string): number {
+    const month = this.monthKey();
+    const usage = this.notifyMonthlyUsage.get(channelId);
+    if (!usage || usage.month !== month) {
+      this.notifyMonthlyUsage.set(channelId, { month, count: 0 });
+      return 0;
+    }
+    return usage.count;
+  }
+
+  private recordMonthlySend(channelId: string): void {
+    if (this.notifyMonthlyLimit <= 0) return;
+    const used = this.monthlyUsed(channelId);
+    this.notifyMonthlyUsage.set(channelId, {
+      month: this.monthKey(),
+      count: used + 1,
+    });
+  }
+
+  /**
+   * 主动消息月额度：管理员隔几小时回复工单，早已超出被动回复的有效期，
+   * 平台按「主动消息」计月度额度。用尽后不再发，避免撞平台拒绝。
+   */
+  private checkMonthlyQuota(channelId: string): boolean {
+    if (this.notifyMonthlyLimit <= 0) return true;
+    const used = this.monthlyUsed(channelId);
+    if (used < this.notifyMonthlyLimit) return true;
+
+    if (used === this.notifyMonthlyLimit) {
+      logger.error(
+        `[通知] ${channelId} 本月主动消息已达上限 ${this.notifyMonthlyLimit} 条，` +
+          `暂停发送至下月（可调高 notifyMonthlyLimit）`,
+      );
+      this.notifyMonthlyUsage.set(channelId, {
+        month: this.monthKey(),
+        count: used + 1,
+      });
+    }
+    return false;
+  }
+
+  /**
+   * 平台限流错误退避：429 / 频率类错误 15s → 45s 指数退避，
+   * 其他网络抖动 5s 后重试。
+   */
+  private retryDelayFor(error: unknown, attempt = 0): number {    const message = getErrorMessage(error);
     if (/429|22009|11244|频率|rate limit|too many/i.test(message)) {
-      return 60_000;
+      const index = Math.min(attempt, NOTIFY_RATE_LIMIT_BACKOFF.length - 1);
+      return NOTIFY_RATE_LIMIT_BACKOFF[index];
     }
     return NOTIFY_RETRY_DELAY_MS;
   }

@@ -6,6 +6,7 @@ import { WikiService } from "./services/WikiService";
 import { SyncService } from "./services/SyncService";
 import { ChatPlugin } from "./plugins/chat.plugin";
 import { SyncPlugin } from "./plugins/sync.plugin";
+import { FeedbackPlugin } from "./plugins/feedback.plugin";
 import { ConsolePlugin } from "./plugins/console.plugin";
 
 export { Config };
@@ -41,6 +42,7 @@ export function apply(ctx: Context, config: Config) {
 
   ctx.plugin(ChatPlugin, config);
   ctx.plugin(SyncPlugin, config);
+  ctx.plugin(FeedbackPlugin, config);
 
   ctx.inject(["console", "server"], (ctx) => {
     ctx.plugin(ConsolePlugin, config);

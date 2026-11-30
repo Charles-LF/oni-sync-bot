@@ -19,10 +19,48 @@ import type {
 } from "../services/SyncService";
 import type { StoredIgnoreRule } from "../utils/ignore";
 import type {
+  EditorRankRow,
+  FeedbackListPage,
+  FeedbackListQuery,
+  FeedbackRow,
+  KeywordRankRow,
+  RankQuery,
   SyncLogPage,
   SyncLogQuery,
   SyncLogRow,
 } from "../services/DatabaseService";
+import { TtlCache } from "../utils/cache";
+import { formatFeedbackReply } from "../utils/format";
+
+/** 排行榜接口返回体：附带查询窗口，前端可直接展示「最近 N 天」 */
+export interface RankResult<T> {
+  entries: T[];
+  /** 时间窗口（天） */
+  days: number;
+  /** 返回条数上限 */
+  limit: number;
+  /** 参与聚合的记录条数（关键字：查询次数总和；编辑：编辑次数总和） */
+  total: number;
+}
+
+export type KeywordRankResult = RankResult<KeywordRankRow>;
+export type EditorRankResult = RankResult<EditorRankRow>;
+
+/** 排行榜缓存 5 分钟：避免每次刷新页面都扫一遍表 */
+const RANK_CACHE_TTL = 5 * 60 * 1000;
+
+/** 与 DatabaseService 保持一致的参数边界（缓存键也用夹紧后的值） */
+function clampRankDays(days: number | undefined): number {
+  const value = Number(days);
+  if (!Number.isFinite(value) || value <= 0) return 30;
+  return Math.min(Math.floor(value), 365);
+}
+
+function clampRankLimit(limit: number | undefined): number {
+  const value = Number(limit);
+  if (!Number.isFinite(value) || value <= 0) return 50;
+  return Math.min(Math.floor(value), 200);
+}
 
 declare module "@koishijs/console" {
   namespace Console {
@@ -41,17 +79,25 @@ declare module "@koishijs/console" {
       taskId?: string;
       runId?: string;
     }): Promise<SyncTaskDetail | null>;
-    "sync/ignore/list"(payload?: { type?: string }): Promise<StoredIgnoreRule[]>;
+    "sync/ignore/list"(payload?: {
+      type?: string;
+    }): Promise<StoredIgnoreRule[]>;
     "sync/ignore/add"(payload: SyncIgnorePayload): Promise<SyncIgnoreResult>;
     "sync/ignore/remove"(payload: SyncIgnorePayload): Promise<SyncIgnoreResult>;
     /** 待同步 / 熔断明细列表 */
-    "sync/snapshot/list"(payload: SnapshotListPayload): Promise<SnapshotListResult>;
+    "sync/snapshot/list"(
+      payload: SnapshotListPayload,
+    ): Promise<SnapshotListResult>;
     /** 重试单条（重置熔断） */
-    "sync/snapshot/retry"(payload: { snapshotId: string }): Promise<SnapshotActionResult>;
+    "sync/snapshot/retry"(payload: {
+      snapshotId: string;
+    }): Promise<SnapshotActionResult>;
     /** 重试全部熔断条目 */
     "sync/snapshot/retryAll"(): Promise<SnapshotActionResult>;
     /** 立即同步单条 */
-    "sync/snapshot/sync"(payload: { snapshotId: string }): Promise<SnapshotActionResult>;
+    "sync/snapshot/sync"(payload: {
+      snapshotId: string;
+    }): Promise<SnapshotActionResult>;
     /** 加入忽略名单 */
     "sync/snapshot/ignore"(payload: {
       snapshotId: string;
@@ -59,11 +105,44 @@ declare module "@koishijs/console" {
     }): Promise<SnapshotActionResult>;
     /** 仅用于文档：服务端通过 broadcast 推送实时日志 */
     "sync/log"(payload: SyncLogEvent): void;
+    /** Wiki 数据看板：关键字排行榜（别名 get-keyword-rank） */
+    "wiki/keyword-rank"(payload?: RankQuery): Promise<KeywordRankResult>;
+    /** Wiki 数据看板：编辑排行榜（别名 get-editor-rank） */
+    "wiki/editor-rank"(payload?: RankQuery): Promise<EditorRankResult>;
+    "get-keyword-rank"(payload?: RankQuery): Promise<KeywordRankResult>;
+    "get-editor-rank"(payload?: RankQuery): Promise<EditorRankResult>;
+    /** 工单：分页列表（支持按状态筛选），别名 get-feedbacks */
+    "feedback/list"(payload?: FeedbackListQuery): Promise<FeedbackListPage>;
+    "get-feedbacks"(payload?: FeedbackListQuery): Promise<FeedbackListPage>;
+    /** 工单：管理员回复并回推群聊，别名 reply-feedback */
+    "feedback/reply"(
+      payload: FeedbackReplyPayload,
+    ): Promise<FeedbackReplyResult>;
+    "reply-feedback"(
+      payload: FeedbackReplyPayload,
+    ): Promise<FeedbackReplyResult>;
   }
 }
 
+/** 控制台回复工单的入参 */
+export interface FeedbackReplyPayload {
+  id: number;
+  replyContent: string;
+  /** 控制台填写的管理员标识（缺失时记为「控制台」） */
+  adminId?: string;
+}
+
+export interface FeedbackReplyResult {
+  ok: boolean;
+  message: string;
+  entry?: FeedbackRow;
+}
+
 class ConsoleSyncData extends DataService<SyncPanelStatus> {
-  constructor(ctx: Context, private readonly provider: SyncService) {
+  constructor(
+    ctx: Context,
+    private readonly provider: SyncService,
+  ) {
     super(ctx, "onisync", { authority: 0 });
   }
 
@@ -83,6 +162,14 @@ export class ConsolePlugin {
     console: { required: true },
     server: { required: true },
   };
+
+  /** 排行榜缓存（5 分钟）：控制台刷新不扫表 */
+  private readonly keywordRankCache = new TtlCache<KeywordRankResult>(
+    RANK_CACHE_TTL,
+  );
+  private readonly editorRankCache = new TtlCache<EditorRankResult>(
+    RANK_CACHE_TTL,
+  );
 
   constructor(
     private readonly ctx: Context,
@@ -172,9 +259,114 @@ export class ConsolePlugin {
     );
     ctx.console.addListener(
       "sync/snapshot/ignore",
-      (payload) => ctx.oniSync.ignoreSnapshot(payload.snapshotId, payload.reason),
+      (payload) =>
+        ctx.oniSync.ignoreSnapshot(payload.snapshotId, payload.reason),
       { authority: 2 },
     );
+
+    // Wiki 数据看板：只读统计，权限 0；同时提供需求里命名的 get-* 别名
+    const keywordRank = (payload?: RankQuery) =>
+      this.getKeywordRank(ctx, payload);
+    const editorRank = (payload?: RankQuery) =>
+      this.getEditorRank(ctx, payload);
+    ctx.console.addListener("wiki/keyword-rank", keywordRank, { authority: 0 });
+    ctx.console.addListener("get-keyword-rank", keywordRank, { authority: 0 });
+    ctx.console.addListener("wiki/editor-rank", editorRank, { authority: 0 });
+    ctx.console.addListener("get-editor-rank", editorRank, { authority: 0 });
+
+    // 工单：列表只读（0），回复要写库 + 回推群聊（4，和 QQ 命令一致）
+    const feedbackList = (payload?: FeedbackListQuery) =>
+      ctx.oniDb.listFeedbacks(payload ?? {});
+    const replyFeedback = (payload: FeedbackReplyPayload) =>
+      this.replyFeedback(ctx, payload);
+    ctx.console.addListener("feedback/list", feedbackList, { authority: 0 });
+    ctx.console.addListener("get-feedbacks", feedbackList, { authority: 0 });
+    ctx.console.addListener("feedback/reply", replyFeedback, { authority: 4 });
+    ctx.console.addListener("reply-feedback", replyFeedback, { authority: 4 });
+  }
+
+  // ------------------------------------------------------------ 工单
+
+  /**
+   * 控制台回复工单：落库 → 复用 `SyncService` 的安全队列回推群聊。
+   *
+   * 推送失败不会回滚状态，但会把原文带回去，管理员可以手动转达或稍后重试。
+   */
+  private async replyFeedback(
+    ctx: Context,
+    payload: FeedbackReplyPayload,
+  ): Promise<FeedbackReplyResult> {
+    const id = Number(payload?.id);
+    const content = (payload?.replyContent ?? "").trim();
+    if (!Number.isInteger(id) || id <= 0) {
+      return { ok: false, message: "无效的工单号" };
+    }
+    if (!content) return { ok: false, message: "回复内容不能为空" };
+
+    let entry: FeedbackRow;
+    try {
+      entry = await ctx.oniDb.replyFeedback(
+        id,
+        content,
+        (payload.adminId ?? "").trim() || "Charles",
+      );
+    } catch (error) {
+      return { ok: false, message: (error as Error).message };
+    }
+
+    const queued = ctx.oniSync.pushFeedbackReply(entry);
+    return {
+      ok: true,
+      entry,
+      message: queued
+        ? `工单 #${id} 已回复，通知已排队推送至 ${entry.channelId}`
+        : `工单 #${id} 已回复，但推送未发出（未配置推送 bot 或本月主动消息额度已用尽），请手动转达：\n${formatFeedbackReply({ ...entry, platform: "text" })}`,
+    };
+  }
+
+  // ------------------------------------------------------------ 数据看板
+
+  /** 关键字排行：`x` / `查wiki` 的查询日志聚合，5 分钟内复用结果 */
+  private async getKeywordRank(
+    ctx: Context,
+    payload: RankQuery = {},
+  ): Promise<KeywordRankResult> {
+    const days = clampRankDays(payload?.days);
+    const limit = clampRankLimit(payload?.limit);
+    const key = `${days}:${limit}`;
+    // 手动刷新时先失效缓存，否则点「刷新」看不到新数据
+    if (payload?.refresh) this.keywordRankCache.delete(key);
+
+    return this.keywordRankCache.get(key, async () => {
+      const entries = await ctx.oniDb.keywordRank({ days, limit });
+      return {
+        entries,
+        days,
+        limit,
+        total: entries.reduce((sum, row) => sum + row.count, 0),
+      };
+    });
+  }
+
+  /** 编辑排行：按 `sync_logs.user` 聚合，5 分钟内复用结果 */
+  private async getEditorRank(
+    ctx: Context,
+    payload: RankQuery = {},
+  ): Promise<EditorRankResult> {
+    const days = clampRankDays(payload?.days);
+    const limit = clampRankLimit(payload?.limit);
+    const key = `${days}:${limit}`;
+    if (payload?.refresh) this.editorRankCache.delete(key);
+
+    return this.editorRankCache.get(key, async () => {
+      const entries = await ctx.oniDb.editorRank({ days, limit });
+      return {
+        entries,
+        days,
+        limit,
+        total: entries.reduce((sum, row) => sum + row.edits, 0),
+      };
+    });
   }
 
   private registerRoutes(ctx: Context): void {

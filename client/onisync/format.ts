@@ -88,3 +88,47 @@ export function syncStatusClass(status?: SyncStatusKind): string {
       return "is-unknown";
   }
 }
+
+/**
+ * 日志行的展示态。
+ *
+ * 早期版本会把「图片内容完全一致」当成失败记成 ❌ error，红一片还吓人；
+ * 现在后端已按「跳过」处理，历史日志也在这里统一纠偏成黄色 ⏭️。
+ */
+export type LogTone = "ok" | "skip" | "error" | "info";
+
+const DUPLICATE_UPLOAD_REGEX =
+  /fileexists-no-change|fileexists-unchanged|duplicate-archive|exact duplicate/i;
+
+const IMAGE_EXISTS_TEXT = "图片已是最新，跳过上传";
+
+// ⏭️ 是「U+23ED + 变体选择符」，只匹配单个码点会把 FE0F 留在字符串开头
+const ICON_PREFIX_REGEX = /^(?:\[[^\]]*\]\s*)?(?:✅|❌|⏭)\uFE0F?\s*/;
+
+export function normalizeLogLine(line: {
+  level: "info" | "warn" | "error";
+  message: string;
+}): { level: "info" | "warn" | "error"; message: string; tone: LogTone } {
+  const message = line.message ?? "";
+
+  // 图片已是最新：无论旧日志里是什么标记，统一显示成黄色跳过
+  if (DUPLICATE_UPLOAD_REGEX.test(message) || message.includes(IMAGE_EXISTS_TEXT)) {
+    const target = message.replace(ICON_PREFIX_REGEX, "").trim();
+    // 后端用全角「：」分隔标题与原因，标题本身可能带半角冒号（Module:Mod:X）
+    const index =
+      target.indexOf("：") >= 0 ? target.indexOf("：") : target.indexOf(":");
+    const title = index > 0 ? target.slice(0, index) : target;
+    return {
+      level: "warn",
+      message: `⏭️ ${title}：${IMAGE_EXISTS_TEXT}`,
+      tone: "skip",
+    };
+  }
+
+  if (line.level === "error") return { level: line.level, message, tone: "error" };
+  if (line.level === "warn") return { level: line.level, message, tone: "skip" };
+  if (message.includes("✅")) return { level: line.level, message, tone: "ok" };
+  if (message.includes("⏭️")) return { level: line.level, message, tone: "skip" };
+  if (message.includes("❌")) return { level: line.level, message, tone: "error" };
+  return { level: line.level, message, tone: "info" };
+}

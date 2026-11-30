@@ -1,0 +1,289 @@
+import { Context, Session } from "koishi";
+import type { Config } from "../config";
+import type { FeedbackRow } from "../services/DatabaseService";
+import { getErrorMessage, logger } from "../utils/tools";
+import {
+  formatFeedbackReply,
+  formatFeedbackTicket,
+  formatWikiTime,
+  normalizeChannelId,
+} from "../utils/format";
+
+/** 列表 / 推送里展示的时间统一走这里（与时间卡片一致，固定北京时间） */
+function formatTime(at: number): string {
+  if (!at) return "-";
+  return formatWikiTime(new Date(at).toISOString());
+}
+
+/** 内容摘要：列表与推送都用它，避免把整段反馈糊到群消息里 */
+function summarize(text: string, max = 60): string {
+  const clean = (text ?? "").replace(/\s+/g, " ").trim();
+  if (!clean) return "（空）";
+  return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+}
+
+/**
+ * 反馈工单插件：接命令 → 调库 → 走 `ctx.oniSync.enqueueDirectMessage`
+ * 的安全队列回推（限流 / 日配额 / 退避都由同步服务统一兜底）。
+ */
+export class FeedbackPlugin {
+  static readonly inject = {
+    oniDb: { required: true },
+    oniSync: { required: true },
+  };
+
+  constructor(
+    private readonly ctx: Context,
+    private readonly config: Config,
+  ) {
+    this.registerCommands(ctx);
+  }
+
+  private registerCommands(ctx: Context): void {
+    ctx
+      .command(
+        "feedback <content:text>",
+        "提交反馈 / 工单，管理员回复后会在此通知你",
+      )
+      .alias("反馈")
+      .action(async ({ session }, content = "") => {
+        const text = content.trim();
+        if (!text) {
+          return "📖 用法：feedback <你的反馈内容>，例如「feedback 页面 XX 的耗电数据不对」";
+        }
+        if (!session?.channelId) {
+          return "❌ 当前会话没有频道信息，无法提交反馈";
+        }
+        if (text.length > 2000) {
+          return "❌ 反馈内容太长（上限 2000 字），请精简后重试";
+        }
+
+        // 防刷屏：同一用户冷却期内只受理一条（默认 10 分钟，配置可调）
+        const cooldownMs =
+          Math.max(0, this.config.feedbackCooldownMinutes ?? 10) * 60_000;
+        const userId = String(session.userId ?? "");
+        if (cooldownMs > 0 && userId) {
+          try {
+            const last = await ctx.oniDb.latestFeedbackOf(userId);
+            const wait = last ? last.createdAt + cooldownMs - Date.now() : 0;
+            if (wait > 0) {
+              const minutes = Math.max(1, Math.ceil(wait / 60_000));
+              return [
+                `⏳ 你刚提交过工单 #${last!.id}，请 ${minutes} 分钟后再试。`,
+                "如果是同一个问题的补充，可以直接在群里 @管理员 说明。",
+              ].join("\n");
+            }
+          } catch (error) {
+            // 冷却检查失败不该拦住正常提交
+            logger.debug(`[反馈] 冷却检查失败：${getErrorMessage(error)}`);
+          }
+        }
+
+        try {
+          const row = await ctx.oniDb.createFeedback({
+            userId,
+            channelId: String(session.channelId),
+            platform: session.platform,
+            content: text,
+          });
+          logger.info(
+            `[反馈] #${row.id} 来自 ${row.userId || "未知"} @ ${row.channelId}`,
+          );
+          this.notifyAdmins(ctx, row);
+          return [
+            `✅ 反馈已提交，工单号：#${row.id}`,
+            "管理员回复后会在本群通知您。",
+          ].join("\n");
+        } catch (error) {
+          logger.error(`[反馈] 提交失败：${getErrorMessage(error)}`);
+          return `❌ 提交失败：${getErrorMessage(error)}`;
+        }
+      });
+
+    ctx
+      .command(
+        "feedback.reply <id:number> <content:text>",
+        "回复指定工单，并把回复推送回提交者所在的群",
+        { authority: 2 },
+      )
+      .alias("回复反馈")
+      .action(async ({ session }, id, content = "") => {
+        const feedbackId = Number(id);
+        const reply = content.trim();
+        if (!Number.isInteger(feedbackId) || feedbackId <= 0) {
+          return "📖 用法：feedback.reply <工单号> <回复内容>";
+        }
+        if (!reply) {
+          return "📖 回复内容不能为空：feedback.reply <工单号> <回复内容>";
+        }
+
+        const result = await this.replyAndNotify(
+          ctx,
+          feedbackId,
+          reply,
+          String(session?.username ?? "Charles"),
+          session,
+        );
+        return result.ok ? `✅ ${result.message}` : `⚠️ ${result.message}`;
+      });
+
+    ctx
+      .command("feedback.list", "查看最近 10 条待处理反馈", { authority: 2 })
+      .alias("反馈列表")
+      .action(async () => {
+        try {
+          const rows = await ctx.oniDb.listPendingFeedbacks(10);
+          if (rows.length === 0) return "📭 当前没有待处理的反馈";
+
+          const lines = [`📮 待处理反馈（${rows.length} 条）：`];
+          for (const row of rows) {
+            lines.push(
+              `#${row.id} ${formatTime(row.createdAt)} @${row.userId || "未知"} ` +
+                `[${row.channelId || "?"}]\n   ${summarize(row.content, 40)}`,
+            );
+          }
+          lines.push("", "用 feedback.reply <工单号> <回复内容> 回复");
+          return lines.join("\n");
+        } catch (error) {
+          return `❌ 读取反馈失败：${getErrorMessage(error)}`;
+        }
+      });
+
+    ctx
+      .command("feedback.view <id:number>", "查看单条工单详情", {
+        authority: 2,
+      })
+      .action(async (_argv, id) => {
+        const row = await ctx.oniDb.getFeedback(Number(id));
+        if (!row) return `❌ 工单 #${id} 不存在`;
+        return [
+          `📮 工单 #${row.id}（${row.status === "replied" ? "已回复" : "待处理"}）`,
+          `👤 提交者：${row.userId || "未知"}`,
+          `💬 频道：${row.channelId || "未知"}`,
+          `⏱️ 时间：${formatTime(row.createdAt)}`,
+          "",
+          "📝 内容：",
+          row.content,
+          ...(row.status === "replied"
+            ? [
+                "",
+                `✅ 回复（${row.repliedBy || "管理员"} @ ${formatTime(row.repliedAt)}）：`,
+                row.replyContent,
+              ]
+            : []),
+        ].join("\n");
+      });
+  }
+
+  /**
+   * 新工单 → 管理员群提醒。
+   *
+   * 目标是 `feedbackNotifyGroupIds`，留空则沿用 `notifyGroupIds`；
+   * 走同步服务的安全队列（限流 / 日/月配额 / 退避统一兜底），
+   * 提醒失败绝不影响用户侧提交结果。
+   */
+  private notifyAdmins(ctx: Context, row: FeedbackRow): void {
+    try {
+      const configured = (this.config.feedbackNotifyGroupIds ?? [])
+        .map((id) => String(id ?? "").trim())
+        .filter(Boolean);
+      const targets = configured.length
+        ? configured
+        : (this.config.notifyGroupIds ?? [])
+            .map((id) => String(id ?? "").trim())
+            .filter(Boolean);
+      const channels = [...new Set(targets.map(normalizeChannelId))].filter(
+        Boolean,
+      );
+      if (!channels.length) {
+        logger.debug("[反馈] 未配置提醒群，跳过新工单提醒");
+        return;
+      }
+
+      const text = formatFeedbackTicket({
+        id: row.id,
+        userId: row.userId,
+        channelId: row.channelId,
+        platform: this.config.notifyBotPlatform || "qq",
+        content: row.content,
+        createdAt: row.createdAt,
+        mentions: (this.config.feedbackNotifyUserIds ?? []).map((id) =>
+          String(id ?? "").trim(),
+        ),
+      });
+
+      let queued = 0;
+      for (const channelId of channels) {
+        if (
+          ctx.oniSync.enqueueDirectMessage({
+            channelId,
+            text,
+            label: `新工单 #${row.id}`,
+          })
+        ) {
+          queued += 1;
+        }
+      }
+      if (queued) {
+        logger.info(
+          `[反馈] #${row.id} 已提醒 ${queued} 个群：${channels.join(", ")}`,
+        );
+      } else {
+        logger.warn(
+          `[反馈] #${row.id} 提醒未入队（推送 bot 未就绪或额度用尽），可到控制台「反馈工单」查看`,
+        );
+      }
+    } catch (error) {
+      logger.error(`[反馈] 新工单提醒失败：${getErrorMessage(error)}`);
+    }
+  }
+
+  /**
+   * 写回复 + 回推。
+   *
+   * 命令与控制台共用这一条路径：先落库（状态置 replied），再入安全队列推送；
+   * 推送失败不会回滚状态，但会把失败原因带回去让管理员重试。
+   */
+  async replyAndNotify(
+    ctx: Context,
+    id: number,
+    replyContent: string,
+    adminId: string,
+    session?: Session,
+  ): Promise<{ ok: boolean; message: string; entry?: FeedbackRow }> {
+    let row: FeedbackRow;
+    try {
+      row = await ctx.oniDb.replyFeedback(id, replyContent, adminId);
+    } catch (error) {
+      return { ok: false, message: getErrorMessage(error) };
+    }
+
+    const queued = ctx.oniSync.pushFeedbackReply(row);
+
+    if (!queued) {
+      return {
+        ok: true,
+        message:
+          `工单 #${id} 已标记为已回复，但推送未发出（未配置推送 bot 或本月主动消息额度已用尽）；` +
+          `可让管理员手动转达：\n${formatFeedbackReply({ ...row, platform: "text" })}`,
+        entry: row,
+      };
+    }
+
+    logger.info(
+      `[反馈] #${row.id} 已由 ${adminId || "控制台"} 回复，推送排队 → ${row.channelId}`,
+    );
+    // 命令场景顺手回执给管理员所在会话，方便确认
+    if (session) {
+      void session
+        .send(`📨 工单 #${row.id} 的回复已排队推送至群 ${row.channelId}`)
+        .catch(() => undefined);
+    }
+
+    return {
+      ok: true,
+      message: `工单 #${id} 已回复，通知正在推送`,
+      entry: row,
+    };
+  }
+}

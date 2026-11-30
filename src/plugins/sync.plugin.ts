@@ -186,10 +186,10 @@ export class SyncPlugin {
 
       // QQ 必须走 `qq:markdown` + `button` 元素：适配器才会设置 msg_type=MARKDOWN，
       // 客户端原生代码块折叠与底部按钮才会生效；纯字符串只会发成普通文本。
-      const content =
-        this.platform === "qq"
+      // 没有按钮的场景（如工单回复）只发 markdown，避免出现空的 button-group。
+      const buttons =
+        payload.actions.length > 0
           ? [
-              h("qq:markdown", {}, payload.text),
               h("button-group", {}, [
                 ...payload.actions.map((action, index) =>
                   h(
@@ -205,11 +205,12 @@ export class SyncPlugin {
                 ),
               ]),
             ]
-          : [
-              payload.text,
-              "",
-              ...payload.actions.map((action) => `${action.label}：${action.url}`),
-            ].join("\n");
+          : [];
+
+      const content =
+        this.platform === "qq"
+          ? [h("qq:markdown", {}, payload.text), ...buttons]
+          : [payload.text];
 
       let lastError: unknown;
       for (const bot of bots) {

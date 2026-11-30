@@ -64,11 +64,53 @@ function generatePinyinInfo(text: string): {
   };
 }
 
-function getErrorMessage(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message;
+/**
+ * 取出可读的错误信息。
+ *
+ * QQ 适配器把单条消息的发送失败收集起来，最后统一抛 `AggregateError`，
+ * 它自己的 `message` 是空字符串，真正的原因藏在 `errors[]` 里
+ * （例如 `400 请求的资源不存在(用户/群已注销) 11255`）。这里统一展开，
+ * 避免日志里出现「失败：」后面什么都没有。
+ */
+export function getErrorMessage(error: unknown): string {
+  const inner = (error as { errors?: unknown })?.errors;
+  if (Array.isArray(inner) && inner.length > 0) {
+    const unique = [
+      ...new Set(inner.map((item) => getErrorMessage(item)).filter(Boolean)),
+    ];
+    if (unique.length > 0) return unique.join("; ");
   }
-  return String(error);
+
+  const data = (error as { response?: { data?: unknown } })?.response?.data as
+    | { message?: string; code?: number }
+    | undefined;
+  const detail =
+    data && typeof data === "object"
+      ? [data.message, data.code].filter(Boolean).join(" ")
+      : "";
+  const raw = error instanceof Error ? error.message.trim() : String(error);
+  if (!detail) return raw;
+  const base = raw === "[object Object]" ? "" : raw;
+  return base && base !== detail ? `${base}（${detail}）` : detail;
+}
+
+/**
+ * 该错误是否「重试也没用」。
+ *
+ * 平台 4xx（如群 ID 失效的 11255、参数错误）重试只会拖慢队列并刷日志，
+ * 直接把真实原因抛给日志；401 鉴权（token 预热慢）与 429 频控仍按可恢复处理。
+ */
+export function isPermanentApiError(error: unknown): boolean {
+  const message = getErrorMessage(error);
+  if (/429|22009|11244|频率|rate limit|too many|unauthorized|鉴权/i.test(message)) {
+    return false;
+  }
+  const inner = (error as { errors?: unknown })?.errors;
+  const list = Array.isArray(inner) && inner.length > 0 ? inner : [error];
+  return list.every((item) => {
+    const status = (item as { response?: { status?: number } })?.response?.status;
+    return typeof status === "number" && status >= 400 && status < 500;
+  });
 }
 
 /**
@@ -110,7 +152,18 @@ function stripImagePrefix(fileName: string): string {
 export {
   generatePinyinInfo,
   logger,
-  getErrorMessage,
   normalizeImageTitle,
   stripImagePrefix,
 };
+
+/**
+ * 上传返回「文件内容一模一样」时 MediaWiki 会报 `fileexists-no-change`（旧的
+ * MediaWiki 是 `duplicate` / `duplicate-archive`）。这不是失败，而是目标站
+ * 已是最新版本，必须当作「跳过上传」处理，否则会白白累加 retry_count。
+ */
+const DUPLICATE_UPLOAD_REGEX =
+  /fileexists-no-change|fileexists-unchanged|duplicate-archive|exact duplicate|duplicate/i;
+
+export function isDuplicateUploadError(error: unknown): boolean {
+  return DUPLICATE_UPLOAD_REGEX.test(getErrorMessage(error));
+}

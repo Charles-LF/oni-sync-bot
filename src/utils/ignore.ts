@@ -165,6 +165,7 @@ const REASON_LABELS: Record<string, string> = {
   ignored: "命中忽略规则",
   no_change: "内容未变化",
   source_missing: "源站不存在",
+  image_exists: "图片已是最新，跳过上传",
   skipped: "已跳过",
 };
 

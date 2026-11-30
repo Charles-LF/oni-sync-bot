@@ -102,6 +102,79 @@ export interface SyncIgnoreRow {
   createdAt: number;
 }
 
+/** 一次 `x` / `查wiki` 查询的关键字记录（数据看板用） */
+export interface QueryLogRow {
+  id: number;
+  keyword: string;
+  /** 去空白后的归一化关键字，用于聚合 */
+  normalized: string;
+  userId: string;
+  platform: string;
+  createdAt: number;
+}
+
+export interface QueryLogDraft {
+  keyword: string;
+  userId?: string;
+  platform?: string;
+}
+
+/** 关键字排行榜一行 */
+export interface KeywordRankRow {
+  keyword: string;
+  count: number;
+}
+
+/** 编辑排行榜一行 */
+export interface EditorRankRow {
+  user: string;
+  edits: number;
+  bytes: number;
+}
+
+/** 工单：用户反馈 + 管理员回复 */
+export type FeedbackStatus = "pending" | "replied";
+
+export interface FeedbackRow {
+  /** 工单号（自增主键） */
+  id: number;
+  /** 提交者（平台内的 userId） */
+  userId: string;
+  /** 提交所在频道 / 群（回复时回推到同一个地方） */
+  channelId: string;
+  /** 平台标识，回推时用来挑 bot */
+  platform: string;
+  content: string;
+  status: FeedbackStatus;
+  replyContent: string;
+  repliedBy: string;
+  createdAt: number;
+  repliedAt: number;
+}
+
+export interface FeedbackListQuery {
+  status?: FeedbackStatus;
+  offset?: number;
+  limit?: number;
+  keyword?: string;
+}
+
+export interface FeedbackListPage {
+  entries: FeedbackRow[];
+  total: number;
+  pendingTotal: number;
+  repliedTotal: number;
+}
+
+export interface RankQuery {
+  /** 只统计最近多少天（默认 30） */
+  days?: number;
+  /** 返回前多少条（默认 50） */
+  limit?: number;
+  /** 手动刷新：跳过后端 5 分钟缓存 */
+  refresh?: boolean;
+}
+
 export interface SyncRunRow {
   id: string;
   taskId: string;
@@ -192,6 +265,8 @@ declare module "koishi" {
     sync_runs: SyncRunRow;
     sync_run_items: SyncRunItemRow;
     sync_run_logs: SyncRunLogRow;
+    query_logs: QueryLogRow;
+    feedbacks: FeedbackRow;
   }
 }
 
@@ -215,6 +290,22 @@ export const SYNC_CONFIG_KEYS = {
 const WRITE_CHUNK = 200;
 /** 写满这么多条才做一次裁剪 */
 const TRIM_EVERY = 200;
+/** 查询日志保留上限 / 每写多少条检查一次裁剪 */
+const QUERY_LOG_KEEP = 50_000;
+const QUERY_LOG_TRIM_EVERY = 500;
+
+/** 排行榜参数的安全边界：防止前端传 0 / 负数 / 巨大值把库拖垮 */
+function clampRankDays(days: number | undefined): number {
+  const value = Number(days);
+  if (!Number.isFinite(value) || value <= 0) return 30;
+  return Math.min(Math.floor(value), 365);
+}
+
+function clampRankLimit(limit: number | undefined): number {
+  const value = Number(limit);
+  if (!Number.isFinite(value) || value <= 0) return 50;
+  return Math.min(Math.floor(value), 200);
+}
 const LIST_FIELDS = [
   "id",
   "title",
@@ -235,6 +326,8 @@ export class DatabaseService {
   private configCache = new Map<string, string>();
   private snapshotCount?: number;
   private writtenSinceTrim = 0;
+  /** 距离上次查询日志裁剪已写入多少条 */
+  private queryLogWrites = 0;
 
   constructor(private readonly ctx: Context) {
     this.registerModels();
@@ -345,6 +438,36 @@ export class DatabaseService {
       },
       { primary: "id" },
     );
+
+    ctx.model.extend(
+      "query_logs",
+      {
+        id: "unsigned",
+        keyword: "string",
+        normalized: "string",
+        userId: "string",
+        platform: "string",
+        createdAt: "integer",
+      },
+      { primary: "id", autoInc: true },
+    );
+
+    ctx.model.extend(
+      "feedbacks",
+      {
+        id: "unsigned",
+        userId: "string",
+        channelId: "string",
+        platform: "string",
+        content: "text",
+        status: "string",
+        replyContent: "text",
+        repliedBy: "string",
+        createdAt: "integer",
+        repliedAt: "integer",
+      },
+      { primary: "id", autoInc: true },
+    );
   }
 
   // ------------------------------------------------------------ 页面索引
@@ -376,6 +499,255 @@ export class DatabaseService {
   async removeAllPages(): Promise<number> {
     const result = await this.ctx.database.remove("wikipages", {});
     return result?.removed ?? 0;
+  }
+
+  // ------------------------------------------------------------ 查询日志 / 排行榜
+
+  /**
+   * 记录一次 `x` / `查wiki` 查询。
+   *
+   * 写库失败只记 debug：统计不能影响正常查词。
+   */
+  async logQuery(entry: QueryLogDraft): Promise<void> {
+    const keyword = (entry.keyword ?? "").trim().slice(0, 64);
+    if (!keyword) return;
+
+    try {
+      await this.ctx.database.create("query_logs", {
+        keyword,
+        normalized: keyword.toLowerCase(),
+        userId: String(entry.userId ?? ""),
+        platform: String(entry.platform ?? ""),
+        createdAt: Date.now(),
+      });
+      if (++this.queryLogWrites >= QUERY_LOG_TRIM_EVERY) {
+        this.queryLogWrites = 0;
+        await this.trimQueryLogs(QUERY_LOG_KEEP);
+      }
+    } catch (error) {
+      logger.debug(`记录查询关键字失败：${getErrorMessage(error)}`);
+    }
+  }
+
+  /** 查询日志超过保留量时裁掉最旧的，避免低配机器库越来越大 */
+  async trimQueryLogs(keep = QUERY_LOG_KEEP): Promise<number> {
+    const ids = await this.ctx.database.get("query_logs", {}, [
+      "id",
+      "createdAt",
+    ]);
+    if (ids.length <= keep) return 0;
+
+    const stale = ids
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .slice(0, ids.length - keep)
+      .map((row) => row.id);
+    if (stale.length === 0) return 0;
+
+    const result = await this.ctx.database.remove("query_logs", {
+      id: { $in: stale },
+    });
+    return result?.removed ?? 0;
+  }
+
+  /**
+   * 关键字排行榜：只取最近 `days` 天的记录，在内存里聚合。
+   *
+   * Koishi 的数据库 API 没有 group by，因此拉回**精简字段**（keyword/normalized）
+   * 后聚合；有天数窗口 + 保留上限，单次成本可控，再叠加 5 分钟缓存足够用。
+   */
+  async keywordRank(
+    query: RankQuery = {},
+  ): Promise<KeywordRankRow[]> {
+    const days = clampRankDays(query.days);
+    const limit = clampRankLimit(query.limit);
+    const since = Date.now() - days * 24 * 3600_000;
+
+    const rows = await this.ctx.database.get(
+      "query_logs",
+      { createdAt: { $gt: since } },
+      ["keyword", "normalized"],
+    );
+
+    const counter = new Map<string, { keyword: string; count: number }>();
+    for (const row of rows) {
+      const key = row.normalized || row.keyword.toLowerCase();
+      if (!key) continue;
+      const current = counter.get(key);
+      if (current) current.count++;
+      else counter.set(key, { keyword: row.keyword, count: 1 });
+    }
+
+    return [...counter.values()]
+      .sort((a, b) => b.count - a.count || a.keyword.localeCompare(b.keyword))
+      .slice(0, limit);
+  }
+
+  /**
+   * 编辑排行榜：按 `sync_logs.user` 统计最近 N 天的编辑次数与累计字节变化。
+   *
+   * `timestamp` 是 ISO 字符串，这里在内存里 `Date.parse` 过滤，
+   * 避免依赖各数据库驱动的字符串比较/日期函数差异。
+   */
+  async editorRank(query: RankQuery = {}): Promise<EditorRankRow[]> {
+    const days = clampRankDays(query.days);
+    const limit = clampRankLimit(query.limit);
+    const since = Date.now() - days * 24 * 3600_000;
+
+    const rows = await this.ctx.database.get("sync_logs", {}, [
+      "user",
+      "sizeDiff",
+      "timestamp",
+      "revid",
+    ]);
+
+    const counter = new Map<string, EditorRankRow>();
+    for (const row of rows) {
+      const time = Date.parse(row.timestamp);
+      if (Number.isFinite(time) && time < since) continue;
+      // log 事件（删除 / 移动）没有 revid，不算人肉编辑
+      if (!row.revid) continue;
+
+      const user = (row.user ?? "").trim() || "未知";
+      const current = counter.get(user);
+      if (current) {
+        current.edits++;
+        current.bytes += row.sizeDiff || 0;
+      } else {
+        counter.set(user, { user, edits: 1, bytes: row.sizeDiff || 0 });
+      }
+    }
+
+    return [...counter.values()]
+      .sort((a, b) => b.edits - a.edits || b.bytes - a.bytes)
+      .slice(0, limit);
+  }
+
+  async countQueryLogs(): Promise<number> {
+    const rows = await this.ctx.database.get("query_logs", {}, ["id"]);
+    return rows.length;
+  }
+
+  // ------------------------------------------------------------ 反馈工单
+
+  /** 新建工单，返回自增工单号 */
+  async createFeedback(entry: {
+    userId: string;
+    channelId: string;
+    platform?: string;
+    content: string;
+  }): Promise<FeedbackRow> {
+    const content = (entry.content ?? "").trim();
+    if (!content) throw new Error("反馈内容不能为空");
+
+    const created = await this.ctx.database.create("feedbacks", {
+      userId: String(entry.userId ?? ""),
+      channelId: String(entry.channelId ?? ""),
+      platform: String(entry.platform ?? ""),
+      content,
+      status: "pending",
+      replyContent: "",
+      repliedBy: "",
+      createdAt: Date.now(),
+      repliedAt: 0,
+    });
+    return created as FeedbackRow;
+  }
+
+  async getFeedback(id: number): Promise<FeedbackRow | undefined> {
+    const rows = await this.ctx.database.get("feedbacks", { id });
+    return rows[0];
+  }
+
+  /** 某用户最近一条工单（冷却期判断用） */
+  async latestFeedbackOf(userId: string): Promise<FeedbackRow | undefined> {
+    const id = String(userId ?? "");
+    if (!id) return undefined;
+    const rows = await this.ctx.database.get("feedbacks", { userId: id });
+    return rows.sort((a, b) => b.createdAt - a.createdAt)[0];
+  }
+
+  /**
+   * 分页列出工单。
+   *
+   * 关键词（内容 / 用户 / 群号）在内存里过滤：工单量级是人工处理级，
+   * 一次取回几百上千行完全可接受，还能避开各驱动的 LIKE 语法差异。
+   */
+  async listFeedbacks(query: FeedbackListQuery = {}): Promise<FeedbackListPage> {
+    const limit = Math.max(1, Math.min(query.limit ?? 20, 200));
+    const offset = Math.max(0, query.offset ?? 0);
+    const filter: Record<string, unknown> = {};
+    if (query.status) filter.status = query.status;
+
+    const all = await this.ctx.database.get("feedbacks", {}, [
+      "id",
+      "status",
+    ]);
+    const pendingTotal = all.filter((row) => row.status === "pending").length;
+    const repliedTotal = all.filter((row) => row.status === "replied").length;
+
+    const keyword = (query.keyword ?? "").trim().toLowerCase();
+    if (keyword) {
+      const rows = await this.ctx.database.get("feedbacks", filter);
+      const matched = rows
+        .filter(
+          (row) =>
+            row.content.toLowerCase().includes(keyword) ||
+            row.userId.toLowerCase().includes(keyword) ||
+            row.channelId.toLowerCase().includes(keyword),
+        )
+        .sort((a, b) => b.createdAt - a.createdAt);
+      return {
+        entries: matched.slice(offset, offset + limit),
+        total: matched.length,
+        pendingTotal,
+        repliedTotal,
+      };
+    }
+
+    const entries = await this.ctx.database.get("feedbacks", filter, {
+      sort: { createdAt: "desc" },
+      limit,
+      offset,
+    });
+    const total =
+      query.status === "pending"
+        ? pendingTotal
+        : query.status === "replied"
+          ? repliedTotal
+          : all.length;
+
+    return { entries, total, pendingTotal, repliedTotal };
+  }
+
+  /** 最近 N 条待处理工单（命令列表用） */
+  async listPendingFeedbacks(limit = 10): Promise<FeedbackRow[]> {
+    const rows = await this.ctx.database.get("feedbacks", { status: "pending" });
+    return rows
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .slice(0, Math.max(1, limit));
+  }
+
+  /** 写入管理员回复；工单不存在或已回复时抛错，避免重复推送 */
+  async replyFeedback(
+    id: number,
+    replyContent: string,
+    repliedBy: string,
+  ): Promise<FeedbackRow> {
+    const content = (replyContent ?? "").trim();
+    if (!content) throw new Error("回复内容不能为空");
+
+    const row = await this.getFeedback(id);
+    if (!row) throw new Error(`工单 #${id} 不存在`);
+    if (row.status === "replied") throw new Error(`工单 #${id} 已经回复过了`);
+
+    const patch = {
+      status: "replied" as FeedbackStatus,
+      replyContent: content,
+      repliedBy: String(repliedBy ?? ""),
+      repliedAt: Date.now(),
+    };
+    await this.ctx.database.set("feedbacks", { id }, patch);
+    return { ...row, ...patch };
   }
 
   /** 若数据库中不存在该页面，先写入基本数据（含拼音索引） */

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   AccountConfig,
   DeltaSyncConfig,
+  FeedbackConfig,
   NotifyConfig,
   ScheduleConfig,
   SiteConfig,
@@ -20,6 +21,7 @@ const GROUPS = {
   AccountConfig,
   SiteConfig,
   NotifyConfig,
+  FeedbackConfig,
   ScheduleConfig,
   DeltaSyncConfig,
 };
@@ -66,6 +68,12 @@ describe("插件配置 schema", () => {
       "notifyBotPlatform",
       "notifyConsoleUrl",
       "notifyPerMinute",
+      "notifyDailyLimit",
+      "notifyBurstThreshold",
+      "notifyMonthlyLimit",
+      "feedbackCooldownMinutes",
+      "feedbackNotifyGroupIds",
+      "feedbackNotifyUserIds",
       // 定时任务
       "updateCron",
       "syncFallbackCron",

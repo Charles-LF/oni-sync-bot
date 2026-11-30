@@ -7,15 +7,109 @@
 
 ---
 
-## [Unreleased]
+## [0.27.0] — 2026-11-30
 
 ### Added
 
+- **新工单提醒管理员群**：`feedback` 落库后自动把工单卡片推到管理员群并 @ 负责人
+  - 新配置 `feedbackNotifyGroupIds`（留空沿用 `notifyGroupIds`）、
+    `feedbackNotifyUserIds`（要 @ 的管理员 openid）
+  - 卡片样式与工单回复一致（`**📩 缺氧 BWiki | 新反馈工单**` + 引用块 + 分隔线），
+    末尾给出 `feedback.reply <工单号> <内容>` 的处理提示
+  - 提醒走 `SyncService.enqueueDirectMessage` 安全队列；入队失败 / 额度用尽只记日志，
+    不影响用户侧「✅ 反馈已提交」的回执
+
 ### Changed
+
+- `feedback.reply` / `feedback.list` / `feedback.view` 命令权限调整为 2，回复人记录为
+  `session.username`（QQ 昵称），可读性优于一串 openid
 
 ### Fixed
 
+### Fixed
+
+- **推送失败日志不再空白**：QQ 适配器把发送失败包在 `AggregateError` 里（自身 `message` 为空），
+  `getErrorMessage` 现在会展开 `errors[]` 并带出平台返回的 `message` / `code`
+  （例如 `Bad Request（请求的资源不存在(用户/群已注销) 11255）`），一眼能看出是群 ID 失效还是频控
+- **不可恢复错误快速失败**：新增 `isPermanentApiError`，平台 4xx（群 ID 失效、参数错误等）
+  不再白等 3 次重试；401 鉴权（token 预热）、429、5xx、网络错误仍按可恢复处理
+
 ### Removed
+
+---
+
+## [0.26.0] — 2026-11-30
+
+### Added
+
+- **反馈工单系统**：QQ 命令提交 → 控制台 / 命令回复 → 自动回推原群
+  - `feedbacks` 表：`id`（自增工单号）、`userId`、`channelId`、`platform`、`content`、
+    `status`（pending / replied）、`replyContent`、`repliedBy`、`createdAt`、`repliedAt`
+  - 命令：`feedback <内容>`（所有人）/ `feedback.reply <id> <内容>`（4）/ `feedback.list`（4）/
+    `feedback.view <id>`（4）
+  - 控制台新页面 `/feedbacks`（侧边栏「反馈工单」）：待处理 / 已回复 Tab、表格列表、回复弹窗
+  - 接口 `feedback/list`（别名 `get-feedbacks`，权限 0）与 `feedback/reply`（别名 `reply-feedback`，权限 4）
+- `SyncService.enqueueDirectMessage` / `pushFeedbackReply`：工单回复复用最近更改的安全队列
+  （每频道 20 条/分钟 + 990 条/天 + 429 的 15s→45s 退避）
+
+### Changed
+
+- 直发消息优先于卡片流发送；没有按钮的消息不再构造空的 `button-group`
+- 已回复的工单再次回复会被拒绝，避免重复推送
+- **防刷屏**：`feedback` 新增每用户冷却（`feedbackCooldownMinutes`，默认 10 分钟），
+  冷却期内回「⏳ 你刚提交过工单 #x，请 N 分钟后再试」且不写库
+- **主动消息月额度**：新增 `notifyMonthlyLimit`（默认 0 = 不限制）；隔夜回复工单属于主动消息，
+  额度用尽时不再硬发，回执改为「请手动转达」并把原因写进日志
+- 工单回复改成**卡片样式**（与查词结果卡片一致）：粗体标题 + `---` 分隔线 + 引用块，
+  多行回复逐行引用；@ 用官方 `<qqbot-at-user id="..." />` 才能真的提醒到人
+  （纯文本 `@openid` 不会提醒）；非 QQ 平台退化为纯文本
+
+---
+
+## [0.25.0] — 2026-11-30
+
+### Added
+
+- **Wiki 数据看板（控制台新页面 `/wiki-stats`）**：左侧图标栏新增「Wiki 数据」入口，与「同步运维」平级切换
+  - 区块 A：查询关键字 Top 50（排名 / 关键字 / 查询次数，前 10 条带横向柱状图）
+  - 区块 B：编辑排行榜 Top 50（排名 / 用户名 / 编辑次数 / 累计字节）
+  - 支持 7 / 30 / 90 天时间窗口，「刷新」按钮会主动失效缓存
+- `query_logs` 表：`x` / `查wiki` 每次查询写入 `{ keyword, normalized, userId, platform, createdAt }`，
+  超过 5 万条自动裁剪最旧记录
+- 控制台事件 `wiki/keyword-rank` / `wiki/editor-rank`（别名 `get-keyword-rank` / `get-editor-rank`，权限 0），
+  返回 `{ entries, days, limit, total }`
+- `utils/cache.ts`：TTL 缓存 + 并发去重，聚合结果缓存 5 分钟，避免每次刷新都扫表
+
+### Changed
+
+- SQL 只拉精简字段并按时间窗口过滤（关键字用 `createdAt >`，编辑排行在内存里
+  `Date.parse` 比对 ISO 时间），不再全表扫描
+- 控制台 `ready` 钩子会把刷新时的目标地址补推一次，直接打开 `/wiki-stats` 不再被退回首页
+
+---
+
+## [0.24.0] — 2026-11-30
+
+> 极限加固：图片假报错、推送降级防封号、前端日志纠偏。
+
+### Added
+
+- 推送配置化：`notifyPerMinute`（默认 20，QQ 官方单群上限）、`notifyDailyLimit`（默认 990，
+  官方 1000 条/天留 10 条余量）、`notifyBurstThreshold`（默认 10），全部可在控制台直接改
+- 单频道日配额熔断：内存计数，超出当天停发并告警，次日 0 点自动重置
+- 大爆发降级：待推送队列超过阈值时只发一条汇总（前 5 条摘要 + 「同步记录」按钮），
+  发完清空队列，剩余详情仅入库
+
+### Changed
+
+- 429 / 频率类错误的退避从固定 60s 改为 **15s → 45s** 指数退避
+- QQ 卡片 diff 行首 `+` / `-` 后补一个空格，代码块里不再和正文糊在一起
+- 控制台日志流按语气着色：`✅` 绿、`⏭️` 黄、`❌` 红
+
+### Fixed
+
+- **图片同步假报错**：目标站返回 `fileexists-no-change` / `duplicate` 时视为「已是最新」，
+  写回 sha1、标记 `synced`、计入跳过，不再累加 `retry_count`（旧日志也在前端纠正成黄色 ⏭️）
 
 ---
 

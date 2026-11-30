@@ -39,6 +39,7 @@ function createPlugin(pages: Page[] = PAGES) {
       },
       countPages: async () => pages.length,
       removeAllPages: async () => 0,
+      logQuery: async () => {},
     },
     oniSync: {
       refreshPageCache: async () => ({ count: pages.length }),

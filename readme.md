@@ -49,19 +49,28 @@
 - `recentchanges` 有新增记录时，**逐条**推送 GitHub 风格卡片（绝不合并成一条长消息），
   利用 QQ 原生 `diff` 代码块折叠防刷屏
 - 卡片包含页面、用户、时间、字节变化、提交摘要与 unified diff；**正文不放裸链接**，
-  对比地址只由底部按钮承载（避免一条消息里链接重复占版面）
+  对比地址只由底部按钮承载（避免一条消息里链接重复占版面）；diff 行首 `+` / `-` 后面留一个空格，
+  QQ 代码块里不会糊成一团
 - **底部按钮** — 「查看对比」跳 MediaWiki diff，「同步记录」跳控制台同步运维页（`notifyConsoleUrl`）
 - **新建页面**不抓 diff，直接展示渲染后前 500 字纯文本
 - **极致折叠与兜底**：diff 超过 **1500 字符**或 **40 行**时强制截断，并在代码块末尾追加
   `... (内容过长，已达显示上限)`，避免单条消息超限
-- **严格防频控**：串行异步队列（上限 100 条，超出丢弃最早的并告警）。
-  **QQ 官方群推送限制为单频道 60 条/分钟**，因此每个频道用滑动窗口限流（`notifyPerMinute`，默认 60）
-  + 每条之间仍保留 1.5 秒间隔（实际约 40 条/分钟，留足安全余量）；
-  命中 429 / 频率类错误时退避 60 秒再重试，最多重试 3 次
+- **大爆发智能降级**：待推送队列超过 `notifyBurstThreshold`（默认 **10**）时**禁止逐条发送**，
+  只发一条汇总（前 5 条摘要 + 「同步记录」按钮），发完直接清空队列；
+  剩余条目的详情已入库，到控制台随时可查
+- **防封号四重保险**：
+  1. 每频道滑动窗口限流 `notifyPerMinute`（默认 **20** 条/分钟，QQ 官方单群上限）
+  2. 每频道日配额 `notifyDailyLimit`（默认 **990**，官方 1000 条/天，留 10 条余量），
+     超出后当天停发并告警，次日 0 点自动重置
+  3. 主动消息月额度 `notifyMonthlyLimit`（默认 **0 = 不限制**）。管理员隔几小时回复工单时，
+     早已超出 QQ 被动回复的有效期，平台会按「主动消息」扣月度额度；
+     用尽后本插件直接停发并告警，避免撞平台拒绝
+  4. 每条之间固定 1.5 秒间隔；命中 429 / 频率类错误时按 **15s → 45s** 指数退避，最多重试 3 次
 - 未配置 `notifyGroupIds` 时视为关闭，不注册推送
 
 ### 🔍 页面查询
 
+- 命中就回「页面链接 + QQ 按钮」，没命中就给候选列表让用户选序号
 - **四级精准匹配** — 标题（原样）→ 全拼 → 首字母 → 标题（忽略大小写），逐级尝试；
   英文页面 `x sandbox` 也能命中 `Sandbox`
 - **拼音重码给候选** — `pinyin_full` 重码很常见（`jidi` 既是「极地」也是「基地」），
@@ -71,6 +80,8 @@
 - **序号选择只认本人** — 非 QQ 平台列出候选并等 15 秒；只接受**提问者本人**在同一频道的回复，
   群友随口发一句不会被当成序号吞掉；`3abc` / `3.5` 这类输入直接判无效
 - **页面列表缓存 60 秒** — `wikipages` 只在 `update` 时变，重复查询不再每次读全表
+- **查询日志** — 每次查询写一条 `query_logs`（关键字 / 用户 / 平台 / 时间），
+  「Wiki 数据」看板的查询关键字排行就是它的聚合结果；写库失败只记 debug，绝不影响查词
 
 ### 🔌 路由
 
@@ -114,7 +125,13 @@ yarn add koishi-plugin-oni-sync-bot
 | `notifyGroupIds`      | 通知     | 最近更改卡片推送的群频道 ID 列表；留空则不推送          | `[]`                           |
 | `notifyBotPlatform`   | 通知     | 发送通知所用的 bot 平台标识                             | `qq`                           |
 | `notifyConsoleUrl`    | 通知     | 卡片「同步记录」按钮跳转地址；留空用 `https://<domain>/` | `""`                           |
-| `notifyPerMinute`     | 通知     | 每频道每分钟主动消息上限（官方群推送限制 60 条/分钟）    | `60`                           |
+| `notifyPerMinute`     | 通知     | 每频道每分钟主动消息上限（QQ 官方单群 20 条/分钟）      | `20`                           |
+| `notifyDailyLimit`    | 通知     | 每频道每天主动消息上限（官方 1000 条/天，留 10 条余量） | `990`                          |
+| `notifyBurstThreshold`| 通知     | 待推送队列超过该条数即降级为一条汇总                    | `10`                           |
+| `notifyMonthlyLimit`  | 通知     | 每频道每月主动消息上限（0 = 不限制，QQ 按月计额度）      | `0`                            |
+| `feedbackCooldownMinutes` | 反馈  | 同一用户两次提交反馈的最小间隔（分钟，0 = 关闭）         | `10`                           |
+| `feedbackNotifyGroupIds` | 反馈   | 新工单提醒推送群；留空则沿用 `notifyGroupIds`            | `[]`                           |
+| `feedbackNotifyUserIds` | 反馈    | 新工单提醒卡片里 @ 的管理员（QQ openid），留空则不 @     | `[]`                           |
 | `updateCron`          | 定时     | 页面缓存自动更新的 cron 表达式                          | `0 2 * * *`（每天 02:00）      |
 | `syncFallbackCron`    | 定时     | 每日兜底扫描（全量元数据对账）                          | `0 4 * * *`（每天 04:00）      |
 | `syncCron`            | 增量同步 | 增量对账 cron（**只能改 `koishi.yml`，面板只读**）      | `15 * * * *`（每小时第 15 分） |
@@ -182,6 +199,15 @@ yarn add koishi-plugin-oni-sync-bot
 跳过名单不再写死在代码里：`sync_ignore` 表 + 控制台「忽略规则」页 + 上面三条命令共用
 `DatabaseService` 的同一套 CRUD，纯匹配逻辑在 `utils/ignore.ts`。
 
+#### 反馈工单命令
+
+| 命令 | 别名 | 说明 | 权限 |
+| ---- | ---- | ---- | ---- |
+| `feedback <内容>` | `反馈` | 提交工单，返回工单号 | 0 |
+| `feedback.reply <工单号> <回复内容>` | `回复反馈` | 回复工单并回推提交者所在群 | 2 |
+| `feedback.list` | `反馈列表` | 最近 10 条待处理工单 | 2 |
+| `feedback.view <工单号>` | - | 单条工单详情（含已有回复） | 2 |
+
 - 名称归一化：忽略大小写、首尾空白、`_` 视作空格；图片去掉 `File:` / `文件:` 前缀，模块去掉 `Module:` 前缀
 - 支持 `*` 通配，例如 `File:Icon_*`、`教程*`
 - 三种类型分别匹配：`page` 不影响 `image`，反之亦然
@@ -216,11 +242,14 @@ yarn add koishi-plugin-oni-sync-bot
 6. **执行队列**：`page → image` 串行，每成功一条随机停顿（页面 0.4~1.2s、图片 1.5~3.5s），
    失败累计 `retry_count`，达到 3 次转 `error` 熔断并在控制台告警。
    **模块不在自动队列里**：只有 `sync.module` 命令或控制台「立即同步」才会写模块。
+   图片上传返回 `fileexists-no-change` / `duplicate`（目标站已存在完全相同的文件）时**不算失败**：
+   直接写回 sha1、标记 `synced`、计入「跳过」，`retry_count` 不会增加。
 7. **查询起点**：`recent_changes_cursor` 只用来缩小 `recentchanges` 窗口（省流量），
    **不承担正确性**；漏掉的变更由快照比对与每日兜底兜住。
 
-> **最近更改推送**：本轮**新入库**的 `recentchanges` 会逐条推送到 `notifyGroupIds`，
-> 每条都是独立的 GitHub 风格卡片，底部带「查看对比 / 同步记录」按钮。
+> **最近更改推送**：本轮**新入库**的 `recentchanges` 会按下面的策略推送到 `notifyGroupIds`：
+> 队列 ≤ 10 条时逐条发 GitHub 风格卡片；超过 10 条（原站大爆发）自动降级成一条汇总，
+> 避免几百条消息把机器人送进 QQ 风控名单。
 
 #### 并发、限流与超时
 
@@ -286,6 +315,8 @@ yarn add koishi-plugin-oni-sync-bot
 | `sync_runs` | `id`（主键）、`taskId`、`trigger`、`state`、`startedAt`、`finishedAt`、`message`、`total`/`synced`/`skipped`/`failed` |
 | `sync_run_items` | `id`（`runId#seq`）、`runId`、`title`、`action`（synced/skipped/failed）、`reason`、`at`                   |
 | `sync_run_logs` | `id`（`runId#seq`）、`runId`、`level`（info/warn/error）、`message`、`at`                                   |
+| `query_logs` | `id`（自增主键）、`keyword`、`normalized`（小写聚合键）、`userId`、`platform`、`createdAt`             |
+| `feedbacks` | `id`（自增主键＝工单号）、`userId`、`channelId`（回推目标）、`platform`、`content`、`status`（pending/replied）、`replyContent`、`repliedBy`、`createdAt`、`repliedAt` |
 
 `wikipages` / `sync_*` 通过 `Tables` 接口增强声明（见 `src/services/DatabaseService.ts`）。
 `sync_snapshot` 是对账引擎的唯一事实来源：即使停机十几天，只要快照还在，
@@ -303,12 +334,94 @@ yarn add koishi-plugin-oni-sync-bot
 
 ## 🎨 控制台界面
 
-插件在 Koishi 控制台注册两个页面（见 [`client/index.ts`](client/index.ts)）：
+插件在 Koishi 控制台注册三个页面（见 [`client/index.ts`](client/index.ts)），
+左侧图标栏各有独立入口，可自由切换：
 
-| 页面       | 路径          | 源码位置                   | 功能                                        |
-| ---------- | ------------- | -------------------------- | ------------------------------------------- |
-| 同步运维   | `/`（首页）   | `client/onisync/`          | 任务卡片 + 进度 + 最近更改列表（diff 抽屉）  |
-| 火箭计算器 | `/calculator` | `client/Rocketcalculator/` | ONI 火箭设计计算器                          |
+| 页面          | 路径          | 源码位置                   | 功能                                        |
+| ------------- | ------------- | -------------------------- | ------------------------------------------- |
+| 同步运维      | `/`（首页）   | `client/onisync/`          | 任务卡片 + 进度 + 最近更改列表（diff 抽屉）  |
+| Wiki 数据     | `/wiki-stats` | `client/wiki/`             | 查询关键字 Top 50 + 编辑排行榜 Top 50        |
+| 反馈工单      | `/feedbacks`  | `client/feedback/`         | 待处理 / 已回复 Tab + 表格 + 回复弹窗        |
+| 火箭计算器    | `/calculator` | `client/Rocketcalculator/` | ONI 火箭设计计算器                          |
+
+### Wiki 数据看板
+
+- **区块 A：查询关键字 Top 50** — 群友每执行一次 `x` / `查wiki` 就往 `query_logs`
+  写一条 `{ keyword, userId, platform, createdAt }`；看板按归一化关键字聚合，
+  展示「排名 / 关键字 / 查询次数」，前 10 条额外画横向柱状图
+- **区块 B：编辑排行榜 Top 50** — 从 `sync_logs`（最近更改）按 `user` 聚合，
+  展示「排名 / 用户名 / 编辑次数 / 累计新增字节」；`log` 事件（删除 / 移动）因为没有
+  `revid` 会被排除，不算人肉编辑
+- **时间窗口** — 7 / 30 / 90 天可切，默认 30 天
+- **性能** — 后端 5 分钟 TTL 缓存（`utils/cache.ts`），并发请求共用同一次查询；
+  点「刷新」会带 `refresh: true` 主动失效缓存。SQL 只拉精简字段 +
+  `createdAt > 窗口起点`，不做全表扫描；`query_logs` 超过 5 万条自动裁掉最旧的
+
+| 事件 | 权限 | 说明 |
+| ---- | ---- | ---- |
+| `wiki/keyword-rank`（别名 `get-keyword-rank`） | 0 | `{ days, limit, refresh }` → `{ entries, days, limit, total }` |
+| `wiki/editor-rank`（别名 `get-editor-rank`） | 0 | 同上，条目为 `{ user, edits, bytes }` |
+
+### 反馈工单
+
+- **提交（所有人）** — 群里发 `feedback <内容>`（别名 `反馈`），落库后回「✅ 反馈已提交，工单号：#12」
+  - **防刷屏**：同一用户 `feedbackCooldownMinutes`（默认 **10 分钟**）内只受理一条，
+    冷却中会回「⏳ 你刚提交过工单 #12，请 N 分钟后再试」，**不写库**
+  - 内容上限 2000 字；空内容只回用法
+- **回复（权限 2）** — `feedback.reply <工单号> <回复内容>`；控制台页面点「回复」走同一条后端逻辑
+- **回推** — 回复写入后立刻 `@提交者` 推回 `channelId`，样式与查词卡片一致
+  （粗体标题 + `---` 分隔线 + 引用块；QQ 的 @ 必须用官方 `<qqbot-at-user id="…" />`，
+  纯文本 `@openid` 只会显示一串 ID）：
+  ```
+  <qqbot-at-user id="F392…" />
+
+  **📮 缺氧 BWiki | 反馈回复**
+
+  **🎫 工单号：** #12
+
+  ---
+  > **💬 原反馈**
+  > 页面数据不对
+
+  ---
+  > **📝 管理员回复**
+  > 已经修正
+
+  ---
+  > **⏱️ 回复时间：** 2026-11-30 23:25
+  > **👤 回复人：** Charles
+  ```
+  推送**复用最近更改的安全队列**（`SyncService.enqueueDirectMessage`）：
+  每频道 20 条/分钟滑动窗口 + 990 条/天硬上限 + `notifyMonthlyLimit` 月额度
+  + 429 的 15s→45s 指数退避，因此管理员连点也不会触发风控。
+  隔夜回复属于「主动消息」，月额度用尽时不再硬发，而是把回执改成「请手动转达：…」
+- **新工单提醒管理员群** — 提交成功后立刻把工单卡片推到 `feedbackNotifyGroupIds`
+  （留空沿用 `notifyGroupIds`），并 @ `feedbackNotifyUserIds` 里的管理员：
+  ```
+  <qqbot-at-user id="8E47…" />
+
+  **📩 缺氧 BWiki | 新反馈工单**
+
+  **🎫 工单号：** #12
+  **👤 提交者：** 8E47…
+  **💬 来源群：** F384…
+
+  ---
+  > **📝 反馈内容**
+  > 页面数据不对
+
+  ---
+  > **⏱️ 提交时间：** 2026-11-30 23:20
+  > **🛠️ 处理：** `feedback.reply 12 <回复内容>` 或到控制台「反馈工单」
+  ```
+  提醒同样走安全队列；队列不可用 / 额度用尽时只记日志，**不影响用户侧提交结果**
+- **查看（权限 2）** — `feedback.list` 列最近 10 条待处理，`feedback.view <id>` 看单条详情
+- **防重复** — 已回复的工单再次回复会被拒绝（避免重复推送）
+
+| 事件 | 权限 | 说明 |
+| ---- | ---- | ---- |
+| `feedback/list`（别名 `get-feedbacks`） | 0 | `{ status?, offset?, limit?, keyword? }` → `{ entries, total, pendingTotal, repliedTotal }` |
+| `feedback/reply`（别名 `reply-feedback`） | 4 | `{ id, replyContent, adminId? }` → `{ ok, message, entry }` |
 
 ### 同步运维面板
 
@@ -352,12 +465,14 @@ src/
 ├── plugins/                  # 交互插件层：接命令、调服务、发消息
 │   ├── chat.plugin.ts        # x / 查wiki、update.*、redirect、relogin、MessageRenderer
 │   ├── sync.plugin.ts        # sync.* 命令、忽略规则命令、cron、通知发送器装配
+│   ├── feedback.plugin.ts    # feedback 命令：提交 / 回复回推 / 列表
 │   └── console.plugin.ts     # 控制台 DataService / RPC 事件 / 短链路由
 └── utils/                    # 纯函数工具
     ├── format.ts             # 时间、字节数、diff 截断、GitHub 卡片、全量摘要
     ├── diff.ts               # compare 失败时的行级 diff 兜底（保证 + / - 行）
     ├── ignore.ts             # 忽略规则值对象、同步三态判定、内置默认规则
     ├── tools.ts              # 拼音、错误信息、图片标题规范化、文本清洗
+    ├── cache.ts              # TTL 缓存（数据看板聚合结果 5 分钟内复用）
     ├── cron.ts               # cron 表达式解析与下次触发时间
     ├── renderText.ts         # HTML → 纯文本
     ├── async.ts              # sleep + withRetry
@@ -373,6 +488,12 @@ client/onisync/               # 同步运维前端
 │   ├── SnapshotDrawer.vue    # 待同步 / 已熔断明细（重试 / 立即同步 / 忽略）
 │   └── IgnoreDrawer.vue      # 忽略规则抽屉（增删，权限 2）
 └── format.ts / rpc.ts / types.ts
+client/wiki/                  # Wiki 数据看板（独立侧边栏入口）
+├── dashboard.vue             # 关键字 Top 50（柱状图 + 表格）/ 编辑排行榜 Top 50
+└── types.ts                  # RankResult 等接口类型
+client/feedback/              # 反馈工单（独立侧边栏入口）
+├── dashboard.vue             # 待处理 / 已回复 Tab + 表格 + 回复弹窗
+└── types.ts                  # 工单接口类型
 ```
 
 ## 🧩 架构与扩展
@@ -400,6 +521,7 @@ utils/（纯函数）
 1. `new DatabaseService(ctx)` / `new WikiService(ctx, config)` / `new SyncService(ctx, config, db, wiki)`；
 2. `ctx.set("oniDb" / "oniWiki" / "oniSync", service)`；
 3. `ctx.plugin(ChatPlugin, config)`、`ctx.plugin(SyncPlugin, config)`、
+   `ctx.plugin(FeedbackPlugin, config)`、
    `ctx.inject(["console", "server"], (ctx) => ctx.plugin(ConsolePlugin, config))`；
 4. `ctx.on("ready", () => { wiki.start(); sync.start(); })` 与控制台入口。
 

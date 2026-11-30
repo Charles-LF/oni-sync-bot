@@ -57,10 +57,10 @@
 
         <div v-else-if="tab === 'logs'" ref="logBox" class="run-log">
           <div
-            v-for="(line, index) in logs"
+            v-for="(line, index) in logViews"
             :key="index"
             class="log-line"
-            :class="`lv-${line.level}`"
+            :class="`lv-${line.level} is-${line.tone}`"
           >
             <span class="log-time">{{ formatClock(line.at) }}</span>
             <span class="log-message">{{ line.message }}</span>
@@ -92,7 +92,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { Close } from "@element-plus/icons-vue";
 import { useContext } from "@koishijs/client";
 import { call } from "../rpc";
-import { formatClock, formatTime, runStateLabel } from "../format";
+import { formatClock, formatTime, normalizeLogLine, runStateLabel } from "../format";
 import type {
   RunTab,
   SyncLogEvent,
@@ -150,6 +150,11 @@ const currentItems = computed<SyncRunItemRow[]>(() => {
   if (!current || key === "logs") return [];
   return current.items[key] ?? [];
 });
+
+/** 日志行的展示态：纠偏「图片已是最新」这类假失败，统一成黄色 ⏭️ */
+const logViews = computed(() =>
+  logs.value.map((line) => ({ ...normalizeLogLine(line), at: line.at })),
+);
 
 const emptyItemText = computed(() => {
   switch (tab.value) {
@@ -351,13 +356,21 @@ const clientContext = useContext();
   white-space: pre-wrap;
   border-left: 3px solid transparent;
 
-  &.lv-warn {
+  &.lv-warn,
+  &.is-skip {
     color: var(--el-color-warning);
     background: color-mix(in srgb, var(--el-color-warning) 10%, transparent);
     border-left-color: var(--el-color-warning);
   }
 
-  &.lv-error {
+  &.is-ok {
+    color: var(--el-color-success);
+    background: color-mix(in srgb, var(--el-color-success) 8%, transparent);
+    border-left-color: var(--el-color-success);
+  }
+
+  &.lv-error,
+  &.is-error {
     color: var(--el-color-danger);
     background: color-mix(in srgb, var(--el-color-danger) 10%, transparent);
     border-left-color: var(--el-color-danger);

@@ -44,6 +44,10 @@ describe("命令注册", () => {
         "sync.allmodules",
         "sync.ignore.add",
         "sync.ignore.list",
+        "feedback",
+        "feedback.reply",
+        "feedback.list",
+        "feedback.view",
       ]) {
         assert.ok(app.$commander.get(key), `命令 ${key} 没有注册成功`);
       }
