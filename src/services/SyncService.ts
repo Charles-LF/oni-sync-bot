@@ -32,6 +32,7 @@ import {
   getErrorMessage,
   isDuplicateUploadError,
   isPermanentApiError,
+  isUnsupportedUploadError,
   logger,
   normalizeImageTitle,
   stripImagePrefix,
@@ -294,8 +295,11 @@ const WRITE_DELAY: Record<SnapshotType, [number, number]> = {
 /** 对账时每批处理的标题数 */
 const META_BATCH = 50;
 
-/** recentchanges 查询窗口：有游标时只回看这么多，无游标时回看 fallbackHours */
-const RC_OVERLAP_MS = 10 * 60 * 1000;
+/**
+ * recentchanges 查询窗口：有游标时向前回看 `syncOverlapSeconds`（默认 600s），
+ * 抵消写入延迟与时钟差；没有游标时回看 `syncFallbackHours`。
+ */
+const RC_OVERLAP_SECONDS = 600;
 
 /** 推送队列上限，超出的丢弃最早的 */
 const NOTIFY_QUEUE_MAX = 100;
@@ -1257,9 +1261,12 @@ export class SyncService {
     this.publish(true);
     const now = new Date();
     const cursor = this.db.getRecentChangesCursor();
+    const overlapMs =
+      Math.max(0, Math.floor(this.config.syncOverlapSeconds ?? RC_OVERLAP_SECONDS)) *
+      1000;
     const since =
       cursor !== undefined && cursor <= now.getTime()
-        ? cursor - RC_OVERLAP_MS
+        ? cursor - overlapMs
         : now.getTime() - Math.max(1, this.config.syncFallbackHours ?? 24) * 3600_000;
 
     report({
@@ -1370,8 +1377,9 @@ export class SyncService {
         snapshotId,
         title: candidate.title,
         type: candidate.type,
-        last_synced_version:
-          candidate.version || prev?.last_synced_version || "",
+        // 待同步行的 `last_synced_version` 必须保留「上一次真正推上去的版本」，
+        // 写入待同步的新版本会让后续执行误认为已经是最新而跳过
+        last_synced_version: prev?.last_synced_version ?? "",
         retry_count: prev?.retry_count ?? 0,
         sync_status: "pending",
         updatedAt: Date.now(),
@@ -1504,6 +1512,16 @@ export class SyncService {
         this.db.getSnapshots(ids),
       ]);
 
+      // 一批页面全都查不到，只可能是本次请求失败（限流 / 网关错误），
+      // 不能当成「目标站全缺」把整批重新入队
+      if (batch.length > 0 && targetMeta.size === 0) {
+        logger.warn(
+          `[对账] 目标站页面元数据查询失败（${batch.length} 条），本轮跳过该批次`,
+        );
+        onProgress({ compared, diffs });
+        continue;
+      }
+
       const rows: SyncSnapshotRow[] = [];
       for (const src of batch) {
         compared++;
@@ -1535,7 +1553,10 @@ export class SyncService {
           snapshotId,
           title: src.title,
           type,
-          last_synced_version: src.revid,
+          // 只有确认同步过（或本次建立基线）才记录源站版本；
+          // 待同步行保留上一次真正推上去的版本，否则执行阶段会误判“已是最新”
+          last_synced_version:
+            status === "synced" ? src.revid : (prev?.last_synced_version ?? ""),
           retry_count: prev?.retry_count ?? 0,
           sync_status: status,
           updatedAt: Date.now(),
@@ -1553,7 +1574,18 @@ export class SyncService {
     onProgress({ compared, diffs });
   }
 
-  /** 图片对账：sha1 可直接比对，精确判断是否一致 */
+  /**
+   * 图片对账。
+   *
+   * BWiki 会对部分图片做二次处理（转码 / 压缩），跨站 sha1 天然可能对不上，
+   * 因此判断依据是**本地快照记录的源站 sha1**：
+   * - 目标站没有这张图 → 待同步（补传 / 源站已删）
+   * - 目标站有图，且源站 sha1 与上次成功上传的版本一致 → 已同步
+   * - 源站 sha1 变了 → 待同步
+   *
+   * 只比 sha1 会让「被 BWiki 处理过的图」每次对账都重新入队，
+   * 一天几百上千条，队列永远清不完。
+   */
   private async reconcileImages(
     token: RunToken,
     onProgress: (stats: { compared: number; diffs: number }) => void,
@@ -1572,6 +1604,14 @@ export class SyncService {
         this.db.getSnapshots(ids),
       ]);
 
+      if (batch.length > 0 && targetMeta.size === 0) {
+        logger.warn(
+          `[对账] 目标站图片 sha1 查询失败（${batch.length} 条），本轮跳过该批次`,
+        );
+        onProgress({ compared, diffs });
+        continue;
+      }
+
       const rows: SyncSnapshotRow[] = [];
       for (const src of batch) {
         compared++;
@@ -1583,17 +1623,27 @@ export class SyncService {
         }
 
         const target = targetMeta.get(src.title);
+        const exactMatch =
+          Boolean(target) && !target!.missing && target!.sha1 === src.sha1;
+        // 快照里记录的版本就是这个源站 sha1：说明这一版已经成功推过
+        // （BWiki 可能转过码导致 sha1 跨站不等，因此不能只信 exactMatch）
+        const recordedMatch =
+          Boolean(prev?.last_synced_version) &&
+          prev!.last_synced_version === src.sha1;
         const status: SnapshotStatus =
-          !target || target.missing || target.sha1 !== src.sha1
+          !target || target.missing
             ? "pending"
-            : "synced";
+            : exactMatch || recordedMatch
+              ? "synced"
+              : "pending";
 
         if (status === "pending") diffs++;
         rows.push({
           snapshotId,
           title: src.title,
           type: "image",
-          last_synced_version: src.sha1,
+          last_synced_version:
+            status === "synced" ? src.sha1 : (prev?.last_synced_version ?? ""),
           retry_count: prev?.retry_count ?? 0,
           sync_status: status,
           updatedAt: Date.now(),
@@ -1691,7 +1741,9 @@ export class SyncService {
 
   /** 执行一条快照对应的同步动作（不更新快照） */
   private async executeSnapshot(row: SyncSnapshotRow): Promise<ExecResult> {
-    if (row.type === "image") return this.syncImage(row.title);
+    if (row.type === "image") {
+      return this.syncImage(row.title, row.last_synced_version);
+    }
     if (row.type === "module") return this.syncModule(row.title);
     return this.syncPage(row.title);
   }
@@ -1746,7 +1798,10 @@ export class SyncService {
     return { success: true, reason: "synced", version: source.revid };
   }
 
-  private async syncImage(fileName: string): Promise<ExecResult> {
+  private async syncImage(
+    fileName: string,
+    recordedVersion?: string,
+  ): Promise<ExecResult> {
     const bareName = stripImagePrefix(fileName);
     const source = await this.wiki.getImageInfo("source", bareName);
     if (!source) {
@@ -1755,7 +1810,13 @@ export class SyncService {
     }
 
     const target = await this.wiki.getImageInfo("target", bareName);
-    if (target && target.sha1 === source.sha1) {
+    // BWiki 会对部分图片做转码 / 压缩，上传后目标站 sha1 与源站不再相同。
+    // 只要目标站存在这张图、且源站 sha1 与本地快照记录的版本一致，
+    // 就说明这个版本早就推上去了，不能因为 sha1 跨站不等而反复重传。
+    const uploaded = (recordedVersion ?? "").trim();
+    const sameSha1 = Boolean(target) && target!.sha1 === source.sha1;
+    const sameAsUploaded = uploaded !== "" && uploaded === source.sha1;
+    if (Boolean(target) && (sameSha1 || sameAsUploaded)) {
       return { success: true, reason: "no_change", version: source.sha1 };
     }
 
@@ -1773,6 +1834,18 @@ export class SyncService {
           success: true,
           reason: "image_exists",
           detail: "图片已是最新，跳过上传",
+          version: source.sha1,
+        };
+      }
+      // 目标站不支持的文件类型（.webp/.ico 等）：重试无意义，按跳过收敛
+      if (isUnsupportedUploadError(error)) {
+        logger.warn(
+          `[图片] ${bareName} 目标站不接受该文件类型，跳过：${getErrorMessage(error)}`,
+        );
+        return {
+          success: true,
+          reason: "unsupported_type",
+          detail: `目标站不支持该文件类型：${getErrorMessage(error)}`,
           version: source.sha1,
         };
       }
@@ -2025,6 +2098,8 @@ export class SyncService {
   async getChangeDetail(
     id: string,
   ): Promise<import("./DatabaseService").SyncLogRow | null> {
+    // `database.get({id: undefined})` 会退化成“取第一条”，必须挡住空参数
+    if (!id) return null;
     const row = await this.db.getChange(id);
     if (!row) return null;
     if (row.diffHtml || !row.revid) return row;
@@ -2133,6 +2208,7 @@ export class SyncService {
 
   /** 控制台「重试」：重置熔断标记，重新排队 */
   async retrySnapshot(snapshotId: string): Promise<SnapshotActionResult> {
+    if (!snapshotId) return { ok: false, message: "缺少快照 ID" };
     const ok = await this.db.retrySnapshot(snapshotId);
     await this.refreshStats();
     this.publish(true);
@@ -2151,6 +2227,7 @@ export class SyncService {
 
   /** 控制台「立即同步」：对单条快照强制执行一次（忽略快照状态，尊重忽略名单） */
   async syncSnapshotNow(snapshotId: string): Promise<SnapshotActionResult> {
+    if (!snapshotId) return { ok: false, message: "缺少快照 ID" };
     const row = await this.db.getSnapshot(snapshotId);
     if (!row) return { ok: false, message: "快照不存在，请刷新列表后重试" };
 
@@ -2200,6 +2277,7 @@ export class SyncService {
     snapshotId: string,
     reason = "控制台手动忽略",
   ): Promise<SnapshotActionResult> {
+    if (!snapshotId) return { ok: false, message: "缺少快照 ID" };
     const row = await this.db.getSnapshot(snapshotId);
     if (!row) return { ok: false, message: "快照不存在" };
 
@@ -2631,7 +2709,8 @@ export class SyncService {
    * 平台限流错误退避：429 / 频率类错误 15s → 45s 指数退避，
    * 其他网络抖动 5s 后重试。
    */
-  private retryDelayFor(error: unknown, attempt = 0): number {    const message = getErrorMessage(error);
+  private retryDelayFor(error: unknown, attempt = 0): number {
+    const message = getErrorMessage(error);
     if (/429|22009|11244|频率|rate limit|too many/i.test(message)) {
       const index = Math.min(attempt, NOTIFY_RATE_LIMIT_BACKOFF.length - 1);
       return NOTIFY_RATE_LIMIT_BACKOFF[index];

@@ -184,9 +184,11 @@ export const DeltaSyncConfig: Schema<DeltaSyncConfig> = Schema.object({
     .min(1)
     .max(2000),
   syncOverlapSeconds: Schema.natural()
-    .description("recentchanges 查询起点向前偏移的秒数（抵消写入延迟，默认 10）")
-    .default(10)
-    .max(300),
+    .description(
+      "recentchanges 查询起点向前回看的秒数（抵消写入延迟与时钟差，默认 600 = 10 分钟）",
+    )
+    .default(600)
+    .max(3600),
   syncFallbackHours: Schema.natural()
     .description(
       "还没有 recentchanges 游标时回看的小时数；更早的差异由每日兜底扫描补齐",

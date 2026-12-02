@@ -30,7 +30,7 @@ import type {
   SyncLogRow,
 } from "../services/DatabaseService";
 import { TtlCache } from "../utils/cache";
-import { formatFeedbackReply } from "../utils/format";
+import { formatFeedbackReply, siteUrl } from "../utils/format";
 
 /** 排行榜接口返回体：附带查询窗口，前端可直接展示「最近 N 天」 */
 export interface RankResult<T> {
@@ -378,7 +378,7 @@ export class ConsolePlugin {
       if (!page) {
         return (router.body = `❌ 未找到ID为【${pageId}】的页面，请联系管理员更新缓存！`);
       }
-      const targetUrl = `https://${this.config.main_site}/${encodeURIComponent(
+      const targetUrl = `${siteUrl(this.config.main_site)}/${encodeURIComponent(
         page.title,
       )}?variant=zh`;
       router.redirect(targetUrl);
@@ -393,7 +393,7 @@ export class ConsolePlugin {
         return (router.body = `❌ 未找到ID为【${pageId}】的页面，请联系管理员更新缓存！`);
       }
 
-      const targetUrl = `https://${this.config.bwiki_site}/${encodeURIComponent(
+      const targetUrl = `${siteUrl(this.config.bwiki_site)}/${encodeURIComponent(
         page.title,
       )}`;
       router.redirect(targetUrl);

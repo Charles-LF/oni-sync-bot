@@ -570,11 +570,12 @@ export class DatabaseService {
 
     const counter = new Map<string, { keyword: string; count: number }>();
     for (const row of rows) {
-      const key = row.normalized || row.keyword.toLowerCase();
+      const keyword = row.keyword ?? "";
+      const key = (row.normalized || keyword.toLowerCase()).trim();
       if (!key) continue;
       const current = counter.get(key);
       if (current) current.count++;
-      else counter.set(key, { keyword: row.keyword, count: 1 });
+      else counter.set(key, { keyword, count: 1 });
     }
 
     return [...counter.values()]
@@ -603,7 +604,8 @@ export class DatabaseService {
     const counter = new Map<string, EditorRankRow>();
     for (const row of rows) {
       const time = Date.parse(row.timestamp);
-      if (Number.isFinite(time) && time < since) continue;
+      // 时间不可解析的行无法判断是否在窗口内，保守跳过而不是算进榜单
+      if (!Number.isFinite(time) || time < since) continue;
       // log 事件（删除 / 移动）没有 revid，不算人肉编辑
       if (!row.revid) continue;
 
@@ -936,18 +938,6 @@ export class DatabaseService {
       offset,
     });
     return { entries, total: totalAll, totalAll };
-  }
-
-  async getNewestChangeTime(): Promise<number | undefined> {
-    const rows = await this.ctx.database.get("sync_logs", {}, {
-      fields: ["timestamp"],
-      sort: { timestamp: "desc" },
-      limit: 1,
-    });
-    const raw = rows[0]?.timestamp;
-    if (!raw) return undefined;
-    const time = Date.parse(raw);
-    return Number.isFinite(time) ? time : undefined;
   }
 
   async getChange(id: string): Promise<SyncLogRow | undefined> {

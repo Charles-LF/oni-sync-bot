@@ -166,6 +166,7 @@ const REASON_LABELS: Record<string, string> = {
   no_change: "内容未变化",
   source_missing: "源站不存在",
   image_exists: "图片已是最新，跳过上传",
+  unsupported_type: "目标站不支持该文件类型",
   skipped: "已跳过",
 };
 

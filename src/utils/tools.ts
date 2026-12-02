@@ -167,3 +167,16 @@ const DUPLICATE_UPLOAD_REGEX =
 export function isDuplicateUploadError(error: unknown): boolean {
   return DUPLICATE_UPLOAD_REGEX.test(getErrorMessage(error));
 }
+
+/**
+ * 目标站「永远不会接受」的文件类型（例如 bwiki 不收 `.webp` / `.ico`）。
+ *
+ * 这类错误重试多少次都一样，继续重试只会把条目推到熔断并刷日志，
+ * 因此直接按「跳过」收敛，由忽略名单决定要不要显式记账。
+ */
+const UNSUPPORTED_UPLOAD_REGEX =
+  /filetype-banned|filetype-unrecognized|文件类型.*(?:不允许|禁止)|not a permitted file type/i;
+
+export function isUnsupportedUploadError(error: unknown): boolean {
+  return UNSUPPORTED_UPLOAD_REGEX.test(getErrorMessage(error));
+}

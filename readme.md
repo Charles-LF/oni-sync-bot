@@ -138,7 +138,7 @@ yarn add koishi-plugin-oni-sync-bot
 | `syncLogLimit`        | 增量同步 | 最近更改记录的保留条数（超出自动裁掉最旧的）            | `5000`                         |
 | `syncMaxPagesPerRun`  | 增量同步 | 单轮最多执行的页面数，剩余条目留给下一轮                | `300`                          |
 | `syncMaxImagesPerRun` | 增量同步 | 单轮最多执行的图片数                                    | `100`                          |
-| `syncOverlapSeconds`  | 增量同步 | recentchanges 查询起点向前偏移的秒数                    | `10`                           |
+| `syncOverlapSeconds`  | 增量同步 | recentchanges 查询起点向前回看的秒数                    | `600`                          |
 | `syncFallbackHours`   | 增量同步 | 还没有 recentchanges 游标时回看的小时数                  | `24`                           |
 | `syncTaskLogLimit`    | 增量同步 | 任务详情每次运行保留的日志条数（超出裁掉最早的）        | `500`                          |
 | `syncRunKeep`         | 增量同步 | 任务详情保留最近多少次运行（含条目与日志）              | `20`                           |
@@ -231,7 +231,17 @@ yarn add koishi-plugin-oni-sync-bot
    - 页面：BWiki 最新编辑摘要里带 `oni-sync rev <id>` 标记，与源站 `revid` 一致 → `synced`；
      不一致或目标页缺失 → `pending`。
    - 历史页面（旧版本同步、摘要里没有标记）：信任一次并记录当前 `revid`，避免升级时重灌整站。
-   - 图片：`sha1` 直接比对，精确判断。
+   - 图片：**以本地快照为准**。目标站缺图 → `pending`；目标站有图且源站 `sha1`
+     与快照里上次成功上传的版本一致 → `synced`；源站 `sha1` 变了 → `pending`。
+     BWiki 会对部分图片做转码 / 压缩（实测约 1/40 会变，字节数也变），
+     跨站 `sha1` 天然可能对不上，**只比 sha1 会让这些图每天重新入队**，
+     一天堆出上千条待同步。只有 `sha1` 完全相等时才走快速通过。
+   - 待同步行的 `last_synced_version` 始终保留「上一次真正推上去的版本」，
+     不会被待同步的新版本覆盖，否则执行阶段会误判「已是最新」而跳过同步。
+   - 批量查询目标站时把 `query.normalized` / `redirects` 反查回原始标题
+     （BWiki 会把 `File:xxx.png` 规范化成 `文件:xxx.png`，用返回标题当 key
+     会导致「整批都查不到」→ 全站图片被误判为缺图）。
+     某一批目标站数据整批为空时视为请求失败，本轮跳过该批次，不动快照。
 3. **增量对账（每小时）**：`list=recentchanges` 按 `rccontinue` **while 循环翻页**，
    `rctype=edit|new|log`、`rcnamespace=0|6|828`；**模块（828）的记录直接跳过**，
    其余按 `title` 去重后与快照比对，版本不同且 `retry_count < 3` 的才入队。
@@ -244,6 +254,11 @@ yarn add koishi-plugin-oni-sync-bot
    **模块不在自动队列里**：只有 `sync.module` 命令或控制台「立即同步」才会写模块。
    图片上传返回 `fileexists-no-change` / `duplicate`（目标站已存在完全相同的文件）时**不算失败**：
    直接写回 sha1、标记 `synced`、计入「跳过」，`retry_count` 不会增加。
+   目标站**不接受的文件类型**（如 `.webp` / `.ico` 的 `filetype-banned`）同样按「跳过」收敛，
+   不浪费重试次数也不会挂到「已熔断」。上传时带 `ignorewarnings=1`，
+   所以源站图片**更新后能覆盖**目标站同名文件（否则目标站只回 Warning，镜像会停在第一版）。
+   上传成功后按 `imageinfo` 的 `archivename` + `action=delete&oldimage=` 清理旧版本
+   （文件的版本在 `imageinfo` 里，`prop=revisions` 拿到的是描述页历史，删不得）。
 7. **查询起点**：`recent_changes_cursor` 只用来缩小 `recentchanges` 窗口（省流量），
    **不承担正确性**；漏掉的变更由快照比对与每日兜底兜住。
 

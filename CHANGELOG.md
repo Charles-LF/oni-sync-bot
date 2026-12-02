@@ -7,6 +7,65 @@
 
 ---
 
+## [0.27.2] — 2026-12-02
+
+### Fixed
+
+- **图片旧版本清理一直是空操作**：原来用 `prop=revisions` 当“图片版本”（那其实是**文件描述页**
+  的编辑历史），并且把裸文件名传给 `action=delete`（缺 `File:` 前缀必然失败，只记 debug）。
+  现在改用 `prop=imageinfo&iiprop=archivename` + `action=delete&oldimage=`，
+  只删归档版本、不动当前版本与描述页历史。
+- **源站图片更新后无法覆盖目标站**：上传带 `ignorewarnings=0`，目标站有同名文件时只回
+  `Warning`，被当成 `未知响应` 记失败 → 重试 3 次后熔断。现在带 `ignorewarnings=1` 正常覆盖，
+  并把 `Warning` 的告警码写进错误信息（重复内容仍走「跳过」）。
+- **目标站不支持的文件类型白烧重试**：`filetype-banned`（`.webp`/`.ico`）现在直接按「跳过」收敛，
+  不再累积 `retry_count` 直到熔断（`isUnsupportedUploadError`）。
+- **`syncOverlapSeconds` 是死配置**：代码里写死 10 分钟回看，控制台改这个值毫无作用。
+  现在按配置生效，默认值同步成 `600`（行为不变）。
+- **空 ID 会退化成「取第一行」**：`sync/detail`、`sync/snapshot/{retry,sync,ignore}`
+  收到空 ID 时，Koishi 会把 `{ id: undefined }` 当无过滤条件，等于操作任意一条记录。
+  现在统一在服务层挡掉。
+- **短链跳转硬编码 `https://`**：`/gg/:id`、`/bw/:id` 直接用 `https://${main_site}`，
+  站点域名一旦写成带协议的完整 URL 就会拼出 `https://https://…`；改用 `siteUrl()` 归一化。
+  `x` 命令的短链域名同理（`MessageRenderer` 里统一去掉协议与尾斜杠）。
+- **兜底 diff 取不到正文**：`rvprop=content` 未带 `rvslots=main` 且只认 `revision.content`，
+  新版 MediaWiki 走 `slots.main.content` 时会拿到空串。已按四种返回形态统一解析。
+- **排行榜时间过滤宽松**：`editorRank` 里 `Date.parse` 失败的行会被算进榜单，改为跳过；
+  `keywordRank` 对缺失字段加了保护。
+
+### Removed
+
+- 快照引擎上线后遗留的死代码：`listAllImages`、`queryRecentChanges`、`getNewestChange`、
+  `hasChangesBetween`、`getNewestChangeTime`（其中 `queryRecentChanges` 还写死了 `rcnamespace: 0`，
+  留着容易被误用成「只看主命名空间」的漏更判断）。
+
+---
+
+## [0.27.1] — 2026-12-02
+
+### Fixed
+
+- **每日兜底扫描把整站图片重新入队（待同步爆满上千条）**。两个叠加的根因：
+  1. 批量查询目标站元数据时用 API 返回的 `title` 当 key，而 BWiki 会把
+     `File:xxx.png` 规范化成 `文件:xxx.png`，调用方再用原始标题去 `get()` 永远取不到，
+     整站图片被误判成「目标站缺图」→ 每轮对账全量 `pending`。
+     现在按 `query.normalized` / `redirects` 反查回原始标题（两张 key 都写入）。
+  2. 图片对账只看跨站 `sha1` 是否相等，而 BWiki 会对部分图片转码 / 压缩
+     （实测约 1/40，字节数也会变），这些图永远对不上 → 每天重新入队。
+     现在以本地快照为准：目标站有图 + 源站 `sha1` 与快照记录一致 → `synced`，
+     只有源站版本真的变了才入队；`syncImage` 同样用快照版本兜底，避免重复上传。
+- **待同步行会覆盖 `last_synced_version`**：增量对账与全量对账原来会把待同步的新版本
+  直接写进快照，导致执行阶段误判「已是最新」而跳过真正的同步。现在只有确认同步成功
+  （或建立基线）才写版本，待同步行保留上次真正推上去的版本。
+- 某一批目标站元数据整批为空（限流 / 网关错误）时不再当成「全部缺图」，
+  本轮跳过该批次并告警，避免一次失败把全站重新排队。
+
+### Changed
+
+- 目标站元数据查询失败会打 warn 日志（原来静默返回空 Map）。
+
+---
+
 ## [0.27.0] — 2026-11-30
 
 ### Added

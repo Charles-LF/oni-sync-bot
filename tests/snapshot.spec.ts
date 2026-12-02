@@ -353,6 +353,93 @@ describe("对账：图片 sha1 比对", () => {
     assert.equal(store.get("image:File:B.png").sync_status, "pending");
     assert.equal(store.get("image:File:A.png").last_synced_version, "aa");
   });
+
+  /** 快照里已有「上次成功上传的源站 sha1」时的对账判定 */
+  function dbWith(rows: any[]) {
+    const store = new Map(rows.map((item) => [item.snapshotId, item]));
+    return {
+      store,
+      async getSnapshots(ids: string[]) {
+        const map = new Map();
+        for (const id of ids) {
+          const found = store.get(id);
+          if (found) map.set(id, found);
+        }
+        return map;
+      },
+      async upsertSnapshots(list: any[]) {
+        for (const item of list) store.set(item.snapshotId, item);
+      },
+    } as any;
+  }
+
+  it("BWiki 转码导致 sha1 不等，但源站 sha1 与快照一致 → 仍算已同步", async () => {
+    // 源站 bb，目标站被压缩成 ccdd（大小也不同），快照记的是源站 bb
+    const db = dbWith([
+      row({
+        snapshotId: "image:File:B.png",
+        title: "File:B.png",
+        type: "image",
+        last_synced_version: "bb",
+        sync_status: "synced",
+      }),
+    ]);
+    const service = createSync(
+      db,
+      wikiWith({ "File:B.png": { sha1: "ccdd", missing: false } }),
+    );
+
+    await (service as any).reconcileImages(token, () => {});
+
+    assert.equal(
+      db.store.get("image:File:B.png").sync_status,
+      "synced",
+      "不能因为目标站 sha1 变了就每天重新入队",
+    );
+  });
+
+  it("源站换了新版本 → pending，且不覆盖快照里的旧版本", async () => {
+    const db = dbWith([
+      row({
+        snapshotId: "image:File:B.png",
+        title: "File:B.png",
+        type: "image",
+        last_synced_version: "old",
+        sync_status: "synced",
+      }),
+    ]);
+    const service = createSync(
+      db,
+      wikiWith({ "File:B.png": { sha1: "ccdd", missing: false } }),
+    );
+
+    await (service as any).reconcileImages(token, () => {});
+
+    const saved = db.store.get("image:File:B.png");
+    assert.equal(saved.sync_status, "pending");
+    assert.equal(
+      saved.last_synced_version,
+      "old",
+      "待同步行必须保留上次真正上传的版本，否则执行时会误判“已是最新”",
+    );
+  });
+
+  it("目标站整批查不到（请求失败）时不动快照，避免全站重新入队", async () => {
+    const db = dbWith([
+      row({
+        snapshotId: "image:File:A.png",
+        title: "File:A.png",
+        type: "image",
+        last_synced_version: "aa",
+        sync_status: "synced",
+      }),
+    ]);
+    const service = createSync(db, wikiWith({}));
+
+    await (service as any).reconcileImages(token, () => {});
+
+    assert.equal(db.store.get("image:File:A.png").sync_status, "synced");
+  });
 });
 
 // ------------------------------------------------------------ 队列执行
@@ -536,6 +623,82 @@ describe("recentchanges 游标翻页", () => {
     assert.equal(calls[0].rcnamespace, "0|6|828");
     assert.equal(calls[1].rccontinue, "cursor-1");
     assert.equal(batches.length, 3);
+  });
+});
+
+describe("增量对账窗口", () => {
+  it("用配置的 syncOverlapSeconds 回看，而不是写死的 10 分钟", async () => {
+    const cursor = Date.parse("2026-03-01T10:00:00Z");
+    const windows: Array<{ start: string; end: string }> = [];
+
+    const db = {
+      getRecentChangesCursor: () => cursor,
+      async getSnapshots() {
+        return new Map();
+      },
+      async upsertSnapshots() {},
+      async setRecentChangesCursor() {},
+      async listPendingSnapshots() {
+        return [];
+      },
+      async loadIgnoreRuleSet() {
+        return {};
+      },
+    } as any;
+
+    const wiki = {
+      async *iterateRecentChanges(start: string, end: string) {
+        windows.push({ start, end });
+        yield [];
+      },
+    } as any;
+
+    const service = new SyncService(
+      ctx,
+      { ...config, syncOverlapSeconds: 120 } as any,
+      db,
+      wiki,
+    );
+    (service as any).refreshStats = async () => {};
+    (service as any).publish = () => {};
+    (service as any).drainQueue = async () => ({
+      synced: 0,
+      skipped: 0,
+      failed: 0,
+    });
+
+    await (service as any).runDelta(token, () => {}, () => {}, {});
+
+    assert.equal(windows.length, 1);
+    assert.equal(
+      windows[0].start,
+      new Date(cursor - 120_000).toISOString(),
+      "起点应回看配置的 120 秒",
+    );
+  });
+});
+
+describe("空参数守卫", () => {
+  it("没有 id 时查详情返回 null，而不是退化成「取第一条」", async () => {
+    const service = createSync(
+      {
+        async getChange() {
+          throw new Error("不应该查库");
+        },
+      } as any,
+      {} as any,
+    );
+
+    assert.equal(await service.getChangeDetail(""), null);
+    assert.equal(await service.getChangeDetail(undefined as any), null);
+  });
+
+  it("快照操作用空 ID 时直接拒绝", async () => {
+    const service = createSync({} as any, {} as any);
+
+    assert.equal((await service.retrySnapshot("")).ok, false);
+    assert.equal((await service.syncSnapshotNow("")).ok, false);
+    assert.equal((await service.ignoreSnapshot("")).ok, false);
   });
 });
 

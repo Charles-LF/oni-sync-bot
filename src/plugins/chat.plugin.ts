@@ -49,13 +49,26 @@ const QQ_STYLE_ROW_SEPARATOR = "---\n";
  * QQ 走 markdown + 按钮键盘；其它平台返回纯文本交给 Koishi 发送。
  */
 export class MessageRenderer {
+  /** 归一化后的短链域名：去掉可能误填的协议与尾斜杠，下面统一拼 `https://` */
+  private readonly domain: string;
+
   constructor(
     private readonly ctx: Context,
-    private readonly domain: string,
-  ) {}
+    domain: string,
+  ) {
+    this.domain = String(domain ?? "")
+      .trim()
+      .replace(/^https?:\/\//i, "")
+      .replace(/\/+$/, "");
+  }
 
   isQQ(session?: Session): boolean {
     return session?.platform === "qq";
+  }
+
+  /** 归一化后的短链域名（`https://` 前缀由调用方自己拼） */
+  get siteDomain(): string {
+    return this.domain;
   }
 
   async send(
@@ -260,7 +273,10 @@ export class ChatPlugin {
 
         const specialCase = SPECIAL_CASES.get(queryKey);
         if (specialCase) {
-          return this.renderer.send(session, specialCase(this.config.domain));
+          return this.renderer.send(
+            session,
+            specialCase(this.renderer.siteDomain),
+          );
         }
 
         const { pinyin_full: queryPinyinFull, pinyin_first: queryPinyinFirst } =

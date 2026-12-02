@@ -416,11 +416,18 @@ export class WikiService {
         prop: "revisions",
         revids: [parentid, revid].filter(Boolean).join("|"),
         rvprop: "content|ids",
+        rvslots: "main",
       });
       const contents = new Map<string, string>();
       for (const page of res?.query?.pages ?? []) {
         for (const revision of page.revisions ?? []) {
-          contents.set(String(revision.revid), revision.content ?? "");
+          contents.set(
+            String(revision.revid),
+            revision.slots?.main?.content ??
+              revision.slots?.main?.["*"] ??
+              revision.content ??
+              "",
+          );
         }
       }
       const oldText = contents.get(String(parentid)) ?? "";
@@ -461,27 +468,6 @@ export class WikiService {
       }
     }
     return pages;
-  }
-
-  /** 标题 → 源站时间戳（图片增量比对用） */
-  async listAllImages(): Promise<Map<string, string>> {
-    const images = new Map<string, string>();
-    const queryGen = this.getBot("source").continuedQueryGen({
-      action: "query",
-      list: "allimages",
-      ailimit: "max",
-      aidir: "ascending",
-      aiprop: "timestamp|url",
-    });
-
-    for await (const res of queryGen) {
-      const batch = (res as any).query?.allimages ?? [];
-      for (const image of batch) {
-        if (!image?.title) continue;
-        images.set(String(image.title), String(image.timestamp ?? ""));
-      }
-    }
-    return images;
   }
 
   async getImageInfo(side: WikiSide, fileName: string): Promise<ImageInfo | null> {
@@ -526,17 +512,22 @@ export class WikiService {
           iiprop: "url|sha1|size|timestamp|mime",
         });
         const pages = (response.query?.pages || {}) as Record<string, any>;
+        const aliases = buildTitleAliases(response);
         for (const page of Object.values(pages)) {
           const info = page?.imageinfo?.[0];
           if (!page || page.missing || !info) continue;
-          result.set(String(page.title), {
-            title: String(page.title),
+          const raw = String(page.title);
+          const key = aliasTitle(aliases, raw);
+          const entry = {
+            title: key,
             url: info.url,
             sha1: info.sha1,
             size: info.size,
             timestamp: info.timestamp,
             mime: info.mime,
-          });
+          };
+          result.set(key, entry);
+          if (key !== raw) result.set(raw, entry);
         }
       } catch (error) {
         logger.debug(`[Wiki] 批量查询图片信息失败：${getErrorMessage(error)}`);
@@ -600,16 +591,21 @@ export class WikiService {
           rvprop: "ids|comment",
           rvslots: "main",
         });
+        const aliases = buildTitleAliases(res);
         for (const page of normalizePages(res?.query?.pages)) {
           if (!page?.title) continue;
+          const raw = String(page.title);
+          const key = aliasTitle(aliases, raw);
           const revision = page.revisions?.[0];
-          result.set(String(page.title), {
-            title: String(page.title),
+          const meta: TargetPageMeta = {
+            title: key,
             missing: Boolean(page.missing),
             revid: String(revision?.revid ?? ""),
             length: Number(page.length) || 0,
             comment: String(revision?.comment ?? ""),
-          });
+          };
+          result.set(key, meta);
+          if (key !== raw) result.set(raw, meta);
         }
       } catch (error) {
         logger.debug(`[Wiki] 批量查询目标站页面元数据失败：${getErrorMessage(error)}`);
@@ -659,13 +655,26 @@ export class WikiService {
           titles: chunk.join("|"),
           iiprop: "sha1",
         });
+        if (!res?.query) {
+          // 请求本身失败（限流 / 网关错误）时要能区分出「查询失败」，
+          // 否则整批图会被误判为「目标站缺图」而全部重新入队
+          logger.warn(
+            `[Wiki] 目标站图片 sha1 查询无结果（${chunk.length} 个标题），本轮跳过`,
+          );
+          continue;
+        }
+        const aliases = buildTitleAliases(res);
         for (const page of normalizePages(res?.query?.pages)) {
           if (!page?.title) continue;
+          const raw = String(page.title);
+          const key = aliasTitle(aliases, raw);
           const info = page.imageinfo?.[0];
-          result.set(String(page.title), {
+          const entry = {
             sha1: String(info?.sha1 ?? ""),
             missing: Boolean(page.missing) || !info,
-          });
+          };
+          result.set(key, entry);
+          if (key !== raw) result.set(raw, entry);
         }
       } catch (error) {
         logger.debug(`[Wiki] 批量查询目标站图片 sha1 失败：${getErrorMessage(error)}`);
@@ -790,7 +799,9 @@ export class WikiService {
     );
     form.append("comment", "从 WikiGG 自动同步转存");
     form.append("token", token);
-    form.append("ignorewarnings", "0");
+    // 必须忽略「同名文件已存在」这类告警，否则源站图片一旦更新，
+    // 目标站只会回 Warning 而永远不覆盖，等于镜像停在第一版。
+    form.append("ignorewarnings", "1");
     form.append("format", "json");
     form.append("file", buffer, { filename: fileName, contentType });
 
@@ -801,52 +812,71 @@ export class WikiService {
       headers: { ...form.getHeaders() },
     });
 
-    const data = rawResponse.data;
-    if (data.upload && data.upload.result === "Success") return;
+    const data = rawResponse?.data ?? {};
+    const upload = data.upload;
+
+    if (upload?.result === "Success") return;
     if (data.error) {
       throw new Error(`${data.error.code}: ${data.error.info}`);
+    }
+    if (upload?.result === "Warning") {
+      const codes = Object.keys(upload.warnings ?? {});
+      // 内容完全一致：交给调用方按「已是最新」跳过，不要算失败
+      if (codes.some((code) => /fileexists-no-change|duplicate/i.test(code))) {
+        throw new Error(`fileexists-no-change: ${codes.join(" / ")}`);
+      }
+      throw new Error(
+        `上传返回告警（${codes.join(" / ") || "未知"}）：${JSON.stringify(upload.warnings ?? {})}`,
+      );
     }
     throw new Error(`未知响应: ${JSON.stringify(data)}`);
   }
 
-  /** 只保留最新版本，清理历史版本 */
+  /**
+   * 只保留最新版本，清理历史版本。
+   *
+   * 文件的“版本”在 `prop=imageinfo` 的 `archivename` 里（当前版本没有这个字段），
+   * 而 `prop=revisions` 拿到的是**文件描述页**的编辑历史——拿它当版本列表去删，
+   * 删的是描述页历史，跟图片版本无关。删除旧版本要用 `action=delete&oldimage=`。
+   */
   async deleteOldImageVersions(fileName: string): Promise<void> {
+    const bot = this.getBot("target");
+    const title = normalizeImageTitle(fileName);
     try {
-      const bot = this.getBot("target");
-      const title = normalizeImageTitle(fileName);
       const response: any = await bot.query({
         action: "query",
         titles: title,
-        prop: "revisions",
-        rvprop: "ids|timestamp",
-        rvlimit: "max",
-        rvdir: "newer",
+        prop: "imageinfo",
+        iiprop: "archivename|timestamp",
+        iilimit: "max",
       });
 
       const pages = (response.query?.pages || {}) as Record<string, any>;
       const page = Object.values(pages)[0];
-      if (!page?.revisions || page.revisions.length <= 1) return;
+      const versions = (page?.imageinfo ?? []) as any[];
+      const archived = versions.filter((version) => version?.archivename);
+      if (archived.length === 0) return;
 
-      const revisionIds = page.revisions.slice(0, -1).map((rev: any) => rev.revid);
       const token = await bot.getCsrfToken();
-
-      for (const revid of revisionIds) {
+      for (const version of archived) {
         try {
           await bot.rawRequest({
             method: "POST",
             url: bot.options.apiUrl as string,
             data: {
               action: "delete",
-              title: fileName,
-              revid,
+              title,
+              oldimage: version.archivename,
               token,
               reason: "自动清理旧版本，只保留最新同步版本",
               format: "json",
             },
           });
-          logger.debug(`[Wiki] 🗑️ 删除旧版本 ${revid} 成功`);
+          logger.debug(`[Wiki] 🗑️ 删除旧版本 ${version.archivename} 成功`);
         } catch (error) {
-          logger.debug(`[Wiki] ❌ 删除旧版本 ${revid} 失败: ${getErrorMessage(error)}`);
+          logger.debug(
+            `[Wiki] ❌ 删除旧版本 ${version.archivename} 失败: ${getErrorMessage(error)}`,
+          );
         }
       }
     } catch (error) {
@@ -894,48 +924,6 @@ export class WikiService {
       if (!next) return;
       rccontinue = String(next);
     }
-  }
-
-  async queryRecentChanges(
-    extra: Record<string, unknown>,
-  ): Promise<RecentChangeItem[]> {
-    try {
-      const res: any = await this.getBot("source").request({
-        action: "query",
-        format: "json",
-        formatversion: "2",
-        list: "recentchanges",
-        rcdir: "newer",
-        rctype: "edit|new",
-        rcnamespace: 0,
-        ...extra,
-      });
-      return (res?.query?.recentchanges ?? []) as RecentChangeItem[];
-    } catch (error) {
-      logger.warn(
-        `[Wiki] 查询最近更改失败（按无漏更处理）：${getErrorMessage(error)}`,
-      );
-      return [];
-    }
-  }
-
-  async getNewestChange(): Promise<RecentChangeItem | undefined> {
-    const items = await this.queryRecentChanges({
-      rcdir: "older",
-      rclimit: 1,
-      rcprop: "title|timestamp",
-    });
-    return items[0];
-  }
-
-  async hasChangesBetween(start: Date, end: Date): Promise<boolean> {
-    const items = await this.queryRecentChanges({
-      rcstart: start.toISOString(),
-      rcend: end.toISOString(),
-      rclimit: 1,
-      rcprop: "title|timestamp",
-    });
-    return items.length > 0;
   }
 
   async getPageContributor(title: string): Promise<PageContributor | null> {
@@ -987,23 +975,77 @@ function normalizePages(pages: unknown): any[] {
   return Object.values(pages as Record<string, any>);
 }
 
+/**
+ * 目标站返回标题 → 调用方原始标题的反查表。
+ *
+ * BWiki 会把 `File:xxx.png` 规范化成 `文件:xxx.png`、把下划线换成空格，
+ * 返回结果里的 `title` 就是规范化后的写法。批量查询如果直接拿 `page.title`
+ * 当 key，调用方再用原始标题 `File:xxx.png` 去 `get()` 就永远是 undefined，
+ * 会被误判成「目标站缺图」→ 每次对账都把整站图片重新排队。
+ */
+function buildTitleAliases(res: unknown): Map<string, string> {
+  const aliases = new Map<string, string>();
+  const query = (res as { query?: Record<string, any> })?.query;
+  if (!query) return aliases;
+
+  for (const item of (query.normalized ?? []) as any[]) {
+    if (item?.from && item?.to) aliases.set(String(item.to), String(item.from));
+  }
+  for (const item of (query.redirects ?? []) as any[]) {
+    if (item?.from && item?.to) {
+      const to = String(item.to);
+      aliases.set(to, aliases.get(String(item.from)) ?? String(item.from));
+    }
+  }
+  return aliases;
+}
+
+/** 用反查表把返回标题还原成原始标题（查不到就原样返回） */
+function aliasTitle(aliases: Map<string, string>, title: string): string {
+  return aliases.get(title) ?? title;
+}
+
+/**
+ * 取出正文。
+ *
+ * MediaWiki 的返回有四种形态，全都要兜住：
+ * - `formatversion=2 + rvslots=main` → `revisions[0].slots.main.content`
+ * - `formatversion=2` 无 rvslots（legacy）→ `revisions[0].content`
+ * - 旧版 formatversion=1 → `revisions[0]["*"]`
+ * - mwn 的 `read()` → 直接是字符串
+ */
 function extractPageText(res: any): string {
   if (!res) return "";
   if (typeof res === "string") return res;
-  if (res.revisions?.length > 0 && res.revisions[0].content) {
-    return res.revisions[0].content;
-  }
   if (res.content) return res.content;
   if (res.wikitext) return res.wikitext;
+
+  const fromRevision = (revision: any): string => {
+    if (!revision) return "";
+    const slot = revision.slots?.main;
+    return (
+      slot?.content ??
+      slot?.["*"] ??
+      revision.content ??
+      revision["*"] ??
+      ""
+    );
+  };
+
+  if (res.revisions?.length > 0) {
+    const text = fromRevision(res.revisions[0]);
+    if (text) return text;
+  }
+
   if (res.query?.pages) {
     const pages = res.query.pages as Record<string, any>;
     const first = Object.values(pages)[0] as any;
-    if (first?.revisions?.length > 0) return first.revisions[0].content || "";
+    if (first?.revisions?.length > 0) return fromRevision(first.revisions[0]);
   }
   return "";
 }
 
-/** 从 `action=compare&difftype=unified` 的 body 中取出 `<pre>` 文本并解码实体 */
+/** 从 `action=compare` 的 body 中取出 `<pre>` 文本并解码实体 */
 export function extractUnifiedDiff(body: string): string {
   if (!body) return "";
   const preMatch = /<pre[^>]*>([\s\S]*?)<\/pre>/i.exec(body);

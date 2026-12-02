@@ -3,6 +3,7 @@ import {
   generatePinyinInfo,
   getErrorMessage,
   isPermanentApiError,
+  isUnsupportedUploadError,
   formatWikiTime,
   normalizeChannelId,
   truncateComment,
@@ -76,6 +77,18 @@ describe("utils/tools", () => {
 
     it("普通对象走 String()", () => {
       assert.equal(getErrorMessage({ a: 1 }), "[object Object]");
+    });
+
+    it("目标站不接受的文件类型识别为不可重试", () => {
+      assert.equal(
+        isUnsupportedUploadError(
+          new Error(
+            'filetype-banned: ".webp" is not a permitted file type. Permitted file types are png, gif, jpg',
+          ),
+        ),
+        true,
+      );
+      assert.equal(isUnsupportedUploadError(new Error("本来就有这个文件")), false);
     });
 
     it("展开 AggregateError，并带出平台返回的 message / code", () => {

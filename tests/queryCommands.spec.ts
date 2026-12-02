@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { ChatPlugin } from "../src/plugins/chat.plugin";
+import { ChatPlugin, MessageRenderer } from "../src/plugins/chat.plugin";
 
 /** 假 wiki 页（结构兼容 WikiPages） */
 interface Page {
@@ -70,6 +70,7 @@ function createPlugin(pages: Page[] = PAGES) {
   plugin.config = { domain: "klei.test" };
   plugin.renderer = {
     isQQ: (session: any) => session?.platform === "qq",
+    siteDomain: "klei.test",
     usageMessage: async () => "usage",
     send: async (_session: any, content: string, keyboard?: any) => {
       sent.push({ content, keyboard });
@@ -95,6 +96,15 @@ function createPlugin(pages: Page[] = PAGES) {
 }
 
 describe("interface/queryCommands 查询链路", () => {
+  it("短链域名归一化：配置里带协议 / 尾斜杠也不会出现双协议", () => {
+    const renderer = new MessageRenderer({} as any, "https://klei.vip/");
+    assert.equal(renderer.siteDomain, "klei.vip");
+    assert.equal(
+      new MessageRenderer({} as any, "  klei.vip  ").siteDomain,
+      "klei.vip",
+    );
+  });
+
   it("标题精准命中（中文）", async () => {
     const { run, sent } = createPlugin();
     await run("电解器");
