@@ -280,6 +280,81 @@ export function formatFeedbackTicket(input: FeedbackTicketInput): string {
   ].join("\n");
 }
 
+/** 每日工单提醒里的一行：工单号 + 时间 + 提交者昵称 */
+export interface FeedbackDailyReportItem {
+  id: number;
+  userName?: string;
+  createdAt?: number;
+}
+
+export interface FeedbackDailyReportInput {
+  /** 推送 bot 的平台标识，`qq` 时用 markdown 卡片 */
+  platform?: string;
+  /** 当前待处理工单总数 */
+  pendingTotal: number;
+  /** 其中最近 24 小时新增的条数（0 时不展示） */
+  recentTotal?: number;
+  items: FeedbackDailyReportItem[];
+  /** 列表 / 详情命令的简短别名 */
+  listCommand?: string;
+  viewCommand?: string;
+}
+
+/**
+ * 每日工单提醒：待处理数量 + 工单号 / 时间 / 昵称清单 + 查看命令提示。
+ *
+ * 与工单卡片同一套样式（粗体标题 + `---` + 引用块），非 QQ 场景退化为纯文本。
+ */
+export function formatFeedbackDailyReport(
+  input: FeedbackDailyReportInput,
+): string {
+  const isQQ = (input.platform ?? "").toLowerCase() === "qq";
+  const pendingTotal = Math.max(0, Number(input.pendingTotal) || 0);
+  const recentTotal = Math.max(0, Number(input.recentTotal) || 0);
+  const listCommand = input.listCommand || "反馈列表";
+  const viewCommand = input.viewCommand || "反馈详情";
+  const items = (input.items ?? []).filter((item) => item && item.id > 0);
+
+  const countLine = `待处理：${pendingTotal} 条${
+    recentTotal > 0 ? `（近 24 小时新增 ${recentTotal} 条）` : ""
+  }`;
+  const itemLines = items.map((item) => {
+    const at = item.createdAt
+      ? formatWikiTime(new Date(item.createdAt).toISOString())
+      : "-";
+    const who = (item.userName ?? "").trim() || "未知";
+    return `#${item.id} · ${at} · ${who}`;
+  });
+  const hidden = pendingTotal - items.length;
+
+  if (!isQQ) {
+    return [
+      "📮 每日工单提醒",
+      "",
+      countLine,
+      ...(itemLines.length ? ["", ...itemLines] : []),
+      ...(hidden > 0 ? [`…还有 ${hidden} 条未列出`] : []),
+      "",
+      `查看列表：${listCommand}`,
+      `查看详情：${viewCommand} <工单号>`,
+    ].join("\n");
+  }
+
+  return [
+    "**📮 缺氧 BWiki | 每日工单提醒**",
+    "",
+    `> **⏳ ${countLine}**`,
+    ...(itemLines.length
+      ? ["", "---", ...itemLines.map((line) => `> 🎫 ${line}`)]
+      : ["", "> ✅ 目前没有待处理工单"]),
+    ...(hidden > 0 ? [`> …还有 ${hidden} 条未列出`] : []),
+    "",
+    "---",
+    `> **📋 查看列表：** \`${listCommand}\``,
+    `> **🔍 查看详情：** \`${viewCommand} <工单号>\``,
+  ].join("\n");
+}
+
 /**
  * 工单回复回推文案。
  *

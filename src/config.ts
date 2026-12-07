@@ -112,6 +112,10 @@ export interface FeedbackConfig {
   feedbackNotifyGroupIds?: string[];
   /** 新工单提醒卡片里 @ 谁（管理员 openid），留空则不 @ */
   feedbackNotifyUserIds?: string[];
+  /** 每日工单提醒 cron；留空则关闭 */
+  feedbackDailyReportCron?: string;
+  /** 每日工单提醒最多列出多少条待处理工单 */
+  feedbackDailyReportLimit?: number;
 }
 
 export const FeedbackConfig: Schema<FeedbackConfig> = Schema.object({
@@ -132,6 +136,16 @@ export const FeedbackConfig: Schema<FeedbackConfig> = Schema.object({
       "新工单提醒卡片里 @ 的管理员（QQ openid / 用户 ID），留空则不 @",
     )
     .default([]),
+  feedbackDailyReportCron: Schema.string()
+    .description(
+      "每日工单提醒 cron 表达式（默认每天 00:00 推送待处理工单汇总），留空则不推送",
+    )
+    .default("0 0 * * *"),
+  feedbackDailyReportLimit: Schema.natural()
+    .description("每日工单提醒最多列出多少条待处理工单（其余只显示数量）")
+    .default(20)
+    .min(1)
+    .max(100),
 });
 
 /** 定时任务 */

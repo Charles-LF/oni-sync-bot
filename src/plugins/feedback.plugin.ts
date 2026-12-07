@@ -3,6 +3,7 @@ import type { Config } from "../config";
 import type { FeedbackRow } from "../services/DatabaseService";
 import { getErrorMessage, logger } from "../utils/tools";
 import {
+  formatFeedbackDailyReport,
   formatFeedbackReply,
   formatFeedbackTicket,
   formatWikiTime,
@@ -60,6 +61,112 @@ export class FeedbackPlugin {
     private readonly config: Config,
   ) {
     this.registerCommands(ctx);
+    this.registerDailyReport(ctx);
+  }
+
+  /**
+   * 每日工单提醒：默认每天 00:00 把待处理工单汇总推到管理员群。
+   *
+   * 复用 `SyncPlugin` 注册在 ctx 上的内置 cron（不依赖 koishi-plugin-cron）；
+   * 推送走同步服务的安全队列，限流 / 配额 / 退避与其它通知一致。
+   */
+  private registerDailyReport(ctx: Context): void {
+    const cron = ctx.get("oniCron");
+    // 缺省（老配置没有这个键）跟随默认 00:00；显式留空才是关闭
+    const rawCron = this.config.feedbackDailyReportCron;
+    const expression = (
+      rawCron === undefined ? "0 0 * * *" : String(rawCron)
+    ).trim();
+    if (!expression) {
+      logger.debug("[反馈] 未配置每日提醒 cron，已关闭");
+      return;
+    }
+
+    const attach = (target: Context): void => {
+      const scheduled = target.get("oniCron");
+      if (typeof scheduled !== "function") {
+        logger.warn("[反馈] cron 调度器未就绪，每日工单提醒已跳过");
+        return;
+      }
+      scheduled(
+        expression,
+        () => this.pushDailyReport(target),
+        "每日工单提醒（待处理工单汇总）",
+      );
+    };
+
+    // SyncPlugin 先于本插件加载，正常情况下 cron 已经就绪；
+    // 若插件被单独重载导致顺序变化，则等 oniCron 服务注册后再挂。
+    if (typeof cron === "function") {
+      attach(ctx);
+    } else if (typeof (ctx as { inject?: unknown }).inject === "function") {
+      ctx.inject(["oniCron"], (inner) => attach(inner));
+    } else {
+      logger.warn("[反馈] cron 调度器未就绪，每日工单提醒已跳过");
+    }
+  }
+
+  private async pushDailyReport(ctx: Context): Promise<void> {
+    const channels = this.adminChannels();
+    if (!channels.length) {
+      logger.debug("[反馈] 未配置提醒群，跳过每日工单提醒");
+      return;
+    }
+
+    const limit = Math.max(1, this.config.feedbackDailyReportLimit ?? 20);
+    let digest: Awaited<ReturnType<typeof ctx.oniDb.pendingFeedbackDigest>>;
+    try {
+      digest = await ctx.oniDb.pendingFeedbackDigest(
+        Date.now() - 24 * 3600_000,
+        limit,
+      );
+    } catch (error) {
+      logger.error(`[反馈] 每日工单提醒读取失败：${getErrorMessage(error)}`);
+      return;
+    }
+
+    const text = formatFeedbackDailyReport({
+      platform: this.config.notifyBotPlatform || "qq",
+      pendingTotal: digest.pendingTotal,
+      recentTotal: digest.recentTotal,
+      items: digest.entries,
+    });
+
+    let queued = 0;
+    for (const channelId of channels) {
+      if (
+        ctx.oniSync.enqueueDirectMessage({
+          channelId,
+          text,
+          label: "每日工单提醒",
+        })
+      ) {
+        queued += 1;
+      }
+    }
+
+    if (queued) {
+      logger.info(
+        `[反馈] 每日提醒已入队 ${queued} 个群（待处理 ${digest.pendingTotal} 条）`,
+      );
+    } else {
+      logger.warn(
+        `[反馈] 每日提醒未入队（推送 bot 未就绪或额度用尽），待处理 ${digest.pendingTotal} 条`,
+      );
+    }
+  }
+
+  /** 管理员群：`feedbackNotifyGroupIds` 优先，留空沿用 `notifyGroupIds` */
+  private adminChannels(): string[] {
+    const configured = (this.config.feedbackNotifyGroupIds ?? [])
+      .map((id) => String(id ?? "").trim())
+      .filter(Boolean);
+    const targets = configured.length
+      ? configured
+      : (this.config.notifyGroupIds ?? [])
+          .map((id) => String(id ?? "").trim())
+          .filter(Boolean);
+    return [...new Set(targets.map(normalizeChannelId))].filter(Boolean);
   }
 
   private registerCommands(ctx: Context): void {
@@ -176,6 +283,7 @@ export class FeedbackPlugin {
       .command("feedback.view <id:number>", "查看单条工单详情", {
         authority: 2,
       })
+      .alias("反馈详情")
       .action(async (_argv, id) => {
         const row = await ctx.oniDb.getFeedback(Number(id));
         if (!row) return `❌ 工单 #${id} 不存在`;
@@ -207,17 +315,7 @@ export class FeedbackPlugin {
    */
   private notifyAdmins(ctx: Context, row: FeedbackRow): void {
     try {
-      const configured = (this.config.feedbackNotifyGroupIds ?? [])
-        .map((id) => String(id ?? "").trim())
-        .filter(Boolean);
-      const targets = configured.length
-        ? configured
-        : (this.config.notifyGroupIds ?? [])
-            .map((id) => String(id ?? "").trim())
-            .filter(Boolean);
-      const channels = [...new Set(targets.map(normalizeChannelId))].filter(
-        Boolean,
-      );
+      const channels = this.adminChannels();
       if (!channels.length) {
         logger.debug("[反馈] 未配置提醒群，跳过新工单提醒");
         return;

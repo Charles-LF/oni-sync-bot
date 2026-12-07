@@ -74,6 +74,8 @@ describe("插件配置 schema", () => {
       "feedbackCooldownMinutes",
       "feedbackNotifyGroupIds",
       "feedbackNotifyUserIds",
+      "feedbackDailyReportCron",
+      "feedbackDailyReportLimit",
       // 定时任务
       "updateCron",
       "syncFallbackCron",
@@ -86,6 +88,7 @@ describe("插件配置 schema", () => {
       "syncFallbackHours",
       "syncTaskLogLimit",
       "syncRunKeep",
+      "syncImageVersionCleanupPerRun",
     ];
 
     const missing = expected.filter((key) => !all.has(key));

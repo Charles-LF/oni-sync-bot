@@ -7,6 +7,21 @@
 
 ---
 
+## [0.28.0] — 2026-12-08
+
+### Added
+
+- **每日工单提醒**：按 `feedbackDailyReportCron`（默认 `0 0 * * *`，即每天 00:00）
+  把待处理工单汇总以 markdown 卡片推到 `feedbackNotifyGroupIds`（留空沿用
+  `notifyGroupIds`）：待处理条数（含近 24 小时新增）、按提交时间正序列出
+  工单号 / 反馈时间 / 反馈人昵称，底部提示 `反馈列表` 与 `反馈详情 <工单号>`。
+  明细最多 `feedbackDailyReportLimit`（默认 20）条，其余只显示数量；
+  没有待处理工单时也推一条「目前没有待处理工单」；cron 留空即关闭。
+- `feedback.view` 新增别名 `反馈详情`，与 `feedback.list` 的 `反馈列表` 对齐。
+- 工单库新增 `pendingFeedbackDigest()`：一次查询同时给出待处理总数、近 24 小时新增数与明细。
+
+---
+
 ## [0.27.4] — 2026-12-07
 
 ### Fixed

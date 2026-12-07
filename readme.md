@@ -134,6 +134,8 @@ yarn add koishi-plugin-oni-sync-bot
 | `feedbackCooldownMinutes` | 反馈  | 同一用户两次提交反馈的最小间隔（分钟，0 = 关闭）         | `10`                           |
 | `feedbackNotifyGroupIds` | 反馈   | 新工单提醒推送群；留空则沿用 `notifyGroupIds`            | `[]`                           |
 | `feedbackNotifyUserIds` | 反馈    | 新工单提醒卡片里 @ 的管理员（QQ openid），留空则不 @     | `[]`                           |
+| `feedbackDailyReportCron` | 反馈   | 每日待处理工单汇总的 cron 表达式，留空关闭               | `0 0 * * *`（每天 00:00）      |
+| `feedbackDailyReportLimit` | 反馈  | 每日提醒最多列出多少条工单，其余只显示数量              | `20`                           |
 | `updateCron`          | 定时     | 页面缓存自动更新的 cron 表达式                          | `0 2 * * *`（每天 02:00）      |
 | `syncFallbackCron`    | 定时     | 每日兜底扫描（全量元数据对账）                          | `0 4 * * *`（每天 04:00）      |
 | `syncCron`            | 增量同步 | 增量对账 cron（**只能改 `koishi.yml`，面板只读**）      | `15 * * * *`（每小时第 15 分） |
@@ -209,7 +211,7 @@ yarn add koishi-plugin-oni-sync-bot
 | `feedback <内容>` | `反馈` | 提交工单，返回工单号 | 0 |
 | `feedback.reply <工单号> <回复内容>` | `回复反馈` | 回复工单并回推提交者所在群 | 2 |
 | `feedback.list` | `反馈列表` | 最近 10 条待处理工单 | 2 |
-| `feedback.view <工单号>` | - | 单条工单详情（含已有回复） | 2 |
+| `feedback.view <工单号>` | `反馈详情` | 单条工单详情（含已有回复） | 2 |
 
 - 名称归一化：忽略大小写、首尾空白、`_` 视作空格；图片去掉 `File:` / `文件:` 前缀，模块去掉 `Module:` 前缀
 - 支持 `*` 通配，例如 `File:Icon_*`、`教程*`
@@ -437,7 +439,25 @@ yarn add koishi-plugin-oni-sync-bot
   ```
   卡片以**反馈内容为主**，工单号放在标题、提交者 / 时间收进下方引用块；群里只显示昵称，不暴露 openid，也不显示来源群
   提醒同样走安全队列；队列不可用 / 额度用尽时只记日志，**不影响用户侧提交结果**
-- **查看（权限 2）** — `feedback.list` 列最近 10 条待处理，`feedback.view <id>` 看单条详情
+- **查看（权限 2）** — `feedback.list`（别名 `反馈列表`）列最近 10 条待处理，
+  `feedback.view <id>`（别名 `反馈详情`）看单条详情
+- **每日提醒（00:00）** — 按 `feedbackDailyReportCron`（默认 `0 0 * * *`）把待处理工单汇总
+  推到 `feedbackNotifyGroupIds`（留空沿用 `notifyGroupIds`）：
+  ```
+  **📮 缺氧 BWiki | 每日工单提醒**
+
+  > **⏳ 待处理：3 条（近 24 小时新增 1 条）**
+
+  ---
+  > 🎫 #12 · 2026-12-07 21:30 · 缺氧老玩家
+  > 🎫 #13 · 2026-12-07 22:10 · 液冷大师
+
+  ---
+  > **📋 查看列表：** `反馈列表`
+  > **🔍 查看详情：** `反馈详情 <工单号>`
+  ```
+  明细按提交时间正序，最多 `feedbackDailyReportLimit`（默认 20）条，其余只显示数量；
+  没有待处理工单时仍推一条「✅ 目前没有待处理工单」；`feedbackDailyReportCron` 留空即关闭
 - **防重复** — 已回复的工单再次回复会被拒绝（避免重复推送）
 
 | 事件 | 权限 | 说明 |

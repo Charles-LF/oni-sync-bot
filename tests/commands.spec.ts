@@ -47,12 +47,34 @@ describe("命令注册", () => {
         "feedback",
         "feedback.reply",
         "feedback.list",
+        "反馈列表",
         "feedback.view",
+        "反馈详情",
       ]) {
         assert.ok(app.$commander.get(key), `命令 ${key} 没有注册成功`);
       }
     } finally {
       // 未启动的 App 仍会持有监听器，必须释放，否则 mocha 进程不退出
+      app.stop();
+    }
+  });
+
+  it("每日工单提醒挂到内置 cron 上（默认 00:00）", () => {
+    const app = boot();
+
+    try {
+      app.plugin(plugin as any, {
+        syncCron: "15 * * * *",
+        notifyGroupIds: [],
+        feedbackDailyReportCron: "0 0 * * *",
+      } as any);
+
+      const cron = app.get("oniCron") as any;
+      assert.ok(typeof cron === "function", "cron 调度器应已注册到 ctx");
+      const job = cron.list().find((item: any) => item.name.includes("每日工单提醒"));
+      assert.ok(job, "每日工单提醒没有注册定时任务");
+      assert.equal(job.expression, "0 0 * * *");
+    } finally {
       app.stop();
     }
   });

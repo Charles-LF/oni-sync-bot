@@ -735,6 +735,24 @@ export class DatabaseService {
       .slice(0, Math.max(1, limit));
   }
 
+  /**
+   * 每日提醒用：待处理总数 + 其中 `since` 之后新增的条数 + 最早的 N 条明细。
+   *
+   * 只查一次表，计数与列表同源，避免「总数 3 条但列表只有 2 条」的错位。
+   */
+  async pendingFeedbackDigest(
+    since: number,
+    limit = 20,
+  ): Promise<{ pendingTotal: number; recentTotal: number; entries: FeedbackRow[] }> {
+    const rows = await this.ctx.database.get("feedbacks", { status: "pending" });
+    const sorted = [...rows].sort((a, b) => a.createdAt - b.createdAt);
+    return {
+      pendingTotal: sorted.length,
+      recentTotal: sorted.filter((row) => Number(row.createdAt) >= since).length,
+      entries: sorted.slice(0, Math.max(1, limit)),
+    };
+  }
+
   /** 写入管理员回复；工单不存在或已回复时抛错，避免重复推送 */
   async replyFeedback(
     id: number,
