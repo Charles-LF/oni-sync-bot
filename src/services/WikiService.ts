@@ -84,6 +84,13 @@ export interface BatchImageInfo extends ImageInfo {
   title: string;
 }
 
+/** 目标站图片信息：当前版本 sha1 + 归档版本（可清理的旧版本） */
+export interface TargetImageInfo {
+  sha1: string;
+  missing: boolean;
+  archived: string[];
+}
+
 export interface PageContributor {
   contributor: string;
   /** 原始 ISO 时间串 */
@@ -637,11 +644,16 @@ export class WikiService {
     }
   }
 
-  /** 目标站图片 sha1（缺图时 missing 为 true） */
+  /**
+   * 目标站图片信息：当前版本 sha1 + 归档版本名。
+   *
+   * 同一次请求里带上 `archivename` 与 `iilimit=max`，对账时就能顺便发现
+   * 历史遗留的多余版本（旧版本清理只在“上传后”执行会漏掉升级前的存量）。
+   */
   async getTargetImagesSha1(
     titles: string[],
-  ): Promise<Map<string, { sha1: string; missing: boolean }>> {
-    const result = new Map<string, { sha1: string; missing: boolean }>();
+  ): Promise<Map<string, TargetImageInfo>> {
+    const result = new Map<string, TargetImageInfo>();
     const unique = [...new Set(titles.filter(Boolean))];
 
     for (let i = 0; i < unique.length; i += 50) {
@@ -653,7 +665,8 @@ export class WikiService {
           formatversion: "2",
           prop: "imageinfo",
           titles: chunk.join("|"),
-          iiprop: "sha1",
+          iiprop: "sha1|archivename",
+          iilimit: "max",
         });
         if (!res?.query) {
           // 请求本身失败（限流 / 网关错误）时要能区分出「查询失败」，
@@ -668,10 +681,15 @@ export class WikiService {
           if (!page?.title) continue;
           const raw = String(page.title);
           const key = aliasTitle(aliases, raw);
-          const info = page.imageinfo?.[0];
-          const entry = {
+          const versions = Array.isArray(page.imageinfo) ? page.imageinfo : [];
+          const info = versions[0];
+          const archived = versions
+            .map((version: any) => String(version?.archivename ?? ""))
+            .filter(Boolean);
+          const entry: TargetImageInfo = {
             sha1: String(info?.sha1 ?? ""),
             missing: Boolean(page.missing) || !info,
+            archived,
           };
           result.set(key, entry);
           if (key !== raw) result.set(raw, entry);
@@ -838,50 +856,59 @@ export class WikiService {
    * 文件的“版本”在 `prop=imageinfo` 的 `archivename` 里（当前版本没有这个字段），
    * 而 `prop=revisions` 拿到的是**文件描述页**的编辑历史——拿它当版本列表去删，
    * 删的是描述页历史，跟图片版本无关。删除旧版本要用 `action=delete&oldimage=`。
+   *
+   * `knownArchived` 用于对账时复用批量查询结果，避免每张图再查一次。
+   * 返回值让调用方能把“删除失败”暴露到日志/任务结果里，而不是静默吞掉。
    */
-  async deleteOldImageVersions(fileName: string): Promise<void> {
+  async deleteOldImageVersions(
+    fileName: string,
+    knownArchived?: string[],
+  ): Promise<{ deleted: number; failed: number }> {
     const bot = this.getBot("target");
     const title = normalizeImageTitle(fileName);
-    try {
-      const response: any = await bot.query({
-        action: "query",
-        titles: title,
-        prop: "imageinfo",
-        iiprop: "archivename|timestamp",
-        iilimit: "max",
-      });
+    let archived = (knownArchived ?? []).map(String).filter(Boolean);
 
-      const pages = (response.query?.pages || {}) as Record<string, any>;
-      const page = Object.values(pages)[0];
-      const versions = (page?.imageinfo ?? []) as any[];
-      const archived = versions.filter((version) => version?.archivename);
-      if (archived.length === 0) return;
+    if (!knownArchived) {
+      try {
+        const response: any = await bot.query({
+          action: "query",
+          titles: title,
+          prop: "imageinfo",
+          iiprop: "archivename|timestamp",
+          iilimit: "max",
+        });
 
-      const token = await bot.getCsrfToken();
-      for (const version of archived) {
-        try {
-          await bot.rawRequest({
-            method: "POST",
-            url: bot.options.apiUrl as string,
-            data: {
-              action: "delete",
-              title,
-              oldimage: version.archivename,
-              token,
-              reason: "自动清理旧版本，只保留最新同步版本",
-              format: "json",
-            },
-          });
-          logger.debug(`[Wiki] 🗑️ 删除旧版本 ${version.archivename} 成功`);
-        } catch (error) {
-          logger.debug(
-            `[Wiki] ❌ 删除旧版本 ${version.archivename} 失败: ${getErrorMessage(error)}`,
-          );
-        }
+        const pages = (response.query?.pages || {}) as Record<string, any>;
+        const page = Object.values(pages)[0];
+        const versions = (page?.imageinfo ?? []) as any[];
+        archived = versions
+          .map((version) => String(version?.archivename ?? ""))
+          .filter(Boolean);
+      } catch (error) {
+        logger.warn(`[Wiki] 获取 ${title} 版本信息失败: ${getErrorMessage(error)}`);
+        return { deleted: 0, failed: 0 };
       }
-    } catch (error) {
-      logger.debug(`[Wiki] ❌ 获取版本信息失败: ${getErrorMessage(error)}`);
     }
+
+    if (archived.length === 0) return { deleted: 0, failed: 0 };
+
+    let deleted = 0;
+    let failed = 0;
+    for (const archivename of archived) {
+      try {
+        await bot.delete(title, "自动清理旧版本，只保留最新同步版本", {
+          oldimage: archivename,
+        });
+        deleted++;
+        logger.debug(`[Wiki] 🗑️ 删除旧版本 ${archivename} 成功`);
+      } catch (error) {
+        failed++;
+        logger.warn(
+          `[Wiki] ❌ 删除旧版本 ${archivename} 失败: ${getErrorMessage(error)}`,
+        );
+      }
+    }
+    return { deleted, failed };
   }
 
   // ------------------------------------------------------------ recentchanges / 贡献者

@@ -22,6 +22,7 @@ function serviceWithTarget(response: unknown) {
 describe("WikiService：图片上传与旧版本清理", () => {
   function targetService(rawRequest: (options: any) => Promise<any>) {
     const calls: any[] = [];
+    const deletes: Array<{ title: string; reason: string; options: any }> = [];
     const service = new WikiService({} as any, {} as any);
     (service as any).bwikibot = {
       async getCsrfToken() {
@@ -43,28 +44,61 @@ describe("WikiService：图片上传与旧版本清理", () => {
           },
         };
       },
+      async delete(title: string, reason: string, options: any) {
+        deletes.push({ title, reason, options });
+        return { title, reason, logid: 1 };
+      },
       async rawRequest(options: any) {
         calls.push(options);
         return rawRequest(options);
       },
     };
-    return { service, calls };
+    return { service, calls, deletes };
   }
 
   it("清理旧版本用 imageinfo.archivename + oldimage，且标题带 File: 前缀", async () => {
-    const { service, calls } = targetService(async () => ({
+    const { service, deletes } = targetService(async () => ({
       data: { delete: { title: "文件:A.png" } },
     }));
 
-    await service.deleteOldImageVersions("A.png");
+    const result = await service.deleteOldImageVersions("A.png");
 
-    assert.equal(calls.length, 1, "只删归档版本，当前版本不动");
-    assert.equal(calls[0].data.action, "delete");
-    assert.equal(calls[0].data.oldimage, "20260201!A.png");
-    assert.ok(
-      String(calls[0].data.title).startsWith("File:"),
-      "action=delete 需要完整标题，裸文件名会直接失败",
-    );
+    assert.deepEqual(result, { deleted: 1, failed: 0 });
+    assert.equal(deletes.length, 1, "只删归档版本，当前版本不动");
+    assert.ok(deletes[0].title.startsWith("File:"));
+    assert.equal(deletes[0].options.oldimage, "20260201!A.png");
+  });
+
+  it("已知道归档版本时不再重复查 imageinfo", async () => {
+    const { service, deletes } = targetService(async () => ({}));
+    const serviceAny = service as any;
+    let queries = 0;
+    const originalQuery = serviceAny.bwikibot.query;
+    serviceAny.bwikibot.query = async (...args: any[]) => {
+      queries++;
+      return originalQuery.apply(serviceAny.bwikibot, args);
+    };
+
+    const result = await service.deleteOldImageVersions("File:A.png", [
+      "20260201!A.png",
+    ]);
+
+    assert.deepEqual(result, { deleted: 1, failed: 0 });
+    assert.equal(queries, 0);
+    assert.equal(deletes[0].title, "File:A.png");
+  });
+
+  it("删除失败会返回 failed 计数，调用方能告警", async () => {
+    const { service } = targetService(async () => ({}));
+    (service as any).bwikibot.delete = async () => {
+      throw new Error("permission denied");
+    };
+
+    const result = await service.deleteOldImageVersions("A.png", [
+      "20260201!A.png",
+    ]);
+
+    assert.deepEqual(result, { deleted: 0, failed: 1 });
   });
 
   it("上传返回同内容告警时抛可识别的重复错误（供跳过逻辑使用）", async () => {
@@ -111,8 +145,16 @@ describe("WikiService：目标站标题规范化回填", () => {
 
     const map = await service.getTargetImagesSha1(["File:A.png"]);
 
-    assert.deepEqual(map.get("File:A.png"), { sha1: "aa", missing: false });
-    assert.deepEqual(map.get("文件:A.png"), { sha1: "aa", missing: false });
+    assert.deepEqual(map.get("File:A.png"), {
+      sha1: "aa",
+      missing: false,
+      archived: [],
+    });
+    assert.deepEqual(map.get("文件:A.png"), {
+      sha1: "aa",
+      missing: false,
+      archived: [],
+    });
   });
 
   it("缺图也要按原始标题标记 missing", async () => {
@@ -126,6 +168,28 @@ describe("WikiService：目标站标题规范化回填", () => {
     const map = await service.getTargetImagesSha1(["File:B.png"]);
 
     assert.equal(map.get("File:B.png")?.missing, true);
+    assert.deepEqual(map.get("File:B.png")?.archived, []);
+  });
+
+  it("批量查询同时带回归档版本名，供对账时补清历史版本", async () => {
+    const service = serviceWithTarget({
+      query: {
+        pages: [
+          {
+            title: "File:A.png",
+            imageinfo: [
+              { sha1: "new" },
+              { sha1: "old", archivename: "20260201!A.png" },
+            ],
+          },
+        ],
+      },
+    });
+
+    const map = await service.getTargetImagesSha1(["File:A.png"]);
+
+    assert.equal(map.get("File:A.png")?.sha1, "new");
+    assert.deepEqual(map.get("File:A.png")?.archived, ["20260201!A.png"]);
   });
 
   it("页面元数据同样按原始标题回填（含编辑摘要标记）", async () => {

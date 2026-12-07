@@ -440,6 +440,58 @@ describe("对账：图片 sha1 比对", () => {
 
     assert.equal(db.store.get("image:File:A.png").sync_status, "synced");
   });
+
+  it("对账时按上限清理存量旧版本，并复用批量查询到的归档名", async () => {
+    const db = dbWith([
+      row({
+        snapshotId: "image:File:A.png",
+        title: "File:A.png",
+        type: "image",
+        last_synced_version: "aa",
+        sync_status: "synced",
+      }),
+    ]);
+    const cleaned: Array<{ title: string; archived: string[] }> = [];
+    const wiki = {
+      async *iterateImagesWithSha1() {
+        yield [
+          { title: "File:A.png", sha1: "aa", timestamp: "" },
+          { title: "File:B.png", sha1: "bb", timestamp: "" },
+        ];
+      },
+      async getTargetImagesSha1() {
+        return new Map([
+          [
+            "File:A.png",
+            { sha1: "aa", missing: false, archived: ["old-a"] },
+          ],
+          [
+            "File:B.png",
+            { sha1: "bb", missing: false, archived: ["old-b"] },
+          ],
+        ]);
+      },
+      async deleteOldImageVersions(title: string, archived: string[]) {
+        cleaned.push({ title, archived });
+        return { deleted: archived.length, failed: 0 };
+      },
+    } as any;
+    const service = new SyncService(
+      ctx,
+      { ...config, syncImageVersionCleanupPerRun: 1 } as any,
+      db,
+      wiki,
+    );
+    (service as any).pauseBetweenWrites = async () => {};
+
+    await (service as any).reconcileImages(token, () => {});
+
+    assert.deepEqual(
+      cleaned,
+      [{ title: "File:A.png", archived: ["old-a"] }],
+      "本轮上限为 1，剩下的留给后续对账",
+    );
+  });
 });
 
 // ------------------------------------------------------------ 队列执行
@@ -552,6 +604,56 @@ describe("同步队列：熔断与成功写回", () => {
     await (service as any).drainQueue(token, () => {}, () => {}, {} as any);
 
     assert.deepEqual(Object.keys(limitsSeen[0]).sort(), ["image", "page"]);
+  });
+});
+
+describe("图片同步：旧版本清理", () => {
+  it("目标站已是最新版本时也会顺手清理遗留旧版本", async () => {
+    const cleaned: string[] = [];
+    const wiki = {
+      async getImageInfo() {
+        return { url: "", sha1: "same", mime: "image/png" };
+      },
+      async deleteOldImageVersions(fileName: string) {
+        cleaned.push(fileName);
+        return { deleted: 2, failed: 0 };
+      },
+    } as any;
+    const service = createSync({} as any, wiki);
+
+    const result = await (service as any).syncImage("File:A.png", "same");
+
+    assert.deepEqual(result, {
+      success: true,
+      reason: "no_change",
+      version: "same",
+    });
+    assert.deepEqual(cleaned, ["A.png"]);
+  });
+
+  it("上传成功后清理旧版本", async () => {
+    const cleaned: string[] = [];
+    const wiki = {
+      async getImageInfo(side: string) {
+        return side === "source"
+          ? { url: "https://source/A.png", sha1: "new", mime: "image/png" }
+          : null;
+      },
+      async downloadImage() {
+        return Buffer.from("x");
+      },
+      async uploadImage() {},
+      async deleteOldImageVersions(fileName: string) {
+        cleaned.push(fileName);
+        return { deleted: 1, failed: 0 };
+      },
+    } as any;
+    const service = createSync({} as any, wiki);
+
+    const result = await (service as any).syncImage("File:A.png");
+
+    assert.equal(result.reason, "synced");
+    assert.deepEqual(cleaned, ["A.png"]);
   });
 });
 
@@ -675,6 +777,196 @@ describe("增量对账窗口", () => {
       new Date(cursor - 120_000).toISOString(),
       "起点应回看配置的 120 秒",
     );
+  });
+});
+
+describe("增量对账：图片上传与删除", () => {
+  function deltaDb(rows: any[] = []) {
+    const store = new Map(rows.map((item) => [item.snapshotId, { ...item }]));
+    return {
+      store,
+      async getRecentChangesCursor() {
+        return Date.now() - 3_600_000;
+      },
+      async getSnapshots(ids: string[]) {
+        const map = new Map();
+        for (const id of ids) {
+          const found = store.get(id);
+          if (found) map.set(id, found);
+        }
+        return map;
+      },
+      async upsertSnapshots(list: any[]) {
+        for (const item of list) store.set(item.snapshotId, { ...item });
+      },
+      async setRecentChangesCursor() {},
+      async saveChanges() {
+        return [];
+      },
+      async trimChanges() {},
+      async deleteSnapshotsByTitle(type: string, title: string) {
+        store.delete(`${type}:${title}`);
+      },
+      async listPendingSnapshots() {
+        return [];
+      },
+      async loadIgnoreRuleSet() {
+        return IgnoreRuleSet.EMPTY;
+      },
+    } as any;
+  }
+
+  function deltaService(db: any, wiki: any) {
+    const service = new SyncService(ctx, config, db, wiki);
+    (service as any).refreshStats = async () => {};
+    (service as any).publish = () => {};
+    (service as any).drainQueue = async () => ({
+      synced: 0,
+      skipped: 0,
+      failed: 0,
+    });
+    (service as any).pauseBetweenWrites = async () => {};
+    return service;
+  }
+
+  it("upload / overwrite 日志会入队，并用源站 sha1 跳过已同步版本", async () => {
+    const db = deltaDb([
+      row({
+        snapshotId: "image:File:Same.png",
+        title: "File:Same.png",
+        type: "image",
+        last_synced_version: "same",
+        sync_status: "synced",
+      }),
+    ]);
+    const wiki = {
+      async *iterateRecentChanges() {
+        yield [
+          {
+            rcid: 1,
+            type: "log",
+            ns: 6,
+            title: "File:New.png",
+            logtype: "upload",
+            logaction: "upload",
+            timestamp: "2026-12-07T14:16:33Z",
+          },
+          {
+            rcid: 2,
+            type: "log",
+            ns: 6,
+            title: "File:Same.png",
+            logtype: "upload",
+            logaction: "overwrite",
+            timestamp: "2026-12-07T14:04:02Z",
+          },
+        ];
+      },
+      async getImageInfos() {
+        return new Map([
+          ["File:New.png", { title: "File:New.png", sha1: "new" }],
+          ["File:Same.png", { title: "File:Same.png", sha1: "same" }],
+        ]);
+      },
+      async deletePage() {
+        return true;
+      },
+    } as any;
+    const service = deltaService(db, wiki);
+
+    await (service as any).runDelta(token, () => {}, () => {}, {});
+
+    assert.equal(
+      db.store.get("image:File:New.png").sync_status,
+      "pending",
+      "覆盖 / 新上传只有 log 事件，必须入队",
+    );
+    assert.equal(
+      db.store.get("image:File:Same.png").sync_status,
+      "synced",
+      "sha1 与快照一致时不应重复入队",
+    );
+    assert.equal(db.store.get("image:File:Same.png").last_synced_version, "same");
+  });
+
+  it("delete 日志会同步删除 BWiki 文件与本地快照", async () => {
+    const db = deltaDb([
+      row({
+        snapshotId: "image:File:Dead.png",
+        title: "File:Dead.png",
+        type: "image",
+        last_synced_version: "dead",
+        sync_status: "synced",
+      }),
+    ]);
+    const deleted: Array<{ side: string; title: string }> = [];
+    const wiki = {
+      async *iterateRecentChanges() {
+        yield [
+          {
+            rcid: 3,
+            type: "log",
+            ns: 6,
+            title: "File:Dead.png",
+            logtype: "delete",
+            logaction: "delete",
+            timestamp: "2026-12-07T14:09:58Z",
+          },
+        ];
+      },
+      async deletePage(side: string, title: string) {
+        deleted.push({ side, title });
+        return true;
+      },
+    } as any;
+    const service = deltaService(db, wiki);
+
+    await (service as any).runDelta(token, () => {}, () => {}, {});
+
+    assert.deepEqual(deleted, [{ side: "target", title: "File:Dead.png" }]);
+    assert.equal(db.store.has("image:File:Dead.png"), false);
+  });
+
+  it("删除后同一窗口内又被上传时，不应误删目标站文件", async () => {
+    const db = deltaDb([]);
+    const deleted: string[] = [];
+    const wiki = {
+      async *iterateRecentChanges() {
+        yield [
+          {
+            rcid: 4,
+            type: "log",
+            ns: 6,
+            title: "File:Again.png",
+            logtype: "delete",
+            logaction: "delete",
+            timestamp: "2026-12-07T14:00:00Z",
+          },
+          {
+            rcid: 5,
+            type: "log",
+            ns: 6,
+            title: "File:Again.png",
+            logtype: "upload",
+            logaction: "upload",
+            timestamp: "2026-12-07T14:05:00Z",
+          },
+        ];
+      },
+      async getImageInfos() {
+        return new Map([["File:Again.png", { title: "File:Again.png", sha1: "new" }]]);
+      },
+      async deletePage(_side: string, title: string) {
+        deleted.push(title);
+        return true;
+      },
+    } as any;
+    const service = deltaService(db, wiki);
+
+    await (service as any).runDelta(token, () => {}, () => {}, {});
+
+    assert.deepEqual(deleted, [], "删除日志之后已有新上传，不能删目标站");
+    assert.equal(db.store.get("image:File:Again.png").sync_status, "pending");
   });
 });
 

@@ -162,6 +162,7 @@ export interface DeltaSyncConfig {
   syncFallbackHours: number;
   syncTaskLogLimit: number;
   syncRunKeep: number;
+  syncImageVersionCleanupPerRun: number;
 }
 
 export const DeltaSyncConfig: Schema<DeltaSyncConfig> = Schema.object({
@@ -208,6 +209,14 @@ export const DeltaSyncConfig: Schema<DeltaSyncConfig> = Schema.object({
     .default(20)
     .min(5)
     .max(200),
+  syncImageVersionCleanupPerRun: Schema.natural()
+    .description(
+      "每次全量对账最多清理多少张图片的历史版本（0 = 关闭）。" +
+        "上传成功后总会立即清理；这里是给升级前遗留的存量版本兜底，避免一次删太多触发风控",
+    )
+    .default(200)
+    .min(0)
+    .max(2000),
 });
 
 /** 完整配置 = 各分组之并集，顺序即控制台展示顺序 */

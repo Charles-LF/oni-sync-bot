@@ -387,7 +387,7 @@ describe("图片重复上传视为跳过", () => {
       uploadImage: async () => {
         throw error;
       },
-      deleteOldImageVersions: async () => {},
+      deleteOldImageVersions: async () => ({ deleted: 0, failed: 0 }),
     } as any;
     return { service: new SyncService(ctx, {} as any, db, wiki), upserts };
   }

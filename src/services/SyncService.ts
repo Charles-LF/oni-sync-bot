@@ -18,6 +18,7 @@ import {
   WikiService,
   buildSyncSummary,
   parseRevisionMarker,
+  type BatchImageInfo,
   type RecentChangeItem,
 } from "./WikiService";
 import { sleep } from "../utils/async";
@@ -1277,9 +1278,17 @@ export class SyncService {
     });
 
     const candidates = new Map<string, Candidate>();
-    const logEvents: Array<{ kind: "delete" | "move"; title: string; ns: number }> = [];
+    const logEvents: Array<{
+      kind: "delete" | "move" | "upload";
+      title: string;
+      ns: number;
+      /** recentchanges 中的先后顺序，用来避免“删除后又被重建”被误删 */
+      seq: number;
+    }> = [];
+    const lastEventSeq = new Map<string, number>();
     const records: ChangeItem[] = [];
     let changes = 0;
+    let eventSeq = 0;
 
     for await (const batch of this.wiki.iterateRecentChanges(
       new Date(since).toISOString(),
@@ -1295,13 +1304,30 @@ export class SyncService {
         // 模块只支持手动同步：不拉记录、不入队、不推送，避免误灌 8000+ 模块
         if (type === "module") continue;
 
+        const snapshotId = DatabaseService.snapshotIdOf(type, title);
+        const seq = ++eventSeq;
+
         if (item.type === "log") {
           const logtype = (item.logtype ?? "").toLowerCase();
           const action = (item.logaction ?? "").toLowerCase();
           if (logtype === "delete" || action === "delete") {
-            logEvents.push({ kind: "delete", title, ns: item.ns ?? 0 });
+            lastEventSeq.set(snapshotId, seq);
+            logEvents.push({ kind: "delete", title, ns: item.ns ?? 0, seq });
           } else if (logtype === "move" || action === "move") {
-            logEvents.push({ kind: "move", title, ns: item.ns ?? 0 });
+            lastEventSeq.set(snapshotId, seq);
+            logEvents.push({ kind: "move", title, ns: item.ns ?? 0, seq });
+          } else if (
+            type === "image" &&
+            (logtype === "upload" ||
+              action === "upload" ||
+              action === "overwrite" ||
+              action === "revert")
+          ) {
+            // 上传 / 覆盖不会产生文件描述页的 edit 事件，只有 upload 日志；
+            // 不把这类日志转成候选，增量对账就永远拉不到图片更新。
+            lastEventSeq.set(snapshotId, seq);
+            changes++;
+            logEvents.push({ kind: "upload", title, ns: item.ns ?? 0, seq });
           } else {
             continue;
           }
@@ -1310,10 +1336,10 @@ export class SyncService {
         }
 
         if (!item.revid) continue;
+        lastEventSeq.set(snapshotId, seq);
         changes++;
         records.push(toChangeRecord(item, type, item.type ?? "edit"));
 
-        const snapshotId = DatabaseService.snapshotIdOf(type, title);
         // 同标题只保留最新一次修订（时间正序，后出现的覆盖前面的）
         candidates.set(snapshotId, {
           type,
@@ -1330,15 +1356,36 @@ export class SyncService {
       report({
         phase: "拉取最近更改",
         compared: candidates.size,
-        message: `已拉取 ${changes} 条编辑 / ${logEvents.length} 条日志`,
+        message: `已拉取 ${changes} 条编辑/上传 / ${logEvents.length} 条日志`,
       });
     }
 
-    // 删除 / 移动：立即在 BWiki 上处理（串行 + 抖动）
+    // 删除 / 移动：立即在 BWiki 上处理（串行 + 抖动）；上传只更新候选
     for (const event of logEvents) {
       await token.checkpoint();
       const type = typeOfNamespace(event.ns) ?? "page";
-      candidates.delete(DatabaseService.snapshotIdOf(type, event.title));
+      const snapshotId = DatabaseService.snapshotIdOf(type, event.title);
+      if (event.kind === "upload") {
+        candidates.set(snapshotId, {
+          type,
+          title: event.title,
+          version: "",
+          comment: "源站图片上传 / 覆盖",
+        });
+        continue;
+      }
+
+      // 同一窗口里“删除后又被重建/覆盖”时，删除日志不应把新内容删掉
+      if ((lastEventSeq.get(snapshotId) ?? 0) > event.seq) {
+        recorder.log?.(
+          "info",
+          `[日志事件] 源站${event.kind === "delete" ? "删除" : "移动"} ` +
+            `${type}/${event.title} 后已有新变更，跳过`,
+        );
+        continue;
+      }
+
+      candidates.delete(snapshotId);
       if (event.kind === "delete") {
         recorder.log?.("info", `[日志事件] 源站删除 ${type}/${event.title}`);
         await this.handleDelete(type, event.title);
@@ -1349,13 +1396,39 @@ export class SyncService {
           candidates.set(DatabaseService.snapshotIdOf(type, moved), {
             type,
             title: moved,
-            version: await this.wiki.getLatestRevision(moved),
+            version:
+              type === "image" ? "" : await this.wiki.getLatestRevision(moved),
             comment: "页面移动后重新同步",
           });
         }
       }
       await this.pauseBetweenWrites(type === "image" ? "image" : "page");
     }
+
+    // 图片候选的版本用源站 sha1（页面的 revid 对图片没有意义）。
+    // 批量查询失败时保留空版本，交给 syncImage 再判定，最多多一次无谓的入队。
+    const imageCandidates = [...candidates.values()].filter(
+      (candidate) => candidate.type === "image",
+    );
+    if (imageCandidates.length > 0) {
+      let imageInfos = new Map<string, BatchImageInfo>();
+      try {
+        imageInfos = await this.wiki.getImageInfos(
+          imageCandidates.map((candidate) => candidate.title),
+        );
+      } catch (error) {
+        logger.warn(
+          `[增量] 批量查询源站图片 sha1 失败：${getErrorMessage(error)}`,
+        );
+      }
+      for (const candidate of imageCandidates) {
+        const info =
+          imageInfos.get(candidate.title) ??
+          imageInfos.get(normalizeImageTitle(candidate.title));
+        if (info?.sha1) candidate.version = info.sha1;
+      }
+    }
+
     // 与本地快照比对：只有版本不同且未熔断的才入队
     const snapshots = await this.db.getSnapshots([...candidates.keys()]);
     const pending: SyncSnapshotRow[] = [];
@@ -1593,6 +1666,17 @@ export class SyncService {
     let compared = 0;
     let diffs = 0;
 
+    // 上传后的清理只能覆盖“本轮新上传”的图片，升级前已经留下的旧版本
+    // 需要在对账时补清。每次按配置限额清理，避免一次删太多触发目标站风控。
+    const cleanupBudget = Math.max(
+      0,
+      this.config.syncImageVersionCleanupPerRun ?? 0,
+    );
+    let cleanupImages = 0;
+    let cleanupVersions = 0;
+    let cleanupCandidates = 0;
+    const cleanupTargets: Array<{ title: string; archived: string[] }> = [];
+
     for await (const batch of this.wiki.iterateImagesWithSha1(META_BATCH)) {
       await token.checkpoint();
 
@@ -1623,6 +1707,18 @@ export class SyncService {
         }
 
         const target = targetMeta.get(src.title);
+        if (
+          cleanupBudget > 0 &&
+          target &&
+          !target.missing &&
+          (target.archived?.length ?? 0) > 0
+        ) {
+          cleanupCandidates++;
+          cleanupTargets.push({
+            title: src.title,
+            archived: target.archived ?? [],
+          });
+        }
         const exactMatch =
           Boolean(target) && !target!.missing && target!.sha1 === src.sha1;
         // 快照里记录的版本就是这个源站 sha1：说明这一版已经成功推过
@@ -1654,8 +1750,41 @@ export class SyncService {
       for (const row of rows) {
         this.trackSnapshotTransition(existing.get(row.snapshotId), row);
       }
+
+      for (const item of cleanupTargets) {
+        if (cleanupImages >= cleanupBudget) break;
+        await token.checkpoint();
+        cleanupImages++;
+        const result = await this.wiki.deleteOldImageVersions(
+          item.title,
+          item.archived,
+        );
+        cleanupVersions += result.deleted;
+        if (result.failed > 0) {
+          logger.warn(
+            `[对账] ${item.title} 有 ${result.failed} 个旧版本删除失败，后续对账会重试`,
+          );
+        }
+        await this.pauseBetweenWrites("image");
+      }
+      cleanupTargets.length = 0;
+
       onProgress({ compared, diffs });
       this.publish(false);
+    }
+
+    if (cleanupCandidates > 0) {
+      if (cleanupImages > 0) {
+        logger.info(
+          `[对账] 已清理 ${cleanupImages} 张图片的 ${cleanupVersions} 个历史版本`,
+        );
+      }
+      if (cleanupCandidates > cleanupImages) {
+        logger.warn(
+          `[对账] ${cleanupCandidates} 张图片仍有多余历史版本，本轮已按上限清理 ` +
+            `${cleanupImages} 张，剩余会在后续对账继续清理`,
+        );
+      }
     }
 
     onProgress({ compared, diffs });
@@ -1817,6 +1946,9 @@ export class SyncService {
     const sameSha1 = Boolean(target) && target!.sha1 === source.sha1;
     const sameAsUploaded = uploaded !== "" && uploaded === source.sha1;
     if (Boolean(target) && (sameSha1 || sameAsUploaded)) {
+      // 目标站已是最新版本，但历史上可能还留着旧版本（升级前上传的存量）；
+      // 顺手清一次，保证最终只保留最新版本。
+      await this.cleanupImageVersions(bareName);
       return { success: true, reason: "no_change", version: source.sha1 };
     }
 
@@ -1830,6 +1962,7 @@ export class SyncService {
         logger.debug(
           `[图片] ${bareName} 目标站已是最新，跳过上传：${getErrorMessage(error)}`,
         );
+        await this.cleanupImageVersions(bareName);
         return {
           success: true,
           reason: "image_exists",
@@ -1851,8 +1984,25 @@ export class SyncService {
       }
       throw error;
     }
-    await this.wiki.deleteOldImageVersions(bareName);
+    await this.cleanupImageVersions(bareName);
     return { success: true, reason: "synced", version: source.sha1 };
+  }
+
+  /** 清理目标站该文件的历史版本；失败只告警，不影响本次同步结果 */
+  private async cleanupImageVersions(fileName: string): Promise<void> {
+    try {
+      const result = await this.wiki.deleteOldImageVersions(fileName);
+      if (result.deleted > 0) {
+        logger.info(`[图片] ${fileName} 已清理 ${result.deleted} 个旧版本`);
+      }
+      if (result.failed > 0) {
+        logger.warn(`[图片] ${fileName} 有 ${result.failed} 个旧版本删除失败`);
+      }
+    } catch (error) {
+      logger.warn(
+        `[图片] ${fileName} 清理旧版本失败：${getErrorMessage(error)}`,
+      );
+    }
   }
 
   /**
@@ -1916,18 +2066,19 @@ export class SyncService {
 
   // ------------------------------------------------------------ 日志事件
 
-  /** 源站删除：同步删除 BWiki 页面与本地快照 */
+  /** 源站删除：同步删除 BWiki 页面 / 文件与本地快照 */
   private async handleDelete(type: SnapshotType, title: string): Promise<void> {
+    // 文件（命名空间 6）也用 action=delete 删除，目标站会连同当前版本
+    // 和全部历史版本一起删掉；deletePage 已把「本来就不存在」视为成功。
+    const reason =
+      type === "image" ? "源站文件已删除，同步删除" : "源站页面已删除，同步删除";
+    const ok = await this.wiki.deletePage("target", title, reason);
     await this.db.deleteSnapshotsByTitle(type, title);
-    if (type === "image") {
-      // 源站删图时不主动删 BWiki 文件，避免误删被页面引用的资源
-      logger.info(`[日志事件] 源站已删除图片 ${title}，保留 BWiki 文件`);
-      return;
+    if (ok) {
+      logger.info(`[日志事件] 源站删除 ${title} → BWiki 已删除`);
+    } else {
+      logger.warn(`[日志事件] 源站删除 ${title} → BWiki 删除失败，请手动处理`);
     }
-    const ok = await this.wiki.deletePage("target", title, "源站页面已删除，同步删除");
-    logger.info(
-      `[日志事件] 源站删除 ${title} → BWiki ${ok ? "已删除" : "删除失败"}`,
-    );
   }
 
   /** 源站移动：删除旧标题，返回新标题（由调用方入队） */
