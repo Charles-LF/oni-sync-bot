@@ -331,7 +331,7 @@ yarn add koishi-plugin-oni-sync-bot
 | `sync_run_items` | `id`（`runId#seq`）、`runId`、`title`、`action`（synced/skipped/failed）、`reason`、`at`                   |
 | `sync_run_logs` | `id`（`runId#seq`）、`runId`、`level`（info/warn/error）、`message`、`at`                                   |
 | `query_logs` | `id`（自增主键）、`keyword`、`normalized`（小写聚合键）、`userId`、`platform`、`createdAt`             |
-| `feedbacks` | `id`（自增主键＝工单号）、`userId`、`channelId`（回推目标）、`platform`、`content`、`status`（pending/replied）、`replyContent`、`repliedBy`、`createdAt`、`repliedAt` |
+| `feedbacks` | `id`（自增主键＝工单号）、`userId`、`userName`（群昵称 / 用户名）、`channelId`（回推目标）、`platform`、`content`、`status`（pending/replied）、`replyContent`、`repliedBy`、`createdAt`、`repliedAt` |
 
 `wikipages` / `sync_*` 通过 `Tables` 接口增强声明（见 `src/services/DatabaseService.ts`）。
 `sync_snapshot` 是对账引擎的唯一事实来源：即使停机十几天，只要快照还在，
@@ -380,6 +380,8 @@ yarn add koishi-plugin-oni-sync-bot
 ### 反馈工单
 
 - **提交（所有人）** — 群里发 `feedback <内容>`（别名 `反馈`），落库后回「✅ 反馈已提交，工单号：#12」
+  - 提交者昵称优先取 QQ 群名片（`session.qq.d.author.member_nickname`），
+    其次取用户名（`session.author.name`），都拿不到时固定记 `Charles`
   - **防刷屏**：同一用户 `feedbackCooldownMinutes`（默认 **10 分钟**）内只受理一条，
     冷却中会回「⏳ 你刚提交过工单 #12，请 N 分钟后再试」，**不写库**
   - 内容上限 2000 字；空内容只回用法
@@ -415,20 +417,17 @@ yarn add koishi-plugin-oni-sync-bot
   ```
   <qqbot-at-user id="8E47…" />
 
-  **📩 缺氧 BWiki | 新反馈工单**
+  **📩 缺氧 BWiki | 新反馈工单 #12**
 
-  **🎫 工单号：** #12
-  **👤 提交者：** 8E47…
-  **💬 来源群：** F384…
-
-  ---
   > **📝 反馈内容**
   > 页面数据不对
 
   ---
+  > **👤 提交者：** 缺氧老玩家
   > **⏱️ 提交时间：** 2026-11-30 23:20
   > **🛠️ 处理：** `feedback.reply 12 <回复内容>` 或到控制台「反馈工单」
   ```
+  卡片以**反馈内容为主**，工单号放在标题、提交者 / 时间收进下方引用块；群里只显示昵称，不暴露 openid，也不显示来源群
   提醒同样走安全队列；队列不可用 / 额度用尽时只记日志，**不影响用户侧提交结果**
 - **查看（权限 2）** — `feedback.list` 列最近 10 条待处理，`feedback.view <id>` 看单条详情
 - **防重复** — 已回复的工单再次回复会被拒绝（避免重复推送）

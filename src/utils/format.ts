@@ -224,8 +224,8 @@ function quoteLines(text: string): string[] {
  */
 export interface FeedbackTicketInput {
   id: number;
-  userId?: string;
-  channelId?: string;
+  /** 提交者显示名（QQ 群昵称 / 用户名），空时显示「未知」 */
+  userName?: string;
   /** 推送 bot 的平台标识，`qq` 时用 markdown 卡片 */
   platform?: string;
   content: string;
@@ -243,17 +243,21 @@ export function formatFeedbackTicket(input: FeedbackTicketInput): string {
   const mentions = (input.mentions ?? [])
     .map((id) => String(id ?? "").trim())
     .filter(Boolean);
+  const userName = (input.userName ?? "").trim();
+  // 群里只展示昵称，不回显 openid；老工单没有昵称就显示「未知」
+  const submitter = userName || "未知";
 
   if (!isQQ) {
     return [
       ...(mentions.length ? [`@${mentions.join(" @")}`, ""] : []),
       `📩 新反馈工单 #${input.id}`,
-      `👤 提交者：${input.userId || "未知"}`,
-      `💬 来源群：${input.channelId || "未知"}`,
-      `⏱️ 时间：${at || "-"}`,
       "",
       "📝 反馈内容",
       content,
+      "",
+      "—— 工单信息 ——",
+      `👤 提交者：${submitter}`,
+      `⏱️ 时间：${at || "-"}`,
       "",
       `回复：feedback.reply ${input.id} <内容>`,
     ].join("\n");
@@ -263,17 +267,14 @@ export function formatFeedbackTicket(input: FeedbackTicketInput): string {
 
   return [
     ...(atTags.length ? [atTags.join(" "), ""] : []),
-    "**📩 缺氧 BWiki | 新反馈工单**",
+    `**📩 缺氧 BWiki | 新反馈工单 #${input.id}**`,
     "",
-    `**🎫 工单号：** #${input.id}`,
-    ...(input.userId ? [`**👤 提交者：** ${input.userId}`] : []),
-    ...(input.channelId ? [`**💬 来源群：** ${input.channelId}`] : []),
-    "",
-    "---",
+    // 内容优先：管理员先看到反馈本身，工单号 / 提交人等放到下面的引用块里
     "> **📝 反馈内容**",
     ...quoteLines(content),
     "",
     "---",
+    `> **👤 提交者：** ${submitter}`,
     ...(at ? [`> **⏱️ 提交时间：** ${at}`] : []),
     `> **🛠️ 处理：** \`feedback.reply ${input.id} <回复内容>\` 或到控制台「反馈工单」`,
   ].join("\n");

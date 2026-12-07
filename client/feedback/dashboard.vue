@@ -14,7 +14,7 @@
               v-model="keyword"
               size="small"
               class="filter-keyword"
-              placeholder="搜索内容 / QQ / 群号"
+              placeholder="搜索内容 / 昵称 / QQ / 群号"
               clearable
             >
               <template #prefix>
@@ -62,7 +62,7 @@
             </el-table-column>
             <el-table-column label="提交者" width="150" show-overflow-tooltip>
               <template #default="{ row }">
-                <span class="muted">@{{ row.userId || "未知" }}</span>
+                <span class="muted">@{{ row.userName || "未知" }}</span>
               </template>
             </el-table-column>
             <el-table-column label="内容摘要" min-width="200" show-overflow-tooltip>
@@ -118,7 +118,7 @@
           </header>
 
           <div class="dialog-meta">
-            <span>👤 {{ active?.userId || "未知" }}</span>
+            <span>👤 {{ active?.userName || "未知" }}</span>
             <span>💬 {{ active?.channelId || "未知" }}</span>
             <span>⏱️ {{ formatTime(active?.createdAt) }}</span>
             <span class="status" :class="`is-${active?.status}`">

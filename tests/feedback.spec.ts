@@ -57,6 +57,7 @@ describe("反馈工单：数据库层", () => {
 
     const first = await service.createFeedback({
       userId: "10001",
+      userName: "缺氧老玩家",
       channelId: "group:abc",
       platform: "qq",
       content: "  页面数据不对  ",
@@ -69,6 +70,8 @@ describe("反馈工单：数据库层", () => {
 
     assert.equal(first.id, 1);
     assert.equal(second.id, 2);
+    assert.equal(first.userName, "缺氧老玩家");
+    assert.equal(second.userName, "", "未传昵称时写空串，展示层再回落到 userId");
     assert.equal(first.content, "页面数据不对", "首尾空白应被裁掉");
     assert.equal(first.status, "pending");
     assert.equal(first.repliedAt, 0);
@@ -96,12 +99,13 @@ describe("反馈工单：数据库层", () => {
     assert.equal(replied.entries[0].replyContent, "已修好");
   });
 
-  it("关键词可搜内容 / QQ / 群号（不区分大小写）", async () => {
+  it("关键词可搜内容 / 昵称 / QQ / 群号（不区分大小写）", async () => {
     const { service } = createService();
-    await service.createFeedback({ userId: "10001", channelId: "group:ABC", content: "液冷机耗电" });
+    await service.createFeedback({ userId: "10001", userName: "液冷大师", channelId: "group:ABC", content: "液冷机耗电" });
     await service.createFeedback({ userId: "20002", channelId: "group:x", content: "oxygen" });
 
     assert.equal((await service.listFeedbacks({ keyword: "液冷" })).total, 1);
+    assert.equal((await service.listFeedbacks({ keyword: "液冷大师" })).total, 1);
     assert.equal((await service.listFeedbacks({ keyword: "abc" })).total, 1);
     assert.equal((await service.listFeedbacks({ keyword: "oxygen" })).total, 1);
   });

@@ -5,6 +5,7 @@ export type FeedbackStatus = "pending" | "replied";
 export interface FeedbackRow {
   id: number;
   userId: string;
+  userName: string;
   channelId: string;
   platform: string;
   content: string;

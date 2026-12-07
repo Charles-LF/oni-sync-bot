@@ -6,6 +6,8 @@ interface SessionLike {
   channelId: string;
   platform: string;
   username?: string;
+  author?: { name?: string };
+  qq?: any;
   send?: (content: string) => Promise<unknown>;
 }
 
@@ -37,6 +39,7 @@ function createHarness(
       const row = {
         id: nextId++,
         userId: entry.userId,
+        userName: entry.userName ?? "",
         channelId: entry.channelId,
         platform: entry.platform ?? "",
         content: entry.content,
@@ -181,6 +184,44 @@ describe("feedback 命令：防刷屏冷却", () => {
   });
 });
 
+describe("feedback 命令：提交者昵称", () => {
+  it("优先使用 QQ 群名片", async () => {
+    const { actions, rows } = createHarness();
+    const submit = actions.get("feedback")!;
+
+    await submit(
+      {
+        session: {
+          ...session(),
+          author: { name: "通用名" },
+          qq: { d: { author: { member_nickname: "群名片" } } },
+        },
+      },
+      "内容",
+    );
+
+    assert.equal(rows[0].userName, "群名片");
+  });
+
+  it("没有群名片时回落到用户名", async () => {
+    const { actions, rows } = createHarness();
+    const submit = actions.get("feedback")!;
+
+    await submit({ session: { ...session(), author: { name: "通用名" } } }, "内容");
+
+    assert.equal(rows[0].userName, "通用名");
+  });
+
+  it("两个都拿不到时固定 Charles，提醒卡片展示昵称而不是 openid", async () => {
+    const { actions, rows, direct } = createHarness();
+
+    await actions.get("feedback")!({ session: session() }, "内容");
+
+    assert.equal(rows[0].userName, "Charles");
+    assert.ok(direct[0].text.includes("**👤 提交者：** Charles"));
+  });
+});
+
 describe("feedback 命令：新工单提醒管理员群", () => {
   it("默认推到 notifyGroupIds，卡片带工单号与内容", async () => {
     const { actions, direct } = createHarness({
@@ -195,8 +236,7 @@ describe("feedback 命令：新工单提醒管理员群", () => {
     assert.ok(String(reply).includes("工单号：#1"), "用户侧仍拿到成功回执");
     assert.equal(direct.length, 1);
     assert.equal(direct[0].channelId, "5461C68C7B2D4A0D", "群号需去掉 group: 前缀");
-    assert.ok(direct[0].text.includes("**📩 缺氧 BWiki | 新反馈工单**"));
-    assert.ok(direct[0].text.includes("**🎫 工单号：** #1"));
+    assert.ok(direct[0].text.includes("**📩 缺氧 BWiki | 新反馈工单 #1**"));
     assert.ok(direct[0].text.includes("> 页面数据不对"));
     assert.ok(direct[0].label.includes("#1"));
   });
@@ -229,7 +269,7 @@ describe("feedback 命令：新工单提醒管理员群", () => {
       ),
       "QQ 下用官方 at 标签，且在最前面",
     );
-    assert.ok(direct[0].text.includes("**📩 缺氧 BWiki | 新反馈工单**"));
+    assert.ok(direct[0].text.includes("**📩 缺氧 BWiki | 新反馈工单 #1**"));
   });
 
   it("没有任何群配置时不推送，也不影响提交", async () => {
@@ -300,6 +340,7 @@ describe("feedback 命令：回复回推", () => {
     assert.equal(rows[0].repliedBy, "Charles", "回复人记为管理员昵称");
     assert.equal(pushed.length, 1);
     assert.equal(pushed[0].channelId, "group:abc");
+    assert.equal(sent.length, 0, "不再额外发「已排队推送」回执");
   });
 
   it("工单号非法时只回用法", async () => {

@@ -309,27 +309,44 @@ describe("工单回复文案", () => {
 });
 
 describe("新工单提醒文案", () => {
-  it("QQ 走卡片样式：标题 + 工单信息 + 引用内容 + 处理提示", () => {
+  it("QQ 走卡片样式：内容优先，工单信息放到下方引用块", () => {
     const text = formatFeedbackTicket({
       id: 12,
-      userId: "OPENIDABC",
-      channelId: "F38431CDCB62A657B7C16F33B0BE4106",
+      userName: "缺氧老玩家",
       platform: "qq",
       content: "页面 XX 的耗电数据不对\n请核对",
       createdAt: Date.parse("2026-11-30T15:00:00Z"),
     });
 
-    assert.ok(text.startsWith("**📩 缺氧 BWiki | 新反馈工单**"));
-    assert.ok(text.includes("**🎫 工单号：** #12"));
-    assert.ok(text.includes("**👤 提交者：** OPENIDABC"));
-    assert.ok(text.includes("**💬 来源群：** F38431CDCB62A657B7C16F33B0BE4106"));
+    assert.ok(text.startsWith("**📩 缺氧 BWiki | 新反馈工单 #12**"));
+    const contentIndex = text.indexOf("> **📝 反馈内容**");
+    const metaIndex = text.indexOf("> **👤 提交者：**");
+    assert.ok(contentIndex > -1 && metaIndex > contentIndex, "反馈内容应排在提交者之前");
     assert.ok(
       text.includes("> **📝 反馈内容**\n> 页面 XX 的耗电数据不对\n> 请核对"),
       "多行内容逐行引用",
     );
+    assert.ok(
+      text.includes("> **👤 提交者：** 缺氧老玩家"),
+      "优先展示昵称，且不暴露 openid",
+    );
+    assert.ok(!text.includes("OPENIDABC"), "卡片里不应出现提交者 openid");
+    assert.ok(!text.includes("来源群"), "卡片不再展示来源群");
     assert.ok(text.includes("> **⏱️ 提交时间：** 2026-11-30 23:00"));
     assert.ok(text.includes("`feedback.reply 12 <回复内容>`"));
+    assert.ok(text.split("---").length - 1 === 1, "只有分割内容与工单信息的一条分隔线");
     assert.ok(!text.includes("@"), "提醒卡片不需要 at 人");
+  });
+
+  it("没有昵称时提交者显示「未知」，不暴露 openid", () => {
+    const text = formatFeedbackTicket({
+      id: 14,
+      platform: "qq",
+      content: "x",
+    });
+
+    assert.ok(text.includes("> **👤 提交者：** 未知"));
+    assert.ok(!text.includes("OPENIDABC"));
   });
 
   it("其它平台退化成纯文本", () => {

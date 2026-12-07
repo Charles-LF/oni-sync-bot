@@ -23,6 +23,29 @@ function summarize(text: string, max = 60): string {
 }
 
 /**
+ * 取一个能让人看懂的名字：优先 QQ 群名片，其次通用用户名。
+ *
+ * 适配器拿不到对应字段时会返回 undefined，这里逐级回落；
+ * 两边都没有时固定用 Charles，避免卡片上出现一长串 openid。
+ */
+function resolveDisplayName(session?: Session): string {
+  const candidates = [
+    (session as any)?.qq?.d?.author?.member_nickname,
+    session?.author?.name,
+  ];
+  for (const value of candidates) {
+    const name = typeof value === "string" ? value.trim() : "";
+    if (name) return name;
+  }
+  return "Charles";
+}
+
+/** 提交者展示：只用昵称，不把 openid 暴露在群里 */
+function describeSubmitter(row: Pick<FeedbackRow, "userName">): string {
+  return (row.userName ?? "").trim() || "未知";
+}
+
+/**
  * 反馈工单插件：接命令 → 调库 → 走 `ctx.oniSync.enqueueDirectMessage`
  * 的安全队列回推（限流 / 日配额 / 退避都由同步服务统一兜底）。
  */
@@ -82,12 +105,13 @@ export class FeedbackPlugin {
         try {
           const row = await ctx.oniDb.createFeedback({
             userId,
+            userName: resolveDisplayName(session),
             channelId: String(session.channelId),
             platform: session.platform,
             content: text,
           });
           logger.info(
-            `[反馈] #${row.id} 来自 ${row.userId || "未知"} @ ${row.channelId}`,
+            `[反馈] #${row.id} 来自 ${row.userName || row.userId || "未知"} @ ${row.channelId}`,
           );
           this.notifyAdmins(ctx, row);
           return [
@@ -121,8 +145,7 @@ export class FeedbackPlugin {
           ctx,
           feedbackId,
           reply,
-          String(session?.username ?? "Charles"),
-          session,
+          resolveDisplayName(session),
         );
         return result.ok ? `✅ ${result.message}` : `⚠️ ${result.message}`;
       });
@@ -138,7 +161,7 @@ export class FeedbackPlugin {
           const lines = [`📮 待处理反馈（${rows.length} 条）：`];
           for (const row of rows) {
             lines.push(
-              `#${row.id} ${formatTime(row.createdAt)} @${row.userId || "未知"} ` +
+              `#${row.id} ${formatTime(row.createdAt)} @${row.userName || "未知"} ` +
                 `[${row.channelId || "?"}]\n   ${summarize(row.content, 40)}`,
             );
           }
@@ -158,7 +181,7 @@ export class FeedbackPlugin {
         if (!row) return `❌ 工单 #${id} 不存在`;
         return [
           `📮 工单 #${row.id}（${row.status === "replied" ? "已回复" : "待处理"}）`,
-          `👤 提交者：${row.userId || "未知"}`,
+          `👤 提交者：${describeSubmitter(row)}`,
           `💬 频道：${row.channelId || "未知"}`,
           `⏱️ 时间：${formatTime(row.createdAt)}`,
           "",
@@ -202,8 +225,7 @@ export class FeedbackPlugin {
 
       const text = formatFeedbackTicket({
         id: row.id,
-        userId: row.userId,
-        channelId: row.channelId,
+        userName: row.userName,
         platform: this.config.notifyBotPlatform || "qq",
         content: row.content,
         createdAt: row.createdAt,
@@ -249,7 +271,6 @@ export class FeedbackPlugin {
     id: number,
     replyContent: string,
     adminId: string,
-    session?: Session,
   ): Promise<{ ok: boolean; message: string; entry?: FeedbackRow }> {
     let row: FeedbackRow;
     try {
@@ -273,12 +294,6 @@ export class FeedbackPlugin {
     logger.info(
       `[反馈] #${row.id} 已由 ${adminId || "控制台"} 回复，推送排队 → ${row.channelId}`,
     );
-    // 命令场景顺手回执给管理员所在会话，方便确认
-    if (session) {
-      void session
-        .send(`📨 工单 #${row.id} 的回复已排队推送至群 ${row.channelId}`)
-        .catch(() => undefined);
-    }
 
     return {
       ok: true,

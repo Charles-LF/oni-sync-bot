@@ -140,6 +140,8 @@ export interface FeedbackRow {
   id: number;
   /** 提交者（平台内的 userId） */
   userId: string;
+  /** 提交者显示名（群昵称 / 用户名，老工单为空时回落到 userId） */
+  userName: string;
   /** 提交所在频道 / 群（回复时回推到同一个地方） */
   channelId: string;
   /** 平台标识，回推时用来挑 bot */
@@ -457,6 +459,7 @@ export class DatabaseService {
       {
         id: "unsigned",
         userId: "string",
+        userName: "string",
         channelId: "string",
         platform: "string",
         content: "text",
@@ -634,6 +637,7 @@ export class DatabaseService {
   /** 新建工单，返回自增工单号 */
   async createFeedback(entry: {
     userId: string;
+    userName?: string;
     channelId: string;
     platform?: string;
     content: string;
@@ -643,6 +647,7 @@ export class DatabaseService {
 
     const created = await this.ctx.database.create("feedbacks", {
       userId: String(entry.userId ?? ""),
+      userName: String(entry.userName ?? ""),
       channelId: String(entry.channelId ?? ""),
       platform: String(entry.platform ?? ""),
       content,
@@ -694,6 +699,7 @@ export class DatabaseService {
         .filter(
           (row) =>
             row.content.toLowerCase().includes(keyword) ||
+            (row.userName ?? "").toLowerCase().includes(keyword) ||
             row.userId.toLowerCase().includes(keyword) ||
             row.channelId.toLowerCase().includes(keyword),
         )
