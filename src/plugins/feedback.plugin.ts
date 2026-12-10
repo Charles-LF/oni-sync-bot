@@ -85,9 +85,9 @@ export class FeedbackPlugin {
     this.registerDailyReport(ctx);
   }
 
-  /** 关单所需的最小权限（可配置，默认 3） */
+  /** 关单所需的最小权限（可配置，默认 2） */
   private get closeAuthority(): number {
-    return Math.max(1, this.config.feedbackCloseAuthority ?? 3);
+    return Math.max(1, this.config.feedbackCloseAuthority ?? 2);
   }
 
   /** 会员（可回复 / 可查看他人工单）的最小权限：与 `feedback.reply` 一致 */
@@ -404,7 +404,10 @@ export class FeedbackPlugin {
       });
 
     ctx
-      .command("feedback.comment <id:number> <content:text>", "补充工单内容（提交者或有权限的管理员）")
+      .command(
+        "feedback.comment <id:number> <content:text>",
+        "补充工单内容（提交者或有权限的管理员）",
+      )
       .alias("补充反馈")
       .action(async ({ session }, id, content = "") => {
         const feedbackId = Number(id);
@@ -482,7 +485,9 @@ export class FeedbackPlugin {
           const queued = ctx.oniSync.pushFeedbackClosed(row);
           return [
             `🔒 工单 #${feedbackId} 已关闭${row.closeReason ? `：${row.closeReason}` : ""}`,
-            queued ? "已通知提交者。" : "但通知未发出（未配置推送 bot 或额度已用尽）。",
+            queued
+              ? "已通知提交者。"
+              : "但通知未发出（未配置推送 bot 或额度已用尽）。",
           ].join("\n");
         } catch (error) {
           return `⚠️ ${getErrorMessage(error)}`;
@@ -511,12 +516,14 @@ export class FeedbackPlugin {
 
           if (session?.platform !== "qq") return text;
 
-          const buttons: OutboundButton[] = rows.slice(0, 5).map((row, index) => ({
-            label: `#${row.id} 详情`,
-            type: "input",
-            text: `/反馈详情 ${row.id}`,
-            primary: index === 0,
-          }));
+          const buttons: OutboundButton[] = rows
+            .slice(0, 5)
+            .map((row, index) => ({
+              label: `#${row.id} 详情`,
+              type: "input",
+              text: `/反馈详情 ${row.id}`,
+              primary: index === 0,
+            }));
           return cardElements(text, buttons);
         } catch (error) {
           return `❌ 读取反馈失败：${getErrorMessage(error)}`;
