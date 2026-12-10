@@ -20,6 +20,7 @@ import type {
 import type { StoredIgnoreRule } from "../utils/ignore";
 import type {
   EditorRankRow,
+  FeedbackCommentRow,
   FeedbackListPage,
   FeedbackListQuery,
   FeedbackRow,
@@ -121,7 +122,22 @@ declare module "@koishijs/console" {
     "reply-feedback"(
       payload: FeedbackReplyPayload,
     ): Promise<FeedbackReplyResult>;
+    /** 工单讨论区 */
+    "feedback/comments"(payload: {
+      id: number;
+    }): Promise<FeedbackCommentRow[]>;
+    /** 工单关单（需要控制台管理员权限） */
+    "feedback/close"(
+      payload: FeedbackClosePayload,
+    ): Promise<FeedbackReplyResult>;
   }
+}
+
+/** 控制台关单入参 */
+export interface FeedbackClosePayload {
+  id: number;
+  reason?: string;
+  adminId?: string;
 }
 
 /** 控制台回复工单的入参 */
@@ -283,6 +299,14 @@ export class ConsolePlugin {
     ctx.console.addListener("get-feedbacks", feedbackList, { authority: 0 });
     ctx.console.addListener("feedback/reply", replyFeedback, { authority: 4 });
     ctx.console.addListener("reply-feedback", replyFeedback, { authority: 4 });
+    ctx.console.addListener(
+      "feedback/comments",
+      (payload) => ctx.oniDb.listFeedbackComments(Number(payload?.id)),
+      { authority: 0 },
+    );
+    const closeFeedback = (payload: FeedbackClosePayload) =>
+      this.closeFeedback(ctx, payload);
+    ctx.console.addListener("feedback/close", closeFeedback, { authority: 4 });
   }
 
   // ------------------------------------------------------------ 工单
@@ -319,8 +343,39 @@ export class ConsolePlugin {
       ok: true,
       entry,
       message: queued
-        ? `工单 #${id} 已回复，通知已排队推送至 ${entry.channelId}`
+        ? `工单 #${id} 已回复（未关闭，可继续讨论），通知已排队推送至 ${entry.channelId}`
         : `工单 #${id} 已回复，但推送未发出（未配置推送 bot 或本月主动消息额度已用尽），请手动转达：\n${formatFeedbackReply({ ...entry, platform: "text" })}`,
+    };
+  }
+
+  /** 控制台关单：落库 + 通知提交者（权限由监听器声明的 authority=4 保证） */
+  private async closeFeedback(
+    ctx: Context,
+    payload: FeedbackClosePayload,
+  ): Promise<FeedbackReplyResult> {
+    const id = Number(payload?.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return { ok: false, message: "无效的工单号" };
+    }
+
+    let entry: FeedbackRow;
+    try {
+      entry = await ctx.oniDb.closeFeedback(
+        id,
+        (payload.adminId ?? "").trim() || "Charles",
+        payload.reason ?? "",
+      );
+    } catch (error) {
+      return { ok: false, message: (error as Error).message };
+    }
+
+    const queued = ctx.oniSync.pushFeedbackClosed(entry);
+    return {
+      ok: true,
+      entry,
+      message: queued
+        ? `工单 #${id} 已关闭，已通知提交者`
+        : `工单 #${id} 已关闭，但通知未发出（未配置推送 bot 或额度已用尽）`,
     };
   }
 

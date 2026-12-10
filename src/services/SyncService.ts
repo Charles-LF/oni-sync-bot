@@ -41,6 +41,7 @@ import {
 } from "../utils/tools";
 import {
   formatBurstSummary,
+  formatFeedbackClosed,
   formatFeedbackReply,
   formatPageChangeCard,
   formatWikiTime,
@@ -159,11 +160,29 @@ export interface SyncIgnoreResult {
   rules: import("../utils/ignore").StoredIgnoreRule[];
 }
 
+/**
+ * 卡片按钮：QQ 下渲染成官方 keyboard。
+ *
+ * - `input`：指令按钮，点击后把 `text` 填进输入框（用户补一句内容再发）
+ * - `link`：跳转按钮，直接打开 `href`
+ *
+ * 非 QQ 平台不发按钮，文案里已经带了等价命令提示。
+ */
+export interface OutboundButton {
+  label: string;
+  type?: "input" | "link";
+  text?: string;
+  href?: string;
+  primary?: boolean;
+}
+
 /** 控制台 / 插件推给群里的普通消息（走同一套安全队列） */
 export interface OutboundMessage {
   channelId: string;
   text: string;
   actions?: Array<{ label: string; url: string }>;
+  /** QQ markdown 卡片底部的按钮 */
+  buttons?: OutboundButton[];
   /** 日志里显示的名字，如「工单 #12 回复」 */
   label: string;
 }
@@ -243,6 +262,8 @@ export interface NotificationAction {
 export interface NotificationPayload {
   text: string;
   actions: NotificationAction[];
+  /** 指令 / 跳转按钮（QQ 才渲染，其它平台忽略） */
+  buttons?: OutboundButton[];
 }
 
 /** 只负责“把一段文本 + 按钮发到某个频道”，由插件层注入 */
@@ -2518,8 +2539,14 @@ export class SyncService {
     return true;
   }
 
+  /** 控制台反馈工单页地址（卡片按钮跳转用） */
+  feedbackPageUrl(): string {
+    return `${this.consoleUrl.replace(/\/+$/, "")}/feedbacks`;
+  }
+
   /**
    * 工单回复回推：@提交者 + 原反馈摘要 + 回复内容，走同一个安全队列。
+   * QQ 下附带「补充内容 / 工单详情」按钮，方便直接接着讨论。
    * 返回 false 表示推送队列不可用（未配置 bot）。
    */
   pushFeedbackReply(row: {
@@ -2539,7 +2566,47 @@ export class SyncService {
     return this.enqueueDirectMessage({
       channelId: row.channelId,
       text: formatFeedbackReply({ ...row, platform }),
+      buttons:
+        platform === "qq"
+          ? [
+              {
+                label: "✏️ 补充内容",
+                type: "input",
+                text: `/补充反馈 ${row.id} `,
+                primary: true,
+              },
+              {
+                label: "🔍 工单详情",
+                type: "input",
+                text: `/反馈详情 ${row.id}`,
+              },
+            ]
+          : undefined,
       label: `工单 #${row.id} 回复`,
+    });
+  }
+
+  /** 关单通知：推给提交者所在群 */
+  pushFeedbackClosed(row: {
+    id: number;
+    channelId: string;
+    platform?: string;
+    closedBy?: string;
+    closeReason?: string;
+    closedAt?: number;
+  }): boolean {
+    const platform =
+      (row.platform || this.config.notifyBotPlatform || "qq").toLowerCase();
+    return this.enqueueDirectMessage({
+      channelId: row.channelId,
+      text: formatFeedbackClosed({
+        id: row.id,
+        platform,
+        closedBy: row.closedBy,
+        reason: row.closeReason,
+        closedAt: row.closedAt,
+      }),
+      label: `工单 #${row.id} 关闭`,
     });
   }
 
@@ -2645,7 +2712,11 @@ export class SyncService {
 
     const result = await this.sendNotificationWithRetry(
       message.channelId,
-      { text: message.text, actions: message.actions ?? [] },
+      {
+        text: message.text,
+        actions: message.actions ?? [],
+        buttons: message.buttons,
+      },
       message.label,
     );
     if (result !== "unavailable") await sleep(NOTIFY_INTERVAL_MS);

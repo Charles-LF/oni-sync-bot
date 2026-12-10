@@ -76,6 +76,7 @@ describe("插件配置 schema", () => {
       "feedbackNotifyUserIds",
       "feedbackDailyReportCron",
       "feedbackDailyReportLimit",
+      "feedbackCloseAuthority",
       // 定时任务
       "updateCron",
       "syncFallbackCron",

@@ -216,6 +216,13 @@ function quoteLines(text: string): string[] {
     .map((line) => `> ${line}`.trimEnd());
 }
 
+/** 工单状态的中文展示（pending / replied / closed） */
+export function describeFeedbackStatus(status?: string): string {
+  if (status === "closed") return "已关闭";
+  if (status === "replied") return "已回复";
+  return "待处理";
+}
+
 /**
  * 工单提醒卡片（推送给管理员群）。
  *
@@ -260,6 +267,7 @@ export function formatFeedbackTicket(input: FeedbackTicketInput): string {
       `⏱️ 时间：${at || "-"}`,
       "",
       `回复：feedback.reply ${input.id} <内容>`,
+      "查看列表：反馈列表",
     ].join("\n");
   }
 
@@ -276,22 +284,26 @@ export function formatFeedbackTicket(input: FeedbackTicketInput): string {
     "---",
     `> **👤 提交者：** ${submitter}`,
     ...(at ? [`> **⏱️ 提交时间：** ${at}`] : []),
-    `> **🛠️ 处理：** \`feedback.reply ${input.id} <回复内容>\` 或到控制台「反馈工单」`,
+    // 处理引导在 QQ 下由卡片按钮承担（回复反馈 / 反馈列表），这里不再写命令
   ].join("\n");
 }
 
-/** 每日工单提醒里的一行：工单号 + 时间 + 提交者昵称 */
+/** 每日工单提醒 / 列表里的一行：工单号 + 时间 + 提交者昵称 */
 export interface FeedbackDailyReportItem {
   id: number;
   userName?: string;
   createdAt?: number;
+  /** pending / replied / closed；`pending` 会额外标注「待回复」 */
+  status?: string;
 }
 
 export interface FeedbackDailyReportInput {
   /** 推送 bot 的平台标识，`qq` 时用 markdown 卡片 */
   platform?: string;
-  /** 当前待处理工单总数 */
-  pendingTotal: number;
+  /** 未关闭工单总数 */
+  openTotal: number;
+  /** 其中还没人回复的条数（0 时不展示） */
+  pendingTotal?: number;
   /** 其中最近 24 小时新增的条数（0 时不展示） */
   recentTotal?: number;
   items: FeedbackDailyReportItem[];
@@ -301,7 +313,7 @@ export interface FeedbackDailyReportInput {
 }
 
 /**
- * 每日工单提醒：待处理数量 + 工单号 / 时间 / 昵称清单 + 查看命令提示。
+ * 每日工单提醒：未关闭数量 + 工单号 / 时间 / 昵称清单 + 查看命令提示。
  *
  * 与工单卡片同一套样式（粗体标题 + `---` + 引用块），非 QQ 场景退化为纯文本。
  */
@@ -309,23 +321,29 @@ export function formatFeedbackDailyReport(
   input: FeedbackDailyReportInput,
 ): string {
   const isQQ = (input.platform ?? "").toLowerCase() === "qq";
+  const openTotal = Math.max(0, Number(input.openTotal) || 0);
   const pendingTotal = Math.max(0, Number(input.pendingTotal) || 0);
   const recentTotal = Math.max(0, Number(input.recentTotal) || 0);
   const listCommand = input.listCommand || "反馈列表";
   const viewCommand = input.viewCommand || "反馈详情";
   const items = (input.items ?? []).filter((item) => item && item.id > 0);
 
-  const countLine = `待处理：${pendingTotal} 条${
-    recentTotal > 0 ? `（近 24 小时新增 ${recentTotal} 条）` : ""
+  const extras = [
+    pendingTotal > 0 ? `待回复 ${pendingTotal} 条` : "",
+    recentTotal > 0 ? `近 24 小时新增 ${recentTotal} 条` : "",
+  ].filter(Boolean);
+  const countLine = `未关闭：${openTotal} 条${
+    extras.length ? `（${extras.join(" · ")}）` : ""
   }`;
   const itemLines = items.map((item) => {
     const at = item.createdAt
       ? formatWikiTime(new Date(item.createdAt).toISOString())
       : "-";
     const who = (item.userName ?? "").trim() || "未知";
-    return `#${item.id} · ${at} · ${who}`;
+    const status = item.status === "pending" ? " · 待回复" : "";
+    return `#${item.id} · ${at} · ${who}${status}`;
   });
-  const hidden = pendingTotal - items.length;
+  const hidden = openTotal - items.length;
 
   if (!isQQ) {
     return [
@@ -346,12 +364,328 @@ export function formatFeedbackDailyReport(
     `> **⏳ ${countLine}**`,
     ...(itemLines.length
       ? ["", "---", ...itemLines.map((line) => `> 🎫 ${line}`)]
-      : ["", "> ✅ 目前没有待处理工单"]),
+      : ["", "> ✅ 目前没有未关闭工单"]),
     ...(hidden > 0 ? [`> …还有 ${hidden} 条未列出`] : []),
     "",
     "---",
     `> **📋 查看列表：** \`${listCommand}\``,
     `> **🔍 查看详情：** \`${viewCommand} <工单号>\``,
+  ].join("\n");
+}
+
+// ------------------------------------------------------------ 工单：提交 / 补充 / 关单 / 详情
+
+function feedbackItemLine(item: FeedbackDailyReportItem): string {
+  const at = item.createdAt
+    ? formatWikiTime(new Date(item.createdAt).toISOString())
+    : "-";
+  const who = (item.userName ?? "").trim() || "未知";
+  const status = item.status === "pending" ? " · 待回复" : "";
+  return `#${item.id} · ${at} · ${who}${status}`;
+}
+
+export interface FeedbackAcceptedInput {
+  id: number;
+  platform?: string;
+  /** 本群是否允许机器人主动发消息；false 时提示「可能收不到回复」 */
+  allowProactive?: boolean;
+  /** 反馈页地址（控制台 /feedbacks），QQ 下作为跳转按钮 */
+  feedbackUrl?: string;
+  createdAt?: number;
+}
+
+/** 提交成功后的被动回复：QQ 走 markdown；缺主动消息权限时给出提醒与反馈页入口 */
+export function formatFeedbackAccepted(input: FeedbackAcceptedInput): string {
+  const isQQ = (input.platform ?? "").toLowerCase() === "qq";
+  const at = input.createdAt
+    ? formatWikiTime(new Date(input.createdAt).toISOString())
+    : "";
+  const url = (input.feedbackUrl ?? "").trim();
+  const warn = input.allowProactive === false;
+
+  if (!isQQ) {
+    return [
+      `✅ 反馈已提交，工单号：#${input.id}`,
+      ...(at ? [`⏱️ 提交时间：${at}`] : []),
+      "",
+      warn
+        ? "⚠️ 本群机器人没有主动消息权限，管理员回复后你可能收不到通知；" +
+          "请群主在群设置中开启机器人的主动消息，或稍后到反馈页查看。"
+        : "管理员回复后会推送到本群，也可以随时用「反馈详情 <工单号>」查看进度。",
+      ...(url ? ["", `📮 反馈页：${url}`] : []),
+    ].join("\n");
+  }
+
+  return [
+    "**✅ 缺氧 BWiki | 反馈已提交**",
+    "",
+    `> **🎫 工单号：** #${input.id}`,
+    ...(at ? [`> **⏱️ 提交时间：** ${at}`] : []),
+    ...(warn
+      ? [
+          "",
+          "---",
+          "> **⚠️ 本群未开启「主动消息」权限**",
+          "> 机器人无法主动发消息，管理员回复后你**可能收不到通知**。",
+          "> 请群主在「群设置 → 机器人 → 允许主动消息」中开启，",
+          "> 也可以点下方按钮到反馈页查看进度。",
+        ]
+      : [
+          "",
+          "> 管理员回复后会推送到本群；也可以点下方「查看进度」按钮随时查看。",
+        ]),
+  ].join("\n");
+}
+
+export interface FeedbackCommentInput {
+  id: number;
+  platform?: string;
+  userName?: string;
+  content: string;
+  createdAt?: number;
+  /** 讨论区当前条数（可选，用于提示） */
+  commentTotal?: number;
+}
+
+/** 提交者补充内容后给管理员群的提醒卡片 */
+export function formatFeedbackComment(input: FeedbackCommentInput): string {
+  const isQQ = (input.platform ?? "").toLowerCase() === "qq";
+  const content = (input.content ?? "").trim() || "（空）";
+  const at = input.createdAt
+    ? formatWikiTime(new Date(input.createdAt).toISOString())
+    : "";
+  const who = (input.userName ?? "").trim() || "未知";
+  const total = Math.max(0, Number(input.commentTotal) || 0);
+
+  if (!isQQ) {
+    return [
+      `💬 工单 #${input.id} 有新补充`,
+      "",
+      `👤 补充人：${who}`,
+      ...(at ? [`⏱️ 时间：${at}`] : []),
+      "",
+      "💬 补充内容",
+      content,
+      "",
+      `回复：feedback.reply ${input.id} <内容>`,
+      `查看详情：feedback.view ${input.id}`,
+    ].join("\n");
+  }
+
+  return [
+    `**💬 缺氧 BWiki | 工单 #${input.id} 有新补充**`,
+    "",
+    `> **👤 补充人：** ${who}`,
+    ...(at ? [`> **⏱️ 时间：** ${at}`] : []),
+    ...(total > 0 ? [`> **🧵 讨论：** 共 ${total} 条`] : []),
+    "",
+    "---",
+    "> **💬 补充内容**",
+    ...quoteLines(content),
+    "",
+    "---",
+    "> **🛠️ 处理：** 点击下方「回复反馈」继续讨论",
+  ].join("\n");
+}
+
+export interface FeedbackClosedInput {
+  id: number;
+  platform?: string;
+  closedBy?: string;
+  reason?: string;
+  closedAt?: number;
+}
+
+/** 关单后推给提交者的通知 */
+export function formatFeedbackClosed(input: FeedbackClosedInput): string {
+  const isQQ = (input.platform ?? "").toLowerCase() === "qq";
+  const who = (input.closedBy ?? "").trim() || "管理员";
+  const reason = (input.reason ?? "").trim();
+  const at = input.closedAt
+    ? formatWikiTime(new Date(input.closedAt).toISOString())
+    : "";
+
+  if (!isQQ) {
+    return [
+      `🔒 工单 #${input.id} 已关闭`,
+      "",
+      `👤 关单人：${who}`,
+      ...(at ? [`⏱️ 时间：${at}`] : []),
+      ...(reason ? [`📝 理由：${reason}`] : []),
+      "",
+      "该工单不再接受补充；如需继续反馈，请提交新工单。",
+    ].join("\n");
+  }
+
+  return [
+    `**🔒 缺氧 BWiki | 工单 #${input.id} 已关闭**`,
+    "",
+    `> **👤 关单人：** ${who}`,
+    ...(at ? [`> **⏱️ 时间：** ${at}`] : []),
+    ...(reason ? [`> **📝 理由：** ${reason}`] : []),
+    "",
+    "---",
+    "> 该工单不再接受补充；如需继续反馈，请用 `反馈 <内容>` 新建工单。",
+  ].join("\n");
+}
+
+/** 讨论区一条消息（`feedback.view` 用） */
+export interface FeedbackThreadEntry {
+  role: "user" | "admin" | "system";
+  userName?: string;
+  content: string;
+  createdAt?: number;
+}
+
+export interface FeedbackThreadInput {
+  id: number;
+  platform?: string;
+  status?: string;
+  userName?: string;
+  channelId?: string;
+  content: string;
+  createdAt?: number;
+  entries?: FeedbackThreadEntry[];
+  closedBy?: string;
+  closedAt?: number;
+  closeReason?: string;
+}
+
+const ROLE_LABEL: Record<FeedbackThreadEntry["role"], string> = {
+  user: "提交者",
+  admin: "管理员",
+  system: "系统",
+};
+
+/** 工单详情卡片：内容 + 完整讨论 + 关单信息 */
+export function formatFeedbackThread(input: FeedbackThreadInput): string {
+  const isQQ = (input.platform ?? "").toLowerCase() === "qq";
+  const at = input.createdAt
+    ? formatWikiTime(new Date(input.createdAt).toISOString())
+    : "";
+  const status = describeFeedbackStatus(input.status);
+  const who = (input.userName ?? "").trim() || "未知";
+  const entryList = input.entries ?? [];
+  const commentTotal = entryList.length;
+
+  if (!isQQ) {
+    return [
+      `📮 工单 #${input.id}（${status}）`,
+      "",
+      `👤 提交者：${who}`,
+      `💬 频道：${input.channelId || "未知"}`,
+      ...(at ? [`⏱️ 提交时间：${at}`] : []),
+      "",
+      "📝 反馈内容",
+      input.content,
+      ...(entryList.length
+        ? [
+            "",
+            `💬 讨论（${commentTotal} 条）`,
+            ...entryList.map((entry) => {
+              const time = entry.createdAt
+                ? formatWikiTime(new Date(entry.createdAt).toISOString())
+                : "-";
+              return `[${ROLE_LABEL[entry.role]}] ${entry.userName || "未知"} · ${time}\n${entry.content}`;
+            }),
+          ]
+        : []),
+      ...(input.status === "closed"
+        ? [
+            "",
+            `🔒 已由 ${input.closedBy || "管理员"} 关闭${
+              input.closeReason ? `：${input.closeReason}` : ""
+            }`,
+          ]
+        : []),
+      "",
+      ...(input.status === "closed"
+        ? [`查看列表：反馈列表`]
+        : [
+            `补充内容：feedback.comment ${input.id} <内容>`,
+            `关闭工单：feedback.close ${input.id} [理由]`,
+          ]),
+    ].join("\n");
+  }
+
+  return [
+    `**📮 缺氧 BWiki | 工单 #${input.id}（${status}）**`,
+    "",
+    `> **👤 提交者：** ${who}`,
+    ...(at ? [`> **⏱️ 提交时间：** ${at}`] : []),
+    ...(input.channelId ? [`> **💬 频道：** ${input.channelId}`] : []),
+    "",
+    "---",
+    "> **📝 反馈内容**",
+    ...quoteLines(input.content),
+    ...(entryList.length
+      ? [
+          "",
+          "---",
+          `> **💬 讨论（${commentTotal} 条）**`,
+          "",
+          ...entryList.flatMap((entry) => {
+            const time = entry.createdAt
+              ? formatWikiTime(new Date(entry.createdAt).toISOString())
+              : "";
+            const name = `**${ROLE_LABEL[entry.role]} ${entry.userName || "未知"}**${
+              time ? ` · ${time}` : ""
+            }`;
+            return [`> ${name}`, ...quoteLines(entry.content), ""];
+          }),
+        ]
+      : []),
+    ...(input.status === "closed"
+      ? [
+          "---",
+          `> **🔒 已关闭：** ${input.closedBy || "管理员"}${
+            input.closedAt
+              ? ` · ${formatWikiTime(new Date(input.closedAt).toISOString())}`
+              : ""
+          }`,
+          ...(input.closeReason
+            ? [`> **📝 关单理由：** ${input.closeReason}`]
+            : []),
+        ]
+      : []),
+  ].join("\n");
+}
+
+export interface FeedbackListCardInput {
+  platform?: string;
+  rows: FeedbackDailyReportItem[];
+  /** 未关闭总数（可能大于 rows.length） */
+  total?: number;
+}
+
+/** 未关闭工单列表卡片（`feedback.list` 命令） */
+export function formatFeedbackListCard(input: FeedbackListCardInput): string {
+  const isQQ = (input.platform ?? "").toLowerCase() === "qq";
+  const rows = (input.rows ?? []).filter((row) => row && row.id > 0);
+  const total = Math.max(rows.length, Number(input.total) || 0);
+
+  if (!isQQ) {
+    return [
+      `📮 未关闭工单（${total} 条）：`,
+      ...rows.map((row) => {
+        const at = row.createdAt
+          ? formatWikiTime(new Date(row.createdAt).toISOString())
+          : "-";
+        return `#${row.id} ${at} @${row.userName || "未知"}`;
+      }),
+      ...(total > rows.length ? [`…还有 ${total - rows.length} 条未列出`] : []),
+      "",
+      "查看详情：feedback.view <工单号>",
+    ].join("\n");
+  }
+
+  return [
+    `**📮 缺氧 BWiki | 未关闭工单（${total}）**`,
+    "",
+    ...(rows.length
+      ? rows.map((row) => `> 🎫 ${feedbackItemLine(row)}`)
+      : ["> ✅ 当前没有未关闭工单"]),
+    ...(total > rows.length ? [`> …还有 ${total - rows.length} 条未列出`] : []),
   ].join("\n");
 }
 
@@ -381,7 +715,7 @@ export function formatFeedbackReply(input: FeedbackReplyInput): string {
   if (!isQQ) {
     return [
       ...(mention ? [mention, ""] : []),
-      `📮 工单 #${input.id} 已回复`,
+      `📮 工单 #${input.id} 已回复（仍在讨论中，确认解决后管理员会关单）`,
       "",
       "💬 原反馈",
       brief,
@@ -390,6 +724,9 @@ export function formatFeedbackReply(input: FeedbackReplyInput): string {
       reply,
       "",
       `⏱️ ${at ? `${at} · ` : ""}来自 ${who}`,
+      "",
+      `补充内容：feedback.comment ${input.id} <内容>`,
+      `查看详情：feedback.view ${input.id}`,
     ].join("\n");
   }
 
@@ -410,6 +747,7 @@ export function formatFeedbackReply(input: FeedbackReplyInput): string {
     "---",
     ...(at ? [`> **⏱️ 回复时间：** ${at}`] : []),
     `> **👤 回复人：** ${who}`,
+    "> **🔄 工单状态：** 未关闭，可继续补充讨论",
   ].join("\n");
 }
 

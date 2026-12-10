@@ -132,8 +132,17 @@ export interface EditorRankRow {
   bytes: number;
 }
 
-/** 工单：用户反馈 + 管理员回复 */
-export type FeedbackStatus = "pending" | "replied";
+/**
+ * 工单状态：GitHub issue 式流程。
+ *
+ * - `pending`：还没人回复
+ * - `replied`：管理员回复过，但仍在讨论中（**不是结束态**）
+ * - `closed`：只有具备权限的人显式关单后才进入，之后不再接受讨论
+ */
+export type FeedbackStatus = "pending" | "replied" | "closed";
+
+/** 讨论区一条记录的类型：提交者 / 管理员 / 系统（关单等） */
+export type FeedbackCommentRole = "user" | "admin" | "system";
 
 export interface FeedbackRow {
   /** 工单号（自增主键） */
@@ -148,10 +157,26 @@ export interface FeedbackRow {
   platform: string;
   content: string;
   status: FeedbackStatus;
+  /** 最近一次管理员回复（讨论全文在 `feedback_comments`） */
   replyContent: string;
   repliedBy: string;
   createdAt: number;
   repliedAt: number;
+  /** 关单人 / 时间 / 理由 */
+  closedBy: string;
+  closedAt: number;
+  closeReason: string;
+}
+
+/** 工单讨论区的一条消息 */
+export interface FeedbackCommentRow {
+  id: number;
+  feedbackId: number;
+  userId: string;
+  userName: string;
+  role: FeedbackCommentRole;
+  content: string;
+  createdAt: number;
 }
 
 export interface FeedbackListQuery {
@@ -166,6 +191,7 @@ export interface FeedbackListPage {
   total: number;
   pendingTotal: number;
   repliedTotal: number;
+  closedTotal: number;
 }
 
 export interface RankQuery {
@@ -269,6 +295,7 @@ declare module "koishi" {
     sync_run_logs: SyncRunLogRow;
     query_logs: QueryLogRow;
     feedbacks: FeedbackRow;
+    feedback_comments: FeedbackCommentRow;
   }
 }
 
@@ -468,6 +495,23 @@ export class DatabaseService {
         repliedBy: "string",
         createdAt: "integer",
         repliedAt: "integer",
+        closedBy: "string",
+        closedAt: "integer",
+        closeReason: "text",
+      },
+      { primary: "id", autoInc: true },
+    );
+
+    ctx.model.extend(
+      "feedback_comments",
+      {
+        id: "unsigned",
+        feedbackId: "unsigned",
+        userId: "string",
+        userName: "string",
+        role: "string",
+        content: "text",
+        createdAt: "integer",
       },
       { primary: "id", autoInc: true },
     );
@@ -656,6 +700,9 @@ export class DatabaseService {
       repliedBy: "",
       createdAt: Date.now(),
       repliedAt: 0,
+      closedBy: "",
+      closedAt: 0,
+      closeReason: "",
     });
     return created as FeedbackRow;
   }
@@ -691,6 +738,7 @@ export class DatabaseService {
     ]);
     const pendingTotal = all.filter((row) => row.status === "pending").length;
     const repliedTotal = all.filter((row) => row.status === "replied").length;
+    const closedTotal = all.filter((row) => row.status === "closed").length;
 
     const keyword = (query.keyword ?? "").trim().toLowerCase();
     if (keyword) {
@@ -709,6 +757,7 @@ export class DatabaseService {
         total: matched.length,
         pendingTotal,
         repliedTotal,
+        closedTotal,
       };
     }
 
@@ -722,38 +771,110 @@ export class DatabaseService {
         ? pendingTotal
         : query.status === "replied"
           ? repliedTotal
-          : all.length;
+          : query.status === "closed"
+            ? closedTotal
+            : all.length;
 
-    return { entries, total, pendingTotal, repliedTotal };
+    return { entries, total, pendingTotal, repliedTotal, closedTotal };
   }
 
-  /** 最近 N 条待处理工单（命令列表用） */
-  async listPendingFeedbacks(limit = 10): Promise<FeedbackRow[]> {
-    const rows = await this.ctx.database.get("feedbacks", { status: "pending" });
+  /** 最近 N 条未关闭工单（命令列表用，按提交时间正序） */
+  async listOpenFeedbacks(limit = 10): Promise<FeedbackRow[]> {
+    const rows = await this.ctx.database.get("feedbacks", {});
     return rows
+      .filter((row) => row.status !== "closed")
       .sort((a, b) => a.createdAt - b.createdAt)
       .slice(0, Math.max(1, limit));
   }
 
   /**
-   * 每日提醒用：待处理总数 + 其中 `since` 之后新增的条数 + 最早的 N 条明细。
+   * 每日提醒用：未关闭总数 / 其中还没人回复的条数 / `since` 之后新增的条数 + 最早的 N 条明细。
    *
    * 只查一次表，计数与列表同源，避免「总数 3 条但列表只有 2 条」的错位。
    */
-  async pendingFeedbackDigest(
+  async feedbackDigest(
     since: number,
     limit = 20,
-  ): Promise<{ pendingTotal: number; recentTotal: number; entries: FeedbackRow[] }> {
-    const rows = await this.ctx.database.get("feedbacks", { status: "pending" });
-    const sorted = [...rows].sort((a, b) => a.createdAt - b.createdAt);
+  ): Promise<{
+    openTotal: number;
+    pendingTotal: number;
+    recentTotal: number;
+    entries: FeedbackRow[];
+  }> {
+    const rows = await this.ctx.database.get("feedbacks", {});
+    const sorted = rows
+      .filter((row) => row.status !== "closed")
+      .sort((a, b) => a.createdAt - b.createdAt);
     return {
-      pendingTotal: sorted.length,
+      openTotal: sorted.length,
+      pendingTotal: sorted.filter((row) => row.status === "pending").length,
       recentTotal: sorted.filter((row) => Number(row.createdAt) >= since).length,
       entries: sorted.slice(0, Math.max(1, limit)),
     };
   }
 
-  /** 写入管理员回复；工单不存在或已回复时抛错，避免重复推送 */
+  /** 工单讨论区（按时间正序） */
+  async listFeedbackComments(feedbackId: number): Promise<FeedbackCommentRow[]> {
+    const id = Number(feedbackId);
+    if (!Number.isInteger(id) || id <= 0) return [];
+    const rows = await this.ctx.database.get("feedback_comments", {
+      feedbackId: id,
+    });
+    return rows.sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  /**
+   * 往讨论区追加一条（提交者 / 管理员 / 系统）。
+   *
+   * 已关闭的工单不再接受讨论；管理员回复会同步刷新工单的「最新回复」字段，
+   * 方便控制台列表和旧调用方继续读 `replyContent`。
+   */
+  async addFeedbackComment(
+    feedbackId: number,
+    entry: {
+      userId?: string;
+      userName?: string;
+      role: FeedbackCommentRole;
+      content: string;
+    },
+  ): Promise<FeedbackCommentRow> {
+    const id = Number(feedbackId);
+    if (!Number.isInteger(id) || id <= 0) throw new Error("无效的工单号");
+    const content = (entry.content ?? "").trim();
+    if (!content) throw new Error("内容不能为空");
+
+    const row = await this.getFeedback(id);
+    if (!row) throw new Error(`工单 #${id} 不存在`);
+    if (row.status === "closed") {
+      throw new Error(`工单 #${id} 已关闭，无法继续讨论`);
+    }
+
+    const created = (await this.ctx.database.create("feedback_comments", {
+      feedbackId: id,
+      userId: String(entry.userId ?? ""),
+      userName: String(entry.userName ?? ""),
+      role: entry.role,
+      content,
+      createdAt: Date.now(),
+    })) as FeedbackCommentRow;
+
+    if (entry.role === "admin") {
+      await this.ctx.database.set(
+        "feedbacks",
+        { id },
+        {
+          status: "replied" as FeedbackStatus,
+          replyContent: content,
+          repliedBy: String(entry.userName ?? ""),
+          repliedAt: created.createdAt,
+        },
+      );
+    }
+
+    return created;
+  }
+
+  /** 管理员回复：写入讨论区并返回刷新后的工单（允许多次回复，形成讨论） */
   async replyFeedback(
     id: number,
     replyContent: string,
@@ -762,17 +883,42 @@ export class DatabaseService {
     const content = (replyContent ?? "").trim();
     if (!content) throw new Error("回复内容不能为空");
 
+    await this.addFeedbackComment(id, {
+      role: "admin",
+      userName: String(repliedBy ?? ""),
+      content,
+    });
+    return (await this.getFeedback(id))!;
+  }
+
+  /** 关单：只有具备权限的人才会调用到这里（权限在命令 / 控制台层校验） */
+  async closeFeedback(
+    id: number,
+    closedBy: string,
+    reason = "",
+  ): Promise<FeedbackRow> {
     const row = await this.getFeedback(id);
     if (!row) throw new Error(`工单 #${id} 不存在`);
-    if (row.status === "replied") throw new Error(`工单 #${id} 已经回复过了`);
+    if (row.status === "closed") throw new Error(`工单 #${id} 已经关闭`);
 
+    const at = Date.now();
     const patch = {
-      status: "replied" as FeedbackStatus,
-      replyContent: content,
-      repliedBy: String(repliedBy ?? ""),
-      repliedAt: Date.now(),
+      status: "closed" as FeedbackStatus,
+      closedBy: String(closedBy ?? ""),
+      closedAt: at,
+      closeReason: String(reason ?? "").trim(),
     };
     await this.ctx.database.set("feedbacks", { id }, patch);
+    await this.ctx.database.create("feedback_comments", {
+      feedbackId: id,
+      userId: "",
+      userName: patch.closedBy,
+      role: "system",
+      content: patch.closeReason
+        ? `关闭了工单：${patch.closeReason}`
+        : "关闭了工单",
+      createdAt: at,
+    });
     return { ...row, ...patch };
   }
 

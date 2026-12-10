@@ -47,39 +47,54 @@
 
         <section class="card">
           <el-table :data="entries" size="small" height="460" class="feedback-table">
-            <el-table-column prop="id" label="工单号" width="90">
+            <el-table-column prop="id" label="工单号" :width="isMobile ? 64 : 90">
               <template #default="{ row }">
                 <span class="ticket">#{{ row.id }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="提交时间" width="150">
+            <el-table-column label="提交时间" :width="isMobile ? 102 : 150">
               <template #default="{ row }">{{ formatTime(row.createdAt) }}</template>
             </el-table-column>
-            <el-table-column label="提交群组" width="180" show-overflow-tooltip>
+            <el-table-column
+              v-if="!isMobile"
+              label="提交群组"
+              width="180"
+              show-overflow-tooltip
+            >
               <template #default="{ row }">
                 <span class="group">{{ row.channelId || "未知" }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="提交者" width="150" show-overflow-tooltip>
+            <el-table-column
+              v-if="!isMobile"
+              label="提交者"
+              width="150"
+              show-overflow-tooltip
+            >
               <template #default="{ row }">
                 <span class="muted">@{{ row.userName || "未知" }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="内容摘要" min-width="200" show-overflow-tooltip>
+            <el-table-column
+              v-if="!isMobile"
+              label="内容摘要"
+              min-width="200"
+              show-overflow-tooltip
+            >
               <template #default="{ row }">{{ summarize(row.content, 40) }}</template>
             </el-table-column>
-            <el-table-column label="状态" width="96" align="center">
+            <el-table-column label="状态" :width="isMobile ? 64 : 96" align="center">
               <template #default="{ row }">
                 <span class="status" :class="`is-${row.status}`">
-                  {{ row.status === "replied" ? "已回复" : "待处理" }}
+                  {{ statusLabel(row.status) }}
                 </span>
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="150" align="right">
+            <el-table-column label="操作" :width="isMobile ? 64 : 150" align="right">
               <template #default="{ row }">
                 <button class="btn small" @click="openDetail(row)">查看</button>
                 <button
-                  v-if="row.status === 'pending'"
+                  v-if="!isMobile && row.status !== 'closed'"
                   class="btn small primary"
                   @click="openReply(row)"
                 >
@@ -117,44 +132,79 @@
             </button>
           </header>
 
-          <div class="dialog-meta">
-            <span>👤 {{ active?.userName || "未知" }}</span>
-            <span>💬 {{ active?.channelId || "未知" }}</span>
-            <span>⏱️ {{ formatTime(active?.createdAt) }}</span>
-            <span class="status" :class="`is-${active?.status}`">
-              {{ active?.status === "replied" ? "已回复" : "待处理" }}
-            </span>
+          <div class="dialog-body">
+            <div class="dialog-meta">
+              <span>👤 {{ active?.userName || "未知" }}</span>
+              <span>💬 {{ active?.channelId || "未知" }}</span>
+              <span>⏱️ {{ formatTime(active?.createdAt) }}</span>
+              <span class="status" :class="`is-${active?.status}`">
+                {{ statusLabel(active?.status) }}
+              </span>
+            </div>
+
+            <label class="field-label">反馈内容</label>
+            <div class="readonly-box">{{ active?.content }}</div>
+
+            <template v-if="comments.length">
+              <label class="field-label">讨论（{{ comments.length }} 条）</label>
+              <div class="thread">
+                <div
+                  v-for="comment in comments"
+                  :key="comment.id"
+                  class="thread-item"
+                  :class="`is-${comment.role}`"
+                >
+                  <div class="thread-meta">
+                    {{ roleLabel(comment.role) }} · {{ comment.userName || "未知" }} ·
+                    {{ formatTime(comment.createdAt) }}
+                  </div>
+                  <div class="thread-content">{{ comment.content }}</div>
+                </div>
+              </div>
+            </template>
+
+            <template v-if="active?.status === 'closed'">
+              <label class="field-label">关单信息</label>
+              <div class="readonly-box">
+                {{ active?.closedBy || "管理员" }} ·
+                {{ formatTime(active?.closedAt) }}
+                <template v-if="active?.closeReason">
+                  · 理由：{{ active?.closeReason }}
+                </template>
+              </div>
+            </template>
+
+            <template v-else>
+              <label class="field-label">
+                回复内容（提交后会推送到该群聊，工单保持打开）
+              </label>
+              <el-input
+                v-model="replyText"
+                type="textarea"
+                :rows="4"
+                maxlength="2000"
+                show-word-limit
+                placeholder="写点有帮助的答复…"
+              />
+              <label class="field-label">管理员标识（可选，记录到工单里）</label>
+              <el-input v-model="adminId" size="small" placeholder="如 QQ 号或昵称" />
+              <label class="field-label">关单理由（点「关闭工单」时记录，可留空）</label>
+              <el-input v-model="closeReason" size="small" placeholder="如：已修复 / 重复反馈" />
+            </template>
           </div>
-
-          <label class="field-label">反馈内容</label>
-          <div class="readonly-box">{{ active?.content }}</div>
-
-          <template v-if="active?.status === 'replied'">
-            <label class="field-label">
-              管理员回复（{{ active?.repliedBy || "管理员" }} ·
-              {{ formatTime(active?.repliedAt) }}）
-            </label>
-            <div class="readonly-box is-reply">{{ active?.replyContent }}</div>
-          </template>
-
-          <template v-else>
-            <label class="field-label">回复内容（提交后会推送到该群聊）</label>
-            <el-input
-              v-model="replyText"
-              type="textarea"
-              :rows="4"
-              maxlength="2000"
-              show-word-limit
-              placeholder="写点有帮助的答复…"
-            />
-            <label class="field-label">管理员标识（可选，记录到工单里）</label>
-            <el-input v-model="adminId" size="small" placeholder="如 QQ 号或昵称" />
-          </template>
 
           <footer class="dialog-foot">
             <button class="btn" @click="closeDialog">关闭</button>
             <button
-              v-if="active?.status === 'pending'"
+              v-if="active?.status !== 'closed'"
+              class="btn"
+              :disabled="busy"
+              @click="submitClose"
+            >
+              关闭工单
+            </button>
+            <button
+              v-if="active?.status !== 'closed'"
               class="btn primary"
               :disabled="busy || !replyText.trim()"
               @click="submitReply"
@@ -169,11 +219,12 @@
 </template>
 
 <script lang="ts" setup>
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { Close, Refresh, Search } from "@element-plus/icons-vue";
 import { call } from "../shared/rpc";
 import { formatDateTime as formatTime } from "../shared/time";
 import type {
+  FeedbackComment,
   FeedbackListPage,
   FeedbackReplyResult,
   FeedbackRow,
@@ -181,18 +232,36 @@ import type {
 } from "./types";
 
 /**
- * 反馈工单页：列表（待处理 / 已回复）+ 回复弹窗。
+ * 反馈工单页：列表（待处理 / 已回复 / 已关闭）+ 讨论 + 回复 / 关单弹窗。
  *
- * 回复落库 + 回推是同一个后端接口（`feedback/reply`），前端只负责提示结果。
+ * 回复与关单都走对应后端接口，前端只负责提示结果；「已回复」不等于结束，
+ * 只有显式关单才会进入「已关闭」。
  */
 const PAGE_SIZE = 20;
 const TABS: Array<{ key: FeedbackStatus; label: string }> = [
   { key: "pending", label: "待处理" },
   { key: "replied", label: "已回复" },
+  { key: "closed", label: "已关闭" },
 ];
+
+function statusLabel(status?: FeedbackStatus): string {
+  if (status === "closed") return "已关闭";
+  if (status === "replied") return "已回复";
+  return "待处理";
+}
+
+function roleLabel(role: FeedbackComment["role"]): string {
+  if (role === "admin") return "管理员";
+  if (role === "system") return "系统";
+  return "提交者";
+}
 
 const tab = ref<FeedbackStatus>("pending");
 const keyword = ref("");
+/** 小屏（≤640px）下表格只保留关键列，详情里再做操作 */
+const isMobile = ref(false);
+let mobileQuery: MediaQueryList | undefined;
+
 const loading = ref(false);
 const busy = ref(false);
 const entries = ref<FeedbackRow[]>([]);
@@ -200,11 +269,14 @@ const total = ref(0);
 const offset = ref(0);
 const pendingTotal = ref(0);
 const repliedTotal = ref(0);
+const closedTotal = ref(0);
 
 const dialog = ref(false);
 const active = ref<FeedbackRow | null>(null);
+const comments = ref<FeedbackComment[]>([]);
 const replyText = ref("");
 const adminId = ref("");
+const closeReason = ref("");
 
 const toast = ref<{ type: "success" | "warning" | "error"; message: string } | null>(
   null,
@@ -220,6 +292,7 @@ function showToast(type: "success" | "warning" | "error", message: string): void
 }
 
 function countOf(key: FeedbackStatus): number {
+  if (key === "closed") return closedTotal.value;
   return key === "pending" ? pendingTotal.value : repliedTotal.value;
 }
 
@@ -247,6 +320,7 @@ async function reload(reset = false): Promise<void> {
   total.value = page.total;
   pendingTotal.value = page.pendingTotal;
   repliedTotal.value = page.repliedTotal;
+  closedTotal.value = page.closedTotal ?? 0;
 }
 
 function switchTab(key: FeedbackStatus): void {
@@ -268,18 +342,68 @@ function nextPage(): void {
 function openDetail(row: FeedbackRow): void {
   active.value = row;
   replyText.value = "";
+  closeReason.value = "";
+  comments.value = [];
   dialog.value = true;
+  void loadComments(row.id);
 }
 
 function openReply(row: FeedbackRow): void {
-  active.value = row;
-  replyText.value = "";
-  dialog.value = true;
+  openDetail(row);
 }
 
 function closeDialog(): void {
   dialog.value = false;
   active.value = null;
+  comments.value = [];
+}
+
+async function loadComments(id: number): Promise<void> {
+  const list = await call<FeedbackComment[]>("feedback/comments", { id });
+  if (list && list.length > 0) {
+    comments.value = list;
+    return;
+  }
+
+  // 老工单没有讨论记录：把最后的 replyContent 当成一条管理员发言兜底展示
+  const row = active.value;
+  comments.value =
+    row && row.replyContent
+      ? [
+          {
+            id: 0,
+            feedbackId: row.id,
+            userId: "",
+            userName: row.repliedBy || "管理员",
+            role: "admin",
+            content: row.replyContent,
+            createdAt: row.repliedAt,
+          },
+        ]
+      : [];
+}
+
+async function submitClose(): Promise<void> {
+  const row = active.value;
+  if (!row || busy.value) return;
+
+  busy.value = true;
+  const result = await call<FeedbackReplyResult>("feedback/close", {
+    id: row.id,
+    reason: closeReason.value.trim() || undefined,
+    adminId: adminId.value.trim() || undefined,
+  });
+  busy.value = false;
+
+  if (!result) {
+    showToast("error", "接口调用失败，请重试");
+    return;
+  }
+  showToast(result.ok ? "success" : "warning", result.message);
+  if (!result.ok) return;
+
+  closeDialog();
+  await reload(true);
 }
 
 async function submitReply(): Promise<void> {
@@ -312,7 +436,20 @@ watch(keyword, () => {
   debounce = window.setTimeout(() => void reload(true), 300);
 });
 
-onMounted(() => void reload(true));
+function syncViewport(): void {
+  isMobile.value = mobileQuery?.matches ?? window.innerWidth <= 640;
+}
+
+onMounted(() => {
+  mobileQuery = window.matchMedia("(max-width: 640px)");
+  syncViewport();
+  mobileQuery.addEventListener("change", syncViewport);
+  void reload(true);
+});
+
+onBeforeUnmount(() => {
+  mobileQuery?.removeEventListener("change", syncViewport);
+});
 </script>
 
 <style lang="scss" scoped>
@@ -442,6 +579,49 @@ onMounted(() => void reload(true));
     color: var(--el-color-success);
     background: color-mix(in srgb, var(--el-color-success) 16%, transparent);
   }
+
+  &.is-closed {
+    color: var(--el-text-color-secondary);
+    background: var(--el-fill-color);
+  }
+}
+
+.thread {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 240px;
+  padding-right: 4px;
+  overflow: auto;
+}
+
+.thread-item {
+  padding: 8px 10px;
+  background: var(--el-fill-color-light);
+  border-left: 3px solid var(--el-border-color);
+  border-radius: 8px;
+
+  &.is-admin {
+    border-left-color: var(--el-color-success);
+  }
+
+  &.is-system {
+    border-left-color: var(--el-color-info);
+    opacity: 0.85;
+  }
+}
+
+.thread-meta {
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+}
+
+.thread-content {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .pager {
@@ -466,9 +646,20 @@ onMounted(() => void reload(true));
   width: min(620px, 94vw);
   max-height: min(86vh, 760px);
   padding: 16px 18px;
-  overflow: auto;
+  overflow: hidden;
   background: var(--el-bg-color);
   border-radius: 14px;
+}
+
+/* 中间内容独立滚动：头尾始终可见（手机端尤其重要） */
+.dialog-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  padding-right: 2px;
+  overflow: auto;
 }
 
 .dialog-head {
@@ -527,8 +718,91 @@ onMounted(() => void reload(true));
     padding: 10px;
   }
 
+  .page-head {
+    align-items: flex-start;
+  }
+
+  .page-tools {
+    width: 100%;
+  }
+
   .filter-keyword {
-    width: 140px;
+    flex: 1;
+    width: auto;
+    min-width: 0;
+  }
+
+  /* 三个 Tab 在窄屏可能超宽：允许横向滑动而不是换行挤压 */
+  .tabs {
+    padding-bottom: 2px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .tab {
+    flex: 0 0 auto;
+  }
+
+  .card {
+    padding: 10px;
+  }
+}
+
+/* 手机（≤640px）：弹窗改成整屏面板，头尾固定、仅中间内容滚动 */
+@media (max-width: 640px) {
+  .mask {
+    align-items: stretch;
+  }
+
+  .dialog {
+    width: 100%;
+    max-width: 100%;
+    height: 100%;
+    max-height: 100vh;
+    max-height: 100dvh;
+    padding: 0;
+    border-radius: 0;
+    gap: 0;
+  }
+
+  .dialog-head {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--el-border-color-lighter);
+  }
+
+  .dialog-body {
+    gap: 10px;
+    padding: 12px 14px;
+  }
+
+  .dialog-foot {
+    flex-wrap: wrap;
+    padding: 10px 14px calc(10px + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--el-border-color-lighter);
+  }
+
+  .dialog-foot .btn {
+    flex: 1 1 auto;
+    justify-content: center;
+    padding: 8px 10px;
+  }
+
+  /* 讨论区不再嵌套滚动，跟着面板一起滚 */
+  .thread {
+    max-height: none;
+  }
+
+  .dialog-meta span {
+    overflow-wrap: anywhere;
+  }
+
+  /* 长群号 / openid 不把行撑开 */
+  .group {
+    word-break: break-all;
+  }
+
+  .feedback-table :deep(.el-table__cell) {
+    padding: 6px 0;
   }
 }
 </style>

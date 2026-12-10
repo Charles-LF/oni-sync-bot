@@ -1,6 +1,9 @@
 import { Context, h } from "koishi";
 import type { Config } from "../config";
-import { NotificationUnavailableError } from "../services/SyncService";
+import {
+  NotificationUnavailableError,
+  type OutboundButton,
+} from "../services/SyncService";
 import { getErrorMessage, logger } from "../utils/tools";
 import { nextCronTime, parseCron, type CronSchedule } from "../utils/cron";
 
@@ -186,21 +189,36 @@ export class SyncPlugin {
 
       // QQ 必须走 `qq:markdown` + `button` 元素：适配器才会设置 msg_type=MARKDOWN，
       // 客户端原生代码块折叠与底部按钮才会生效；纯字符串只会发成普通文本。
-      // 没有按钮的场景（如工单回复）只发 markdown，避免出现空的 button-group。
+      // 没有按钮的场景只发 markdown，避免出现空的 button-group。
+      //
+      // 按钮分两类：
+      // - `input`：指令按钮，点击后把 `text` 填进输入框（如 `/回复反馈 12 `）
+      // - `link`：跳转按钮（旧的 actions 与反馈页链接都走这里）
+      const buttonList: OutboundButton[] = [
+        ...(payload.buttons ?? []),
+        ...(payload.actions ?? []).map((action) => ({
+          label: action.label,
+          type: "link" as const,
+          href: action.url,
+        })),
+      ];
       const buttons =
-        payload.actions.length > 0
+        buttonList.length > 0
           ? [
               h("button-group", {}, [
-                ...payload.actions.map((action, index) =>
+                ...buttonList.map((button, index) =>
                   h(
                     "button",
                     {
                       id: `oni-sync-${index}`,
-                      type: "link",
-                      href: action.url,
-                      class: index === 0 ? "primary" : undefined,
+                      type: button.type === "input" ? "input" : "link",
+                      ...(button.type === "input"
+                        ? { text: button.text ?? "" }
+                        : { href: button.href ?? "" }),
+                      class:
+                        button.primary || index === 0 ? "primary" : undefined,
                     },
-                    action.label,
+                    button.label,
                   ),
                 ),
               ]),

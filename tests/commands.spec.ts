@@ -50,6 +50,10 @@ describe("命令注册", () => {
         "反馈列表",
         "feedback.view",
         "反馈详情",
+        "feedback.comment",
+        "补充反馈",
+        "feedback.close",
+        "关闭工单",
       ]) {
         assert.ok(app.$commander.get(key), `命令 ${key} 没有注册成功`);
       }

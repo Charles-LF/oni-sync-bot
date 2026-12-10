@@ -1,22 +1,31 @@
 import assert from "node:assert/strict";
 import { DatabaseService } from "../src/services/DatabaseService";
 
-/** 只实现工单用到的能力：create / get / set / 排序分页 */
+/** 只实现工单用到的能力：create / get / set / 排序分页（支持 feedbacks 与 discussion） */
 class FakeFeedbackDb {
-  private nextId = 1;
-  rows: any[] = [];
+  private readonly seq = new Map<string, number>();
+  readonly tables = new Map<string, any[]>([
+    ["feedbacks", []],
+    ["feedback_comments", []],
+  ]);
+
+  private rowsOf(table: string): any[] {
+    if (!this.tables.has(table)) this.tables.set(table, []);
+    return this.tables.get(table)!;
+  }
 
   async create(table: string, data: any): Promise<any> {
-    assert.equal(table, "feedbacks");
-    const row = { id: this.nextId++, ...data };
-    this.rows.push(row);
+    const rows = this.rowsOf(table);
+    const next = (this.seq.get(table) ?? 0) + 1;
+    this.seq.set(table, next);
+    const row = { id: next, ...data };
+    rows.push(row);
     return { ...row };
   }
 
   async get(table: string, query: any = {}, cursor?: any): Promise<any[]> {
-    assert.equal(table, "feedbacks");
-    let rows = this.rows.filter((row) =>
-      Object.entries(query).every(([key, value]) => row[key] === value),
+    let rows = this.rowsOf(table).filter((row) =>
+      Object.entries(query ?? {}).every(([key, value]) => row[key] === value),
     );
     if (Array.isArray(cursor)) {
       return rows.map((row) =>
@@ -37,8 +46,7 @@ class FakeFeedbackDb {
   }
 
   async set(table: string, query: any, patch: any): Promise<void> {
-    assert.equal(table, "feedbacks");
-    for (const row of this.rows) {
+    for (const row of this.rowsOf(table)) {
       if (Object.entries(query).every(([key, value]) => row[key] === value)) {
         Object.assign(row, patch);
       }
@@ -50,6 +58,10 @@ function createService() {
   const db = new FakeFeedbackDb();
   return { db, service: new DatabaseService({ database: db } as any) };
 }
+
+const feedbackRows = (db: FakeFeedbackDb) => db.tables.get("feedbacks")!;
+const commentRows = (db: FakeFeedbackDb) =>
+  db.tables.get("feedback_comments")!;
 
 describe("反馈工单：数据库层", () => {
   it("新建工单自动分配自增号，状态为 pending", async () => {
@@ -71,32 +83,42 @@ describe("反馈工单：数据库层", () => {
     assert.equal(first.id, 1);
     assert.equal(second.id, 2);
     assert.equal(first.userName, "缺氧老玩家");
-    assert.equal(second.userName, "", "未传昵称时写空串，展示层再回落到 userId");
+    assert.equal(second.userName, "", "未传昵称时写空串，展示层再回落");
     assert.equal(first.content, "页面数据不对", "首尾空白应被裁掉");
     assert.equal(first.status, "pending");
     assert.equal(first.repliedAt, 0);
+    assert.equal(first.closedAt, 0);
     assert.ok(first.createdAt > 0);
   });
 
   it("内容为空时拒绝写入", async () => {
     const { service } = createService();
-    await assert.rejects(() => service.createFeedback({ userId: "u", channelId: "c", content: "   " }), /不能为空/);
+    await assert.rejects(
+      () => service.createFeedback({ userId: "u", channelId: "c", content: "   " }),
+      /不能为空/,
+    );
   });
 
-  it("按状态筛选并给出两侧总数", async () => {
+  it("按状态筛选并给出三侧总数", async () => {
     const { service } = createService();
     await service.createFeedback({ userId: "u1", channelId: "c1", content: "A" });
     const second = await service.createFeedback({ userId: "u2", channelId: "c2", content: "B" });
+    const third = await service.createFeedback({ userId: "u3", channelId: "c3", content: "C" });
     await service.replyFeedback(second.id, "已修好", "admin");
+    await service.closeFeedback(third.id, "admin", "重复反馈");
 
     const pending = await service.listFeedbacks({ status: "pending" });
     assert.equal(pending.total, 1);
     assert.equal(pending.pendingTotal, 1);
     assert.equal(pending.repliedTotal, 1);
+    assert.equal(pending.closedTotal, 1);
     assert.deepEqual(pending.entries.map((row) => row.content), ["A"]);
 
     const replied = await service.listFeedbacks({ status: "replied" });
     assert.equal(replied.entries[0].replyContent, "已修好");
+
+    const closed = await service.listFeedbacks({ status: "closed" });
+    assert.equal(closed.entries[0].content, "C");
   });
 
   it("关键词可搜内容 / 昵称 / QQ / 群号（不区分大小写）", async () => {
@@ -110,8 +132,8 @@ describe("反馈工单：数据库层", () => {
     assert.equal((await service.listFeedbacks({ keyword: "oxygen" })).total, 1);
   });
 
-  it("回复后状态变 replied，重复回复会被拒绝（防重复推送）", async () => {
-    const { service } = createService();
+  it("回复写入讨论区，可多次回复；关单后拒绝继续回复", async () => {
+    const { service, db } = createService();
     const row = await service.createFeedback({ userId: "u", channelId: "c", content: "问题" });
 
     const replied = await service.replyFeedback(row.id, " 已经修了 ", "admin-1");
@@ -120,23 +142,101 @@ describe("反馈工单：数据库层", () => {
     assert.equal(replied.repliedBy, "admin-1");
     assert.ok(replied.repliedAt > 0);
 
-    await assert.rejects(() => service.replyFeedback(row.id, "再来一次", "admin-1"), /已经回复/);
-    await assert.rejects(() => service.replyFeedback(999, "不存在的工单", "admin"), /不存在/);
+    const again = await service.replyFeedback(row.id, "补充说明", "admin-2");
+    assert.equal(again.replyContent, "补充说明", "最新回复覆盖 replyContent");
+
+    const comments = await service.listFeedbackComments(row.id);
+    assert.deepEqual(
+      comments.map((item) => [item.role, item.content]),
+      [
+        ["admin", "已经修了"],
+        ["admin", "补充说明"],
+      ],
+      "讨论区保留全部回复，工单仍是未关闭状态",
+    );
+
+    await service.closeFeedback(row.id, "admin-1", "已解决");
+    await assert.rejects(() => service.replyFeedback(row.id, "再来一次", "admin-1"), /已关闭/);
+    assert.equal(commentRows(db).length, 3, "关单会写一条系统记录");
   });
 
-  it("待处理列表只返回 pending，且按提交时间正序", async () => {
-    const { service, db } = createService();
-    const a = await service.createFeedback({ userId: "u1", channelId: "c", content: "A" });
-    const b = await service.createFeedback({ userId: "u2", channelId: "c", content: "B" });
-    const c = await service.createFeedback({ userId: "u3", channelId: "c", content: "C" });
-    // 打乱时间，验证按时间排序而不是插入顺序
-    db.rows[0].createdAt = 3000;
-    db.rows[1].createdAt = 1000;
-    db.rows[2].createdAt = 2000;
+  it("提交者可以补充内容，关单后拒绝", async () => {
+    const { service } = createService();
+    const row = await service.createFeedback({ userId: "u1", channelId: "c", content: "问题" });
 
-    const list = await service.listPendingFeedbacks(10);
-    assert.deepEqual(list.map((row) => row.content), ["B", "C", "A"]);
-    assert.ok(list.every((row) => row.status === "pending"));
-    assert.deepEqual([a.id, b.id, c.id], [1, 2, 3]);
+    const comment = await service.addFeedbackComment(row.id, {
+      userId: "u1",
+      userName: "缺氧老玩家",
+      role: "user",
+      content: "再补一张图",
+    });
+    assert.equal(comment.role, "user");
+    assert.equal((await service.getFeedback(row.id))!.status, "pending", "用户补充不改状态");
+
+    await service.closeFeedback(row.id, "admin", "已处理");
+    await assert.rejects(
+      () =>
+        service.addFeedbackComment(row.id, {
+          userId: "u1",
+          role: "user",
+          content: "还有问题",
+        }),
+      /已关闭/,
+    );
+  });
+
+  it("关单记录关单人 / 时间 / 理由，重复关单被拒绝", async () => {
+    const { service } = createService();
+    const row = await service.createFeedback({ userId: "u", channelId: "c", content: "问题" });
+
+    const closed = await service.closeFeedback(row.id, "Charles", "  已解决  ");
+    assert.equal(closed.status, "closed");
+    assert.equal(closed.closedBy, "Charles");
+    assert.equal(closed.closeReason, "已解决");
+    assert.ok(closed.closedAt > 0);
+
+    await assert.rejects(() => service.closeFeedback(row.id, "Charles", "再关一次"), /已经关闭/);
+    await assert.rejects(() => service.closeFeedback(999, "Charles"), /不存在/);
+  });
+
+  it("未关闭列表按提交时间正序，且排除已关闭工单", async () => {
+    const { service, db } = createService();
+    await service.createFeedback({ userId: "u1", channelId: "c", content: "A" });
+    await service.createFeedback({ userId: "u2", channelId: "c", content: "B" });
+    const closedRow = await service.createFeedback({ userId: "u3", channelId: "c", content: "C" });
+    // 打乱时间，验证按时间排序而不是插入顺序
+    feedbackRows(db)[0].createdAt = 3000;
+    feedbackRows(db)[1].createdAt = 1000;
+    feedbackRows(db)[2].createdAt = 2000;
+    await service.closeFeedback(closedRow.id, "admin");
+
+    const list = await service.listOpenFeedbacks(10);
+    assert.deepEqual(list.map((row) => row.content), ["B", "A"]);
+    assert.ok(list.every((row) => row.status !== "closed"));
+  });
+
+  it("每日摘要统计未关闭 / 待回复 / 近 24 小时新增，并排除已关闭工单", async () => {
+    const { service, db } = createService();
+    const old = await service.createFeedback({ userId: "u1", channelId: "c", content: "旧" });
+    const fresh = await service.createFeedback({ userId: "u2", channelId: "c", content: "新" });
+    const replied = await service.createFeedback({ userId: "u3", channelId: "c", content: "已回" });
+    const closed = await service.createFeedback({ userId: "u4", channelId: "c", content: "关掉" });
+    await service.replyFeedback(replied.id, "收到", "admin");
+    await service.closeFeedback(closed.id, "admin");
+
+    const now = Date.now();
+    feedbackRows(db).find((row) => row.id === old.id)!.createdAt = now - 48 * 3600_000;
+    feedbackRows(db).find((row) => row.id === fresh.id)!.createdAt = now - 3600_000;
+    feedbackRows(db).find((row) => row.id === replied.id)!.createdAt = now - 7200_000;
+
+    const digest = await service.feedbackDigest(now - 24 * 3600_000, 20);
+    assert.equal(digest.openTotal, 3);
+    assert.equal(digest.pendingTotal, 2);
+    assert.equal(digest.recentTotal, 2);
+    assert.deepEqual(
+      digest.entries.map((row) => row.content),
+      ["旧", "已回", "新"],
+      "按提交时间正序且不含已关闭",
+    );
   });
 });

@@ -136,6 +136,7 @@ yarn add koishi-plugin-oni-sync-bot
 | `feedbackNotifyUserIds` | 反馈    | 新工单提醒卡片里 @ 的管理员（QQ openid），留空则不 @     | `[]`                           |
 | `feedbackDailyReportCron` | 反馈   | 每日待处理工单汇总的 cron 表达式，留空关闭               | `0 0 * * *`（每天 00:00）      |
 | `feedbackDailyReportLimit` | 反馈  | 每日提醒最多列出多少条工单，其余只显示数量              | `20`                           |
+| `feedbackCloseAuthority` | 反馈   | 关单所需的最小 Koishi 权限等级（回复 / 讨论不受限）     | `3`                            |
 | `updateCron`          | 定时     | 页面缓存自动更新的 cron 表达式                          | `0 2 * * *`（每天 02:00）      |
 | `syncFallbackCron`    | 定时     | 每日兜底扫描（全量元数据对账）                          | `0 4 * * *`（每天 04:00）      |
 | `syncCron`            | 增量同步 | 增量对账 cron（**只能改 `koishi.yml`，面板只读**）      | `15 * * * *`（每小时第 15 分） |
@@ -209,9 +210,11 @@ yarn add koishi-plugin-oni-sync-bot
 | 命令 | 别名 | 说明 | 权限 |
 | ---- | ---- | ---- | ---- |
 | `feedback <内容>` | `反馈` | 提交工单，返回工单号 | 0 |
-| `feedback.reply <工单号> <回复内容>` | `回复反馈` | 回复工单并回推提交者所在群 | 2 |
-| `feedback.list` | `反馈列表` | 最近 10 条待处理工单 | 2 |
-| `feedback.view <工单号>` | `反馈详情` | 单条工单详情（含已有回复） | 2 |
+| `feedback.reply <工单号> <回复内容>` | `回复反馈` | 回复工单并回推提交者所在群（工单保持打开） | 2 |
+| `feedback.comment <工单号> <内容>` | `补充反馈` | 围绕工单讨论：提交者补充、管理员继续回复 | 0（限提交者 / 管理员） |
+| `feedback.close <工单号> [理由]` | `关闭工单` | 关单，之后不再接受补充 | `feedbackCloseAuthority`（默认 3） |
+| `feedback.list` | `反馈列表` | 最近 10 条未关闭工单，QQ 下带「详情」按钮 | 2 |
+| `feedback.view <工单号>` | `反馈详情` | 工单详情 + 完整讨论，QQ 下带「补充 / 关单」按钮 | 0（限提交者 / 管理员） |
 
 - 名称归一化：忽略大小写、首尾空白、`_` 视作空格；图片去掉 `File:` / `文件:` 前缀，模块去掉 `Module:` 前缀
 - 支持 `*` 通配，例如 `File:Icon_*`、`教程*`
@@ -341,7 +344,8 @@ yarn add koishi-plugin-oni-sync-bot
 | `sync_run_items` | `id`（`runId#seq`）、`runId`、`title`、`action`（synced/skipped/failed）、`reason`、`at`                   |
 | `sync_run_logs` | `id`（`runId#seq`）、`runId`、`level`（info/warn/error）、`message`、`at`                                   |
 | `query_logs` | `id`（自增主键）、`keyword`、`normalized`（小写聚合键）、`userId`、`platform`、`createdAt`             |
-| `feedbacks` | `id`（自增主键＝工单号）、`userId`、`userName`（群昵称 / 用户名）、`channelId`（回推目标）、`platform`、`content`、`status`（pending/replied）、`replyContent`、`repliedBy`、`createdAt`、`repliedAt` |
+| `feedbacks` | `id`（自增主键＝工单号）、`userId`、`userName`（群昵称 / 用户名）、`channelId`（回推目标）、`platform`、`content`、`status`（pending/replied/closed）、`replyContent`（最新管理员回复）、`repliedBy`、`createdAt`、`repliedAt`、`closedBy`、`closedAt`、`closeReason` |
+| `feedback_comments` | `id`（自增主键）、`feedbackId`（关联工单号）、`userId`、`userName`、`role`（user/admin/system）、`content`、`createdAt` —— 工单讨论区 |
 
 `wikipages` / `sync_*` 通过 `Tables` 接口增强声明（见 `src/services/DatabaseService.ts`）。
 `sync_snapshot` 是对账引擎的唯一事实来源：即使停机十几天，只要快照还在，
@@ -366,7 +370,7 @@ yarn add koishi-plugin-oni-sync-bot
 | ------------- | ------------- | -------------------------- | ------------------------------------------- |
 | 同步运维      | `/`（首页）   | `client/onisync/`          | 任务卡片 + 进度 + 最近更改列表（diff 抽屉）  |
 | Wiki 数据     | `/wiki-stats` | `client/wiki/`             | 查询关键字 Top 50 + 编辑排行榜 Top 50        |
-| 反馈工单      | `/feedbacks`  | `client/feedback/`         | 待处理 / 已回复 Tab + 表格 + 回复弹窗        |
+| 反馈工单      | `/feedbacks`  | `client/feedback/`         | 待处理 / 已回复 / 已关闭 Tab + 讨论区 + 回复 / 关单弹窗 |
 | 火箭计算器    | `/calculator` | `client/Rocketcalculator/` | ONI 火箭设计计算器                          |
 
 ### Wiki 数据看板
@@ -395,6 +399,14 @@ yarn add koishi-plugin-oni-sync-bot
   - **防刷屏**：同一用户 `feedbackCooldownMinutes`（默认 **10 分钟**）内只受理一条，
     冷却中会回「⏳ 你刚提交过工单 #12，请 N 分钟后再试」，**不写库**
   - 内容上限 2000 字；空内容只回用法
+- **Issue 式流程** — 工单有 `pending / replied / closed` 三种状态：
+  管理员回复后进入 `replied`，**仍然打开**，双方可以继续讨论；只有显式关单才进入 `closed`
+- **讨论（补充反馈）** — `feedback.comment <工单号> <内容>`（别名 `补充反馈`）：
+  提交者可以补充截图 / 复现步骤，管理员可以用它继续回复；每次发言都写入讨论区
+  `feedback_comments`。提交者发言会提醒管理员群，管理员发言会回推提交者所在群
+- **关单（权限可配）** — `feedback.close <工单号> [理由]`（别名 `关闭工单`），
+  最小权限由 `feedbackCloseAuthority` 控制（默认 **3**，即高于普通管理员命令的 2）；
+  关单后写一条系统记录并拒绝后续补充
 - **回复（权限 2）** — `feedback.reply <工单号> <回复内容>`；控制台页面点「回复」走同一条后端逻辑
 - **回推** — 回复写入后立刻 `@提交者` 推回 `channelId`，样式与查词卡片一致
   （粗体标题 + `---` 分隔线 + 引用块；QQ 的 @ 必须用官方 `<qqbot-at-user id="…" />`，
@@ -417,7 +429,10 @@ yarn add koishi-plugin-oni-sync-bot
   ---
   > **⏱️ 回复时间：** 2026-11-30 23:25
   > **👤 回复人：** Charles
+  > **🔄 工单状态：** 未关闭，可继续补充讨论
   ```
+  卡片底部附带两个**指令按钮**：`✏️ 补充内容`（把 `/补充反馈 12 ` 填进输入框）
+  与 `🔍 工单详情`，点一下再补内容即可，不需要记命令。
   推送**复用最近更改的安全队列**（`SyncService.enqueueDirectMessage`）：
   每频道 20 条/分钟滑动窗口 + 990 条/天硬上限 + `notifyMonthlyLimit` 月额度
   + 429 的 15s→45s 指数退避，因此管理员连点也不会触发风控。
@@ -435,21 +450,29 @@ yarn add koishi-plugin-oni-sync-bot
   ---
   > **👤 提交者：** 缺氧老玩家
   > **⏱️ 提交时间：** 2026-11-30 23:20
-  > **🛠️ 处理：** `feedback.reply 12 <回复内容>` 或到控制台「反馈工单」
   ```
-  卡片以**反馈内容为主**，工单号放在标题、提交者 / 时间收进下方引用块；群里只显示昵称，不暴露 openid，也不显示来源群
+  卡片以**反馈内容为主**，工单号放在标题、提交者 / 时间收进下方引用块；群里只显示昵称，不暴露 openid，也不显示来源群。
+  QQ 下底部的处理提示换成两个**指令按钮**（非 QQ 平台仍保留文本命令）：
+  `💬 回复反馈`（把 `/回复反馈 12 ` 填进输入框，补完内容直接发）、`📋 反馈列表`（填入 `/反馈列表`）
   提醒同样走安全队列；队列不可用 / 额度用尽时只记日志，**不影响用户侧提交结果**
-- **查看（权限 2）** — `feedback.list`（别名 `反馈列表`）列最近 10 条待处理，
-  `feedback.view <id>`（别名 `反馈详情`）看单条详情
-- **每日提醒（00:00）** — 按 `feedbackDailyReportCron`（默认 `0 0 * * *`）把待处理工单汇总
-  推到 `feedbackNotifyGroupIds`（留空沿用 `notifyGroupIds`）：
+- **主动消息权限自检** — 提交反馈时读一次 QQ 的 `GET /v2/groups/{group_openid}/bot_state`
+  （`allow_proactive_msg`，群号维度缓存 5 分钟）。若本群**未开启主动消息**，
+  提交成功的被动回复会换成 markdown 卡片，明确提示「管理员回复可能收不到通知」、
+  请群主在「群设置 → 机器人 → 允许主动消息」中开启，并附一个**查看反馈页**的跳转按钮
+  （`<notifyConsoleUrl 或短链域名>/feedbacks`），后续可以自己来看进度。
+  查询失败 / 非 QQ 平台按「可用」处理，不误报
+- **查看（权限 2 / 提交者本人）** — `feedback.list`（别名 `反馈列表`）列最近 10 条**未关闭**工单，
+  QQ 下带「#id 详情」指令按钮；`feedback.view <id>`（别名 `反馈详情`）看内容 + 完整讨论，
+  有权限的人还会看到「关闭工单」按钮
+- **每日提醒（00:00）** — 按 `feedbackDailyReportCron`（默认 `0 0 * * *`）把**未关闭**工单汇总
+  推到 `feedbackNotifyGroupIds`（留空沿用 `notifyGroupIds`），并附带「反馈列表」按钮：
   ```
   **📮 缺氧 BWiki | 每日工单提醒**
 
-  > **⏳ 待处理：3 条（近 24 小时新增 1 条）**
+  > **⏳ 未关闭：3 条（待回复 2 条 · 近 24 小时新增 2 条）**
 
   ---
-  > 🎫 #12 · 2026-12-07 21:30 · 缺氧老玩家
+  > 🎫 #12 · 2026-12-07 21:30 · 缺氧老玩家 · 待回复
   > 🎫 #13 · 2026-12-07 22:10 · 液冷大师
 
   ---
@@ -457,13 +480,15 @@ yarn add koishi-plugin-oni-sync-bot
   > **🔍 查看详情：** `反馈详情 <工单号>`
   ```
   明细按提交时间正序，最多 `feedbackDailyReportLimit`（默认 20）条，其余只显示数量；
-  没有待处理工单时仍推一条「✅ 目前没有待处理工单」；`feedbackDailyReportCron` 留空即关闭
-- **防重复** — 已回复的工单再次回复会被拒绝（避免重复推送）
+  没有未关闭工单时仍推一条「✅ 目前没有未关闭工单」；`feedbackDailyReportCron` 留空即关闭
+- **防重复** — 同一个工单可以多次回复（讨论），但已关闭的工单不再接受回复 / 补充
 
 | 事件 | 权限 | 说明 |
 | ---- | ---- | ---- |
-| `feedback/list`（别名 `get-feedbacks`） | 0 | `{ status?, offset?, limit?, keyword? }` → `{ entries, total, pendingTotal, repliedTotal }` |
+| `feedback/list`（别名 `get-feedbacks`） | 0 | `{ status?, offset?, limit?, keyword? }` → `{ entries, total, pendingTotal, repliedTotal, closedTotal }` |
 | `feedback/reply`（别名 `reply-feedback`） | 4 | `{ id, replyContent, adminId? }` → `{ ok, message, entry }` |
+| `feedback/comments` | 0 | `{ id }` → `FeedbackCommentRow[]`（讨论区，按时间正序） |
+| `feedback/close` | 4 | `{ id, reason?, adminId? }` → `{ ok, message, entry }` |
 
 ### 同步运维面板
 
@@ -646,6 +671,8 @@ yarn test        # tsc 编译到 .test-build/，再用 mocha 跑
 | 控制台里的开始 / 暂停 / 继续 / 停止 | **4** |
 | 控制台里的待同步 / 熔断条目：重试、立即同步、忽略 | **2** |
 | 控制台的忽略规则增删、`sync.module` / `sync.ignore.*` 命令 | **2** |
+| 工单回复 / 列表 / 管理 | **2** |
+| 工单关单（`feedback.close`，可用 `feedbackCloseAuthority` 调整） | **3** |
 | 清空页面缓存（`update.delete`） | **4** |
 
 - 账号密码只保存在 Koishi 配置中，不写入日志

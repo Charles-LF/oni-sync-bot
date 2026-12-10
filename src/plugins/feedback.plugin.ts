@@ -1,26 +1,49 @@
-import { Context, Session } from "koishi";
+import { Context, h, Session } from "koishi";
 import type { Config } from "../config";
-import type { FeedbackRow } from "../services/DatabaseService";
+import type {
+  FeedbackCommentRow,
+  FeedbackRow,
+} from "../services/DatabaseService";
+import type { OutboundButton } from "../services/SyncService";
 import { getErrorMessage, logger } from "../utils/tools";
+import { TtlCache } from "../utils/cache";
 import {
+  formatFeedbackAccepted,
+  formatFeedbackComment,
   formatFeedbackDailyReport,
+  formatFeedbackListCard,
   formatFeedbackReply,
   formatFeedbackTicket,
-  formatWikiTime,
+  formatFeedbackThread,
   normalizeChannelId,
 } from "../utils/format";
 
-/** 列表 / 推送里展示的时间统一走这里（与时间卡片一致，固定北京时间） */
-function formatTime(at: number): string {
-  if (!at) return "-";
-  return formatWikiTime(new Date(at).toISOString());
-}
-
-/** 内容摘要：列表与推送都用它，避免把整段反馈糊到群消息里 */
-function summarize(text: string, max = 60): string {
-  const clean = (text ?? "").replace(/\s+/g, " ").trim();
-  if (!clean) return "（空）";
-  return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+/** 命令回执也能发 markdown + 按钮：QQ 下用 `qq:markdown` + `button-group` */
+function cardElements(text: string, buttons: OutboundButton[] = []): h[] {
+  const elements: h[] = [h("qq:markdown", {}, text)];
+  if (buttons.length > 0) {
+    elements.push(
+      h(
+        "button-group",
+        {},
+        buttons.map((button, index) =>
+          h(
+            "button",
+            {
+              id: `fb-cmd-${index}`,
+              type: button.type === "input" ? "input" : "link",
+              ...(button.type === "input"
+                ? { text: button.text ?? "" }
+                : { href: button.href ?? "" }),
+              class: button.primary ? "primary" : undefined,
+            },
+            button.label,
+          ),
+        ),
+      ),
+    );
+  }
+  return elements;
 }
 
 /**
@@ -41,11 +64,6 @@ function resolveDisplayName(session?: Session): string {
   return "Charles";
 }
 
-/** 提交者展示：只用昵称，不把 openid 暴露在群里 */
-function describeSubmitter(row: Pick<FeedbackRow, "userName">): string {
-  return (row.userName ?? "").trim() || "未知";
-}
-
 /**
  * 反馈工单插件：接命令 → 调库 → 走 `ctx.oniSync.enqueueDirectMessage`
  * 的安全队列回推（限流 / 日配额 / 退避都由同步服务统一兜底）。
@@ -56,12 +74,80 @@ export class FeedbackPlugin {
     oniSync: { required: true },
   };
 
+  /** 群机器人主动消息开关缓存：5 分钟内复用，避免每条反馈都打一次 QQ OpenAPI */
+  private readonly botStateCache = new TtlCache<boolean>(5 * 60_000);
+
   constructor(
     private readonly ctx: Context,
     private readonly config: Config,
   ) {
     this.registerCommands(ctx);
     this.registerDailyReport(ctx);
+  }
+
+  /** 关单所需的最小权限（可配置，默认 3） */
+  private get closeAuthority(): number {
+    return Math.max(1, this.config.feedbackCloseAuthority ?? 3);
+  }
+
+  /** 会员（可回复 / 可查看他人工单）的最小权限：与 `feedback.reply` 一致 */
+  private static readonly ADMIN_AUTHORITY = 2;
+
+  /**
+   * 取会话用户的 Koishi 权限等级。
+   *
+   * 命令链路里 Koishi 已经在 attach 阶段观察过 user；互动按钮等场景再兜底
+   * 调一次 `observeUser`，拿不到就按 0 处理（拒绝敏感操作）。
+   */
+  private async authorityOf(session?: Session): Promise<number> {
+    const cached = (session as any)?.user?.authority;
+    if (cached !== undefined && cached !== null && cached !== "") {
+      const value = Number(cached);
+      if (Number.isFinite(value)) return value;
+    }
+    try {
+      const observe = (session as any)?.observeUser;
+      if (typeof observe === "function") {
+        const user = await observe.call(session, ["authority"]);
+        return Number((user as any)?.authority ?? 0) || 0;
+      }
+    } catch {
+      // 读权限失败按最低权限处理
+    }
+    return 0;
+  }
+
+  /**
+   * 本群机器人能否主动发消息（QQ 官方 `getGuildBotState.allow_proactive_msg`）。
+   *
+   * `known=false` 表示查询不可用 / 非 QQ：此时不打扰用户，按可用处理。
+   */
+  private async proactiveState(
+    session?: Session,
+  ): Promise<{ allowed: boolean; known: boolean }> {
+    if (!session || session.platform !== "qq") {
+      return { allowed: true, known: false };
+    }
+    const groupId = String(session.guildId || session.channelId || "").trim();
+    if (!groupId) return { allowed: true, known: false };
+
+    const bots = this.ctx?.bots ? [...this.ctx.bots] : [];
+    const bot = bots.find((item) => item.platform === "qq" && item.isActive);
+    const internal = (bot as any)?.internal;
+    if (!internal || typeof internal.getGuildBotState !== "function") {
+      return { allowed: true, known: false };
+    }
+
+    try {
+      const allowed = await this.botStateCache.get(groupId, async () => {
+        const state = await internal.getGuildBotState(groupId);
+        return Boolean(state?.allow_proactive_msg);
+      });
+      return { allowed, known: true };
+    } catch (error) {
+      logger.debug(`[反馈] 查询主动消息权限失败：${getErrorMessage(error)}`);
+      return { allowed: true, known: false };
+    }
   }
 
   /**
@@ -114,9 +200,9 @@ export class FeedbackPlugin {
     }
 
     const limit = Math.max(1, this.config.feedbackDailyReportLimit ?? 20);
-    let digest: Awaited<ReturnType<typeof ctx.oniDb.pendingFeedbackDigest>>;
+    let digest: Awaited<ReturnType<typeof ctx.oniDb.feedbackDigest>>;
     try {
-      digest = await ctx.oniDb.pendingFeedbackDigest(
+      digest = await ctx.oniDb.feedbackDigest(
         Date.now() - 24 * 3600_000,
         limit,
       );
@@ -127,6 +213,7 @@ export class FeedbackPlugin {
 
     const text = formatFeedbackDailyReport({
       platform: this.config.notifyBotPlatform || "qq",
+      openTotal: digest.openTotal,
       pendingTotal: digest.pendingTotal,
       recentTotal: digest.recentTotal,
       items: digest.entries,
@@ -138,6 +225,17 @@ export class FeedbackPlugin {
         ctx.oniSync.enqueueDirectMessage({
           channelId,
           text,
+          buttons:
+            this.config.notifyBotPlatform === "qq"
+              ? [
+                  {
+                    label: "📋 反馈列表",
+                    type: "input",
+                    text: "/反馈列表",
+                    primary: true,
+                  },
+                ]
+              : undefined,
           label: "每日工单提醒",
         })
       ) {
@@ -147,11 +245,11 @@ export class FeedbackPlugin {
 
     if (queued) {
       logger.info(
-        `[反馈] 每日提醒已入队 ${queued} 个群（待处理 ${digest.pendingTotal} 条）`,
+        `[反馈] 每日提醒已入队 ${queued} 个群（未关闭 ${digest.openTotal} 条）`,
       );
     } else {
       logger.warn(
-        `[反馈] 每日提醒未入队（推送 bot 未就绪或额度用尽），待处理 ${digest.pendingTotal} 条`,
+        `[反馈] 每日提醒未入队（推送 bot 未就绪或额度用尽），未关闭 ${digest.openTotal} 条`,
       );
     }
   }
@@ -200,7 +298,7 @@ export class FeedbackPlugin {
               const minutes = Math.max(1, Math.ceil(wait / 60_000));
               return [
                 `⏳ 你刚提交过工单 #${last!.id}，请 ${minutes} 分钟后再试。`,
-                "如果是同一个问题的补充，可以直接在群里 @管理员 说明。",
+                `如果是同一个问题的补充，用「补充反馈 ${last!.id} <内容>」直接追加。`,
               ].join("\n");
             }
           } catch (error) {
@@ -221,9 +319,57 @@ export class FeedbackPlugin {
             `[反馈] #${row.id} 来自 ${row.userName || row.userId || "未知"} @ ${row.channelId}`,
           );
           this.notifyAdmins(ctx, row);
+
+          // 回推走的是主动消息：本群没开权限时，在被动回复里提前说明，
+          // 并给出反馈页入口，避免用户以为被忽略了。
+          const proactive = await this.proactiveState(session);
+          if (proactive.known && !proactive.allowed) {
+            const feedbackUrl = ctx.oniSync.feedbackPageUrl();
+            const card = formatFeedbackAccepted({
+              id: row.id,
+              platform: session.platform,
+              allowProactive: false,
+              feedbackUrl,
+              createdAt: row.createdAt,
+            });
+            logger.warn(
+              `[反馈] #${row.id} 所在群 ${session.channelId} 未开启主动消息，已提示用户`,
+            );
+            return session.platform === "qq"
+              ? cardElements(card, [
+                  {
+                    label: "📮 查看反馈页",
+                    type: "link",
+                    href: feedbackUrl,
+                    primary: true,
+                  },
+                ])
+              : card;
+          }
+
+          if (session.platform === "qq") {
+            // 同样用卡片回执：底部按钮一键打开工单详情
+            return cardElements(
+              formatFeedbackAccepted({
+                id: row.id,
+                platform: "qq",
+                allowProactive: true,
+                createdAt: row.createdAt,
+              }),
+              [
+                {
+                  label: "🔍 查看进度",
+                  type: "input",
+                  text: `/反馈详情 ${row.id}`,
+                  primary: true,
+                },
+              ],
+            );
+          }
+
           return [
             `✅ 反馈已提交，工单号：#${row.id}`,
-            "管理员回复后会在本群通知您。",
+            `管理员回复后会推送到本群；也可以随时用「反馈详情 ${row.id}」查看进度。`,
           ].join("\n");
         } catch (error) {
           logger.error(`[反馈] 提交失败：${getErrorMessage(error)}`);
@@ -258,51 +404,183 @@ export class FeedbackPlugin {
       });
 
     ctx
-      .command("feedback.list", "查看最近 10 条待处理反馈", { authority: 2 })
-      .alias("反馈列表")
-      .action(async () => {
-        try {
-          const rows = await ctx.oniDb.listPendingFeedbacks(10);
-          if (rows.length === 0) return "📭 当前没有待处理的反馈";
+      .command("feedback.comment <id:number> <content:text>", "补充工单内容（提交者或有权限的管理员）")
+      .alias("补充反馈")
+      .action(async ({ session }, id, content = "") => {
+        const feedbackId = Number(id);
+        const text = content.trim();
+        if (!Number.isInteger(feedbackId) || feedbackId <= 0) {
+          return "📖 用法：补充反馈 <工单号> <补充内容>";
+        }
+        if (!text) {
+          return "📖 用法：补充反馈 <工单号> <补充内容>（内容不能为空）";
+        }
 
-          const lines = [`📮 待处理反馈（${rows.length} 条）：`];
-          for (const row of rows) {
-            lines.push(
-              `#${row.id} ${formatTime(row.createdAt)} @${row.userName || "未知"} ` +
-                `[${row.channelId || "?"}]\n   ${summarize(row.content, 40)}`,
-            );
+        const row = await ctx.oniDb.getFeedback(feedbackId);
+        if (!row) return `❌ 工单 #${feedbackId} 不存在`;
+        if (row.status === "closed") {
+          return `🔒 工单 #${feedbackId} 已关闭，无法继续补充。如需继续反馈，请用「反馈 <内容>」新建工单。`;
+        }
+
+        const authority = await this.authorityOf(session);
+        const userId = String(session?.userId ?? "");
+        const isSubmitter = Boolean(row.userId) && row.userId === userId;
+        const isAdmin = authority >= FeedbackPlugin.ADMIN_AUTHORITY;
+        if (!isSubmitter && !isAdmin) {
+          return `❌ 只有提交者或管理员可以补充工单 #${feedbackId}。`;
+        }
+
+        try {
+          const userName = resolveDisplayName(session);
+          const comment = await ctx.oniDb.addFeedbackComment(feedbackId, {
+            userId,
+            userName,
+            role: isAdmin && !isSubmitter ? "admin" : "user",
+            content: text,
+          });
+
+          if (comment.role === "admin") {
+            // 管理员通过「补充反馈」发言等价于回复：同样回推给提交者
+            const queued = ctx.oniSync.pushFeedbackReply({
+              ...row,
+              replyContent: comment.content,
+              repliedBy: userName,
+              repliedAt: comment.createdAt,
+            });
+            return queued
+              ? `✅ 已回复工单 #${feedbackId}，通知正在推送`
+              : `✅ 已回复工单 #${feedbackId}，但推送未发出（未配置推送 bot 或本月额度已用尽）`;
           }
-          lines.push("", "用 feedback.reply <工单号> <回复内容> 回复");
-          return lines.join("\n");
+
+          this.notifyComment(ctx, row, comment);
+          return `✅ 已补充工单 #${feedbackId}，管理员会收到提醒`;
+        } catch (error) {
+          return `❌ 补充失败：${getErrorMessage(error)}`;
+        }
+      });
+
+    ctx
+      .command(
+        "feedback.close <id:number> [reason:text]",
+        "关闭工单（只有管理员及以上的权限可以关单）",
+        { authority: this.closeAuthority },
+      )
+      .alias("关闭工单")
+      .action(async ({ session }, id, reason = "") => {
+        const feedbackId = Number(id);
+        if (!Number.isInteger(feedbackId) || feedbackId <= 0) {
+          return "📖 用法：关闭工单 <工单号> [理由]";
+        }
+
+        try {
+          const closedBy = resolveDisplayName(session);
+          const row = await ctx.oniDb.closeFeedback(
+            feedbackId,
+            closedBy,
+            reason,
+          );
+          const queued = ctx.oniSync.pushFeedbackClosed(row);
+          return [
+            `🔒 工单 #${feedbackId} 已关闭${row.closeReason ? `：${row.closeReason}` : ""}`,
+            queued ? "已通知提交者。" : "但通知未发出（未配置推送 bot 或额度已用尽）。",
+          ].join("\n");
+        } catch (error) {
+          return `⚠️ ${getErrorMessage(error)}`;
+        }
+      });
+
+    ctx
+      .command("feedback.list", "查看未关闭的反馈工单", {
+        authority: FeedbackPlugin.ADMIN_AUTHORITY,
+      })
+      .alias("反馈列表")
+      .action(async ({ session }) => {
+        try {
+          const rows = await ctx.oniDb.listOpenFeedbacks(10);
+          const digest = await ctx.oniDb.feedbackDigest(0, 1);
+          const text = formatFeedbackListCard({
+            platform: session?.platform,
+            rows: rows.map((row) => ({
+              id: row.id,
+              userName: row.userName,
+              createdAt: row.createdAt,
+              status: row.status,
+            })),
+            total: digest.openTotal,
+          });
+
+          if (session?.platform !== "qq") return text;
+
+          const buttons: OutboundButton[] = rows.slice(0, 5).map((row, index) => ({
+            label: `#${row.id} 详情`,
+            type: "input",
+            text: `/反馈详情 ${row.id}`,
+            primary: index === 0,
+          }));
+          return cardElements(text, buttons);
         } catch (error) {
           return `❌ 读取反馈失败：${getErrorMessage(error)}`;
         }
       });
 
     ctx
-      .command("feedback.view <id:number>", "查看单条工单详情", {
-        authority: 2,
-      })
+      .command("feedback.view <id:number>", "查看工单详情与讨论")
       .alias("反馈详情")
-      .action(async (_argv, id) => {
-        const row = await ctx.oniDb.getFeedback(Number(id));
-        if (!row) return `❌ 工单 #${id} 不存在`;
-        return [
-          `📮 工单 #${row.id}（${row.status === "replied" ? "已回复" : "待处理"}）`,
-          `👤 提交者：${describeSubmitter(row)}`,
-          `💬 频道：${row.channelId || "未知"}`,
-          `⏱️ 时间：${formatTime(row.createdAt)}`,
-          "",
-          "📝 内容：",
-          row.content,
-          ...(row.status === "replied"
-            ? [
-                "",
-                `✅ 回复（${row.repliedBy || "管理员"} @ ${formatTime(row.repliedAt)}）：`,
-                row.replyContent,
-              ]
-            : []),
-        ].join("\n");
+      .action(async ({ session }, id) => {
+        const feedbackId = Number(id);
+        if (!Number.isInteger(feedbackId) || feedbackId <= 0) {
+          return "📖 用法：反馈详情 <工单号>";
+        }
+
+        const row = await ctx.oniDb.getFeedback(feedbackId);
+        if (!row) return `❌ 工单 #${feedbackId} 不存在`;
+
+        const authority = await this.authorityOf(session);
+        const userId = String(session?.userId ?? "");
+        const isSubmitter = Boolean(row.userId) && row.userId === userId;
+        if (!isSubmitter && authority < FeedbackPlugin.ADMIN_AUTHORITY) {
+          return `❌ 没有权限查看工单 #${feedbackId}（只有提交者或管理员可以查看）。`;
+        }
+
+        const comments = await ctx.oniDb.listFeedbackComments(feedbackId);
+        const text = formatFeedbackThread({
+          id: row.id,
+          platform: session?.platform,
+          status: row.status,
+          userName: row.userName,
+          channelId: row.channelId,
+          content: row.content,
+          createdAt: row.createdAt,
+          entries: comments.map((comment) => ({
+            role: comment.role,
+            userName: comment.userName,
+            content: comment.content,
+            createdAt: comment.createdAt,
+          })),
+          closedBy: row.closedBy,
+          closedAt: row.closedAt,
+          closeReason: row.closeReason,
+        });
+
+        if (session?.platform !== "qq") return text;
+
+        const buttons: OutboundButton[] = [];
+        if (row.status !== "closed") {
+          buttons.push({
+            label: "✏️ 补充内容",
+            type: "input",
+            text: `/补充反馈 ${row.id} `,
+            primary: true,
+          });
+          if (authority >= this.closeAuthority) {
+            buttons.push({
+              label: "🔒 关闭工单",
+              type: "input",
+              text: `/关闭工单 ${row.id} `,
+            });
+          }
+        }
+        return cardElements(text, buttons);
       });
   }
 
@@ -321,10 +599,11 @@ export class FeedbackPlugin {
         return;
       }
 
+      const platform = this.config.notifyBotPlatform || "qq";
       const text = formatFeedbackTicket({
         id: row.id,
         userName: row.userName,
-        platform: this.config.notifyBotPlatform || "qq",
+        platform,
         content: row.content,
         createdAt: row.createdAt,
         mentions: (this.config.feedbackNotifyUserIds ?? []).map((id) =>
@@ -338,6 +617,23 @@ export class FeedbackPlugin {
           ctx.oniSync.enqueueDirectMessage({
             channelId,
             text,
+            // QQ 下底部的「处理」提示换成两个按钮：点击即把命令填进输入框
+            buttons:
+              platform === "qq"
+                ? [
+                    {
+                      label: "💬 回复反馈",
+                      type: "input",
+                      text: `/回复反馈 ${row.id} `,
+                      primary: true,
+                    },
+                    {
+                      label: "📋 反馈列表",
+                      type: "input",
+                      text: "/反馈列表",
+                    },
+                  ]
+                : undefined,
             label: `新工单 #${row.id}`,
           })
         ) {
@@ -358,11 +654,61 @@ export class FeedbackPlugin {
     }
   }
 
+  /** 提交者补充内容 → 管理员群提醒（带「回复反馈 / 工单详情」按钮） */
+  private notifyComment(
+    ctx: Context,
+    row: FeedbackRow,
+    comment: FeedbackCommentRow,
+  ): void {
+    try {
+      const channels = this.adminChannels();
+      if (!channels.length) {
+        logger.debug("[反馈] 未配置提醒群，跳过补充内容提醒");
+        return;
+      }
+
+      const platform = this.config.notifyBotPlatform || "qq";
+      const text = formatFeedbackComment({
+        id: row.id,
+        platform,
+        userName: comment.userName,
+        content: comment.content,
+        createdAt: comment.createdAt,
+      });
+
+      for (const channelId of channels) {
+        ctx.oniSync.enqueueDirectMessage({
+          channelId,
+          text,
+          buttons:
+            platform === "qq"
+              ? [
+                  {
+                    label: "💬 回复反馈",
+                    type: "input",
+                    text: `/回复反馈 ${row.id} `,
+                    primary: true,
+                  },
+                  {
+                    label: "🔍 工单详情",
+                    type: "input",
+                    text: `/反馈详情 ${row.id}`,
+                  },
+                ]
+              : undefined,
+          label: `工单 #${row.id} 补充`,
+        });
+      }
+    } catch (error) {
+      logger.error(`[反馈] 补充内容提醒失败：${getErrorMessage(error)}`);
+    }
+  }
+
   /**
    * 写回复 + 回推。
    *
-   * 命令与控制台共用这一条路径：先落库（状态置 replied），再入安全队列推送；
-   * 推送失败不会回滚状态，但会把失败原因带回去让管理员重试。
+   * 命令与控制台共用这一条路径：先落库（状态置 replied，仍可继续讨论），
+   * 再入安全队列推送；推送失败不会回滚状态，但会把失败原因带回去让管理员重试。
    */
   async replyAndNotify(
     ctx: Context,
@@ -383,7 +729,7 @@ export class FeedbackPlugin {
       return {
         ok: true,
         message:
-          `工单 #${id} 已标记为已回复，但推送未发出（未配置推送 bot 或本月主动消息额度已用尽）；` +
+          `工单 #${id} 已回复，但推送未发出（未配置推送 bot 或本月主动消息额度已用尽）；` +
           `可让管理员手动转达：\n${formatFeedbackReply({ ...row, platform: "text" })}`,
         entry: row,
       };
@@ -395,7 +741,9 @@ export class FeedbackPlugin {
 
     return {
       ok: true,
-      message: `工单 #${id} 已回复，通知正在推送`,
+      message:
+        `工单 #${id} 已回复（仍未关闭，可以继续讨论），通知正在推送；` +
+        `确认解决后用「关闭工单 ${id} [理由]」结单`,
       entry: row,
     };
   }

@@ -218,6 +218,34 @@ describe("工单回复直发队列", () => {
     assert.ok(text.includes("已经修正"));
     assert.ok(text.includes("> **👤 回复人：** admin"));
     assert.deepEqual(sent[0].payload.actions, [], "没有按钮时不要构造空 button-group");
+    assert.deepEqual(
+      sent[0].payload.buttons.map((button: any) => button.text),
+      ["/补充反馈 12 ", "/反馈详情 12"],
+      "QQ 下附带补充 / 详情指令按钮",
+    );
+  });
+
+  it("关单通知走同一个安全队列", async () => {
+    const sent: any[] = [];
+    const service = createService(async (channelId, payload) => {
+      sent.push({ channelId, payload });
+    });
+
+    const queued = service.pushFeedbackClosed({
+      id: 12,
+      channelId: "group:abc",
+      platform: "qq",
+      closedBy: "Charles",
+      closeReason: "已修复",
+      closedAt: Date.now(),
+    });
+    assert.equal(queued, true);
+    await (service as any).notificationDrain;
+
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].channelId, "group:abc");
+    assert.ok(sent[0].payload.text.includes("工单 #12 已关闭"));
+    assert.ok(sent[0].payload.text.includes("已修复"));
   });
 
   it("未配置推送 bot 时返回 false（调用方负责提示）", () => {
@@ -333,7 +361,10 @@ describe("新工单提醒文案", () => {
     assert.ok(!text.includes("OPENIDABC"), "卡片里不应出现提交者 openid");
     assert.ok(!text.includes("来源群"), "卡片不再展示来源群");
     assert.ok(text.includes("> **⏱️ 提交时间：** 2026-11-30 23:00"));
-    assert.ok(text.includes("`feedback.reply 12 <回复内容>`"));
+    assert.ok(
+      !text.includes("feedback.reply"),
+      "QQ 下的处理引导交给卡片按钮，正文不再写命令",
+    );
     assert.ok(text.split("---").length - 1 === 1, "只有分割内容与工单信息的一条分隔线");
     assert.ok(!text.includes("@"), "提醒卡片不需要 at 人");
   });
