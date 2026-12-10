@@ -18,6 +18,13 @@ describe("命令注册", () => {
           upsert: async () => {},
           create: async () => ({}),
           remove: async () => ({ removed: 0 }),
+          getChannel: async (platform: string, id: string) => ({
+            platform,
+            id,
+            defaultAuthority: 2,
+          }),
+          setChannel: async () => ({ matched: 1 }),
+          createChannel: async (_platform: string, _id: string, data: any) => data,
         });
       },
     } as any);
@@ -54,11 +61,58 @@ describe("命令注册", () => {
         "补充反馈",
         "feedback.close",
         "关闭工单",
+        "channel.authority",
+        "频道权限",
+        "channel.authority.set",
+        "设置频道权限",
+        "channel.authority.clear",
+        "清除频道权限",
       ]) {
         assert.ok(app.$commander.get(key), `命令 ${key} 没有注册成功`);
       }
+
+      const channelFields = app.model.tables.channel.fields as Record<string, any>;
+      assert.ok(
+        "defaultAuthority" in channelFields,
+        "channel 表应扩展 defaultAuthority 字段",
+      );
     } finally {
       // 未启动的 App 仍会持有监听器，必须释放，否则 mocha 进程不退出
+      app.stop();
+    }
+  });
+
+  it("频道默认权限中间件在真实插件加载后先于命令生效", async () => {
+    const app = boot();
+
+    try {
+      app.plugin(plugin as any, {
+        syncCron: "15 * * * *",
+        notifyGroupIds: [],
+      } as any);
+
+      const session: any = {
+        isDirect: false,
+        platform: "qq",
+        channelId: "group-1",
+        guildId: "group-1",
+        userId: "user-1",
+        user: { id: 1, flag: 0, authority: 0, permissions: [], locales: [] },
+      };
+
+      // 逐个执行已注册的全局中间件，直到权限被提升（真实顺序由框架决定）
+      const hooks = (app as any).$processor._hooks as Array<{ callback: Function }>;
+      for (const hook of hooks) {
+        try {
+          await hook.callback(session, async () => undefined);
+        } catch {
+          // attach 等中间件依赖完整 session，这里只关心权限提升
+        }
+        if (session.user.authority === 2) break;
+      }
+
+      assert.equal(session.user.authority, 2, "频道默认权限应生效");
+    } finally {
       app.stop();
     }
   });

@@ -7,6 +7,7 @@ import { SyncService } from "./services/SyncService";
 import { ChatPlugin } from "./plugins/chat.plugin";
 import { SyncPlugin } from "./plugins/sync.plugin";
 import { FeedbackPlugin } from "./plugins/feedback.plugin";
+import { ChannelAuthorityPlugin } from "./plugins/channel-authority.plugin";
 import { ConsolePlugin } from "./plugins/console.plugin";
 
 export { Config };
@@ -40,6 +41,8 @@ export function apply(ctx: Context, config: Config) {
   ctx.set("oniWiki", wiki);
   ctx.set("oniSync", sync);
 
+  // 频道默认权限要在命令插件之前注册，保证中间件先于命令解析生效
+  ctx.plugin(ChannelAuthorityPlugin, config);
   ctx.plugin(ChatPlugin, config);
   ctx.plugin(SyncPlugin, config);
   ctx.plugin(FeedbackPlugin, config);
