@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { DatabaseService } from "../src/services/DatabaseService";
 import { SyncService } from "../src/services/SyncService";
 import { TtlCache } from "../src/utils/cache";
-import { formatFeedbackReply, formatFeedbackTicket } from "../src/utils/format";
+import {
+  formatFeedbackClosed,
+  formatFeedbackReply,
+  formatFeedbackTicket,
+} from "../src/utils/format";
 
 const ctx = { setTimeout: () => () => {}, on: () => () => {} } as any;
 
@@ -233,6 +237,7 @@ describe("工单回复直发队列", () => {
 
     const queued = service.pushFeedbackClosed({
       id: 12,
+      userId: "10001",
       channelId: "group:abc",
       platform: "qq",
       closedBy: "Charles",
@@ -244,8 +249,33 @@ describe("工单回复直发队列", () => {
 
     assert.equal(sent.length, 1);
     assert.equal(sent[0].channelId, "group:abc");
-    assert.ok(sent[0].payload.text.includes("工单 #12 已关闭"));
-    assert.ok(sent[0].payload.text.includes("已修复"));
+    const text: string = sent[0].payload.text;
+    assert.ok(
+      text.startsWith('<qqbot-at-user id="10001" />'),
+      "关单通知同样要先 @ 提交者，否则对方收不到提醒",
+    );
+    assert.ok(text.includes("工单 #12 已关闭"));
+    assert.ok(text.includes("已修复"));
+  });
+
+  it("工单没有提交者 ID 时，关单通知照常发出且不 @ 人", async () => {
+    const sent: any[] = [];
+    const service = createService(async (channelId, payload) => {
+      sent.push({ channelId, payload });
+    });
+
+    const queued = service.pushFeedbackClosed({
+      id: 13,
+      channelId: "group:abc",
+      platform: "qq",
+      closedAt: Date.now(),
+    });
+    assert.equal(queued, true);
+    await (service as any).notificationDrain;
+
+    assert.equal(sent.length, 1);
+    assert.ok(sent[0].payload.text.startsWith("**🔒"), "没有提交者时卡片直接从标题开始");
+    assert.ok(!sent[0].payload.text.includes("qqbot-at-user"));
   });
 
   it("未配置推送 bot 时返回 false（调用方负责提示）", () => {
@@ -332,6 +362,54 @@ describe("工单回复文案", () => {
     assert.ok(text.includes("📮 工单 #8 已回复"));
     assert.ok(!text.includes("**"), "纯文本场景不应出现 markdown 星号");
     assert.ok(!text.includes("---"));
+    assert.ok(!text.includes("qqbot-at-user"));
+  });
+});
+
+describe("关单通知文案", () => {
+  const closedAt = Date.parse("2026-11-30T15:00:00Z");
+
+  it("QQ 走卡片样式，开头用官方 at 标签 @ 提交者", () => {
+    const text = formatFeedbackClosed({
+      id: 22,
+      userId: "OPENID123",
+      platform: "qq",
+      closedBy: "Axolotl",
+      reason: "已解决",
+      closedAt,
+    });
+
+    assert.ok(text.startsWith('<qqbot-at-user id="OPENID123" />\n'), "先 @ 提交者再接卡片");
+    assert.ok(text.includes("**🔒 缺氧 BWiki | 工单 #22 已关闭**"));
+    assert.ok(text.includes("> **👤 关单人：** Axolotl"));
+    assert.ok(text.includes("> **⏱️ 时间：** 2026-11-30 23:00"));
+    assert.ok(text.includes("> **📝 理由：** 已解决"));
+    assert.ok(text.includes("不再接受补充"));
+    assert.ok(!text.includes("@OPENID123"), "QQ 下不应残留裸 @id");
+  });
+
+  it("没有提交者 ID 或理由时省略对应内容", () => {
+    const text = formatFeedbackClosed({ id: 23, platform: "qq", closedAt });
+
+    assert.ok(text.startsWith("**🔒 缺氧 BWiki | 工单 #23 已关闭**"), "不 @ 时开头不留空行");
+    assert.ok(text.includes("> **👤 关单人：** 管理员"), "关单人缺省显示管理员");
+    assert.ok(!text.includes("理由"));
+  });
+
+  it("其它平台退化成纯文本 @", () => {
+    const text = formatFeedbackClosed({
+      id: 24,
+      userId: "u-1",
+      platform: "discord",
+      closedBy: "Axolotl",
+      reason: "已解决",
+      closedAt,
+    });
+
+    assert.ok(text.startsWith("@u-1\n"));
+    assert.ok(text.includes("🔒 工单 #24 已关闭"));
+    assert.ok(text.includes("📝 理由：已解决"));
+    assert.ok(!text.includes("**"));
     assert.ok(!text.includes("qqbot-at-user"));
   });
 });

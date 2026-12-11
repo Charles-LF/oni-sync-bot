@@ -490,15 +490,27 @@ export function formatFeedbackComment(input: FeedbackCommentInput): string {
 
 export interface FeedbackClosedInput {
   id: number;
+  /** 提交者（平台内的 userId），QQ 下用它生成官方 at 标签；空则不 @ */
+  userId?: string;
   platform?: string;
   closedBy?: string;
   reason?: string;
   closedAt?: number;
 }
 
-/** 关单后推给提交者的通知 */
+/**
+ * 关单后推给提交者的通知。
+ *
+ * 和回复回推一样开头先 @ 提交者：QQ 下 @ 必须用官方 `<qqbot-at-user>` 才会真的
+ * 提醒到人；其它平台退化成 `@id` 纯文本。
+ */
 export function formatFeedbackClosed(input: FeedbackClosedInput): string {
   const isQQ = (input.platform ?? "").toLowerCase() === "qq";
+  const mention = isQQ
+    ? qqMention(input.userId)
+    : input.userId
+      ? `@${input.userId}`
+      : "";
   const who = (input.closedBy ?? "").trim() || "管理员";
   const reason = (input.reason ?? "").trim();
   const at = input.closedAt
@@ -507,6 +519,7 @@ export function formatFeedbackClosed(input: FeedbackClosedInput): string {
 
   if (!isQQ) {
     return [
+      ...(mention ? [mention, ""] : []),
       `🔒 工单 #${input.id} 已关闭`,
       "",
       `👤 关单人：${who}`,
@@ -518,6 +531,7 @@ export function formatFeedbackClosed(input: FeedbackClosedInput): string {
   }
 
   return [
+    ...(mention ? [mention, ""] : []),
     `**🔒 缺氧 BWiki | 工单 #${input.id} 已关闭**`,
     "",
     `> **👤 关单人：** ${who}`,

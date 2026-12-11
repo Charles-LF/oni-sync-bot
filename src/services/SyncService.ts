@@ -2586,9 +2586,11 @@ export class SyncService {
     });
   }
 
-  /** 关单通知：推给提交者所在群 */
+  /** 关单通知：@ 提交者，推到提交者所在群 */
   pushFeedbackClosed(row: {
     id: number;
+    /** 提交者（平台内的 userId），QQ 下用它生成官方 at 标签 */
+    userId?: string;
     channelId: string;
     platform?: string;
     closedBy?: string;
@@ -2601,6 +2603,7 @@ export class SyncService {
       channelId: row.channelId,
       text: formatFeedbackClosed({
         id: row.id,
+        userId: row.userId,
         platform,
         closedBy: row.closedBy,
         reason: row.closeReason,

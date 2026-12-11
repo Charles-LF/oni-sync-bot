@@ -777,6 +777,8 @@ describe("feedback 命令：关单", () => {
     assert.equal(rows[0].status, "closed");
     assert.equal(rows[0].closeReason, "已解决");
     assert.equal(closedPushed.length, 1);
+    // 推送拿到的是整行工单：关单通知靠其中的 userId @ 提交者
+    assert.equal(closedPushed[0].userId, "10001");
   });
 
   it("不存在 / 已关闭的工单给出提示", async () => {

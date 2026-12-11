@@ -121,7 +121,7 @@
       </div>
     </el-scrollbar>
 
-    <!-- ───────────────── 回复 / 详情弹窗 ───────────────── -->
+    <!-- ───────────────── 详情 / 回复 / 关单弹窗 ───────────────── -->
     <transition name="fade">
       <div v-if="dialog" class="mask" @click.self="closeDialog">
         <div class="dialog">
@@ -174,37 +174,65 @@
               </div>
             </template>
 
-            <template v-else>
-              <label class="field-label">
-                回复内容（提交后会推送到该群聊，工单保持打开）
-              </label>
-              <el-input
-                v-model="replyText"
-                type="textarea"
-                :rows="4"
-                maxlength="2000"
-                show-word-limit
-                placeholder="写点有帮助的答复…"
-              />
+            <div v-else class="mode-area">
+              <div class="mode-switch" role="tablist" aria-label="选择操作">
+                <button
+                  v-for="item in MODES"
+                  :key="item.key"
+                  class="mode"
+                  :class="{ active: mode === item.key, 'is-close': item.key === 'close' }"
+                  role="tab"
+                  :aria-selected="mode === item.key"
+                  @click="mode = item.key"
+                >
+                  {{ item.label }}
+                </button>
+              </div>
+
+              <!-- 回复：只有回复内容框 -->
+              <template v-if="mode === 'reply'">
+                <label class="field-label">
+                  回复内容（提交后会推送到该群聊，工单保持打开）
+                </label>
+                <el-input
+                  v-model="replyText"
+                  type="textarea"
+                  :rows="4"
+                  maxlength="2000"
+                  show-word-limit
+                  placeholder="写点有帮助的答复…"
+                />
+              </template>
+
+              <!-- 关单：只有关单理由框 -->
+              <template v-else>
+                <label class="field-label">关单理由（可留空）</label>
+                <el-input
+                  v-model="closeReason"
+                  size="small"
+                  placeholder="如：已修复 / 重复反馈"
+                />
+                <p class="mode-hint">关闭后工单不再接受补充，并通知提交者。</p>
+              </template>
+
               <label class="field-label">管理员标识（可选，记录到工单里）</label>
               <el-input v-model="adminId" size="small" placeholder="如 QQ 号或昵称" />
-              <label class="field-label">关单理由（点「关闭工单」时记录，可留空）</label>
-              <el-input v-model="closeReason" size="small" placeholder="如：已修复 / 重复反馈" />
-            </template>
+            </div>
           </div>
 
           <footer class="dialog-foot">
-            <button class="btn" @click="closeDialog">关闭</button>
+            <button class="btn" @click="closeDialog">关闭本窗口</button>
+            <!-- 提交按钮跟着所选操作走：同一时刻只出现一个，避免点错 -->
             <button
-              v-if="active?.status !== 'closed'"
-              class="btn"
+              v-if="isOpen && mode === 'close'"
+              class="btn danger"
               :disabled="busy"
               @click="submitClose"
             >
-              关闭工单
+              {{ busy ? "提交中…" : "确认关闭工单" }}
             </button>
             <button
-              v-if="active?.status !== 'closed'"
+              v-if="isOpen && mode === 'reply'"
               class="btn primary"
               :disabled="busy || !replyText.trim()"
               @click="submitReply"
@@ -236,12 +264,21 @@ import type {
  *
  * 回复与关单都走对应后端接口，前端只负责提示结果；「已回复」不等于结束，
  * 只有显式关单才会进入「已关闭」。
+ *
+ * 弹窗里回复和关单是两个互斥的子页：切换后只显示所选操作的输入框，
+ * 底部也只留对应的提交按钮，避免填错位置或点错按钮。
  */
 const PAGE_SIZE = 20;
 const TABS: Array<{ key: FeedbackStatus; label: string }> = [
   { key: "pending", label: "待处理" },
   { key: "replied", label: "已回复" },
   { key: "closed", label: "已关闭" },
+];
+
+type DialogMode = "reply" | "close";
+const MODES: Array<{ key: DialogMode; label: string }> = [
+  { key: "reply", label: "回复" },
+  { key: "close", label: "关闭工单" },
 ];
 
 function statusLabel(status?: FeedbackStatus): string {
@@ -273,10 +310,16 @@ const closedTotal = ref(0);
 
 const dialog = ref(false);
 const active = ref<FeedbackRow | null>(null);
+const mode = ref<DialogMode>("reply");
 const comments = ref<FeedbackComment[]>([]);
 const replyText = ref("");
 const adminId = ref("");
 const closeReason = ref("");
+
+/** 当前工单还没关闭，才能回复 / 关单 */
+const isOpen = computed(
+  () => !!active.value && active.value.status !== "closed",
+);
 
 const toast = ref<{ type: "success" | "warning" | "error"; message: string } | null>(
   null,
@@ -341,6 +384,8 @@ function nextPage(): void {
 
 function openDetail(row: FeedbackRow): void {
   active.value = row;
+  // 每次打开都回到「回复」：关单必须显式切过去才会出现确认按钮
+  mode.value = "reply";
   replyText.value = "";
   closeReason.value = "";
   comments.value = [];
@@ -681,6 +726,52 @@ onBeforeUnmount(() => {
   color: var(--el-text-color-secondary);
 }
 
+/* 操作区：与上方只读信息（内容 / 讨论）用分隔线隔开 */
+.mode-area {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+
+/* 回复 / 关单切换：分段控件，和页面顶部的状态 Tab 区分开 */
+.mode-switch {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  background: var(--el-fill-color-light);
+  border-radius: 8px;
+}
+
+.mode {
+  padding: 6px 14px;
+  font-size: 13px;
+  color: var(--el-text-color-regular);
+  cursor: pointer;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+
+  &.active {
+    color: var(--el-color-primary);
+    background: var(--el-bg-color);
+    border-color: var(--el-border-color);
+  }
+
+  /* 关单后不能再补充：选中时用警示色，和底部的确认按钮呼应 */
+  &.is-close.active {
+    color: var(--el-color-danger);
+  }
+}
+
+.mode-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
 .field-label {
   margin-top: 4px;
   font-size: 12px;
@@ -794,6 +885,11 @@ onBeforeUnmount(() => {
 
   .dialog-meta span {
     overflow-wrap: anywhere;
+  }
+
+  /* 手机上切换按钮更好点按 */
+  .mode {
+    padding: 9px 14px;
   }
 
   /* 长群号 / openid 不把行撑开 */
