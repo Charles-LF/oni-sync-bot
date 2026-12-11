@@ -46,7 +46,13 @@
         </transition>
 
         <section class="card">
-          <el-table :data="entries" size="small" height="460" class="feedback-table">
+          <el-table
+            :data="entries"
+            size="small"
+            height="460"
+            class="feedback-table"
+            @row-click="handleRowClick"
+          >
             <el-table-column prop="id" label="工单号" :width="isMobile ? 64 : 90">
               <template #default="{ row }">
                 <span class="ticket">#{{ row.id }}</span>
@@ -90,13 +96,14 @@
                 </span>
               </template>
             </el-table-column>
-            <el-table-column label="操作" :width="isMobile ? 64 : 150" align="right">
+            <!-- 手机端整行可点开详情，操作列省掉；桌面保留按钮作为显式入口 -->
+            <el-table-column v-if="!isMobile" label="操作" width="150" align="right">
               <template #default="{ row }">
-                <button class="btn small" @click="openDetail(row)">查看</button>
+                <button class="btn small" @click.stop="openDetail(row)">查看</button>
                 <button
-                  v-if="!isMobile && row.status !== 'closed'"
+                  v-if="row.status !== 'closed'"
                   class="btn small primary"
-                  @click="openReply(row)"
+                  @click.stop="openDetail(row)"
                 >
                   回复
                 </button>
@@ -393,7 +400,8 @@ function openDetail(row: FeedbackRow): void {
   void loadComments(row.id);
 }
 
-function openReply(row: FeedbackRow): void {
+/** 点行任意位置直接打开详情弹窗（操作列按钮已阻止冒泡，不会二次触发） */
+function handleRowClick(row: FeedbackRow): void {
   openDetail(row);
 }
 
@@ -596,6 +604,11 @@ onBeforeUnmount(() => {
 .feedback-table {
   :deep(.el-table__cell) {
     font-size: 12px;
+  }
+
+  /* 整行可点开详情：指针提示可点，悬停高亮由 el-table 自带 */
+  :deep(.el-table__row) {
+    cursor: pointer;
   }
 }
 
