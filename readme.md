@@ -15,8 +15,12 @@
 - **双站点登录** — 同时登录 GG 原站与 bwiki，登录失败自动重试（3 次，间隔 5 秒）
 - **透明重登录** — 请求过程中一旦发现登录态失效（`assert=user`），自动重新登录并**重放该请求**，调用方无感知
 - **页面同步** — 单个页面 / 全量页面（全量仅保留为手动命令，不再定时跑）
-- **模块同步（手动）** — `Module:` 命名空间页面（含 `Dev:` → `Module:Dev/` 路径映射）**不参与自动同步**，
-  只能在控制台「待同步」里逐条「立即同步」或用 `sync.module` 命令手动触发
+- **模块同步（只检测 + 人工处理）** — `Module:` 命名空间页面（含 `Dev:` → `Module:Dev/` 路径映射）
+  **永不自动写镜像站**：
+  - 首次运行只把源站当前版本记进快照当作基线，**不提醒**
+  - 之后每小时跟着 `recentchanges`、每天兜底做全量比对，发现源站版本变化就生成**一张汇总工单**，
+    列出需要处理的模块（同一时间只保留一张未关闭工单，已列过的模块不重复提醒）
+  - 管理员用 `sync.module` 逐个同步，或直接关单；**关单即视为源站与镜像站已同步**，版本自动推进
 - **图片同步** — 下载原站图片并上传到 bwiki，支持 SHA1 比对跳过与旧版本清理；
   上传 / 覆盖都会清掉历史版本，每日对账还会按限额补清升级前遗留的旧版本
 - **贡献者同步** — 单页 / 全量同步贡献者与最后修改时间
@@ -136,7 +140,7 @@ yarn add koishi-plugin-oni-sync-bot
 | `feedbackNotifyUserIds` | 反馈    | 新工单提醒卡片里 @ 的管理员（QQ openid），留空则不 @     | `[]`                           |
 | `feedbackDailyReportCron` | 反馈   | 每日待处理工单汇总的 cron 表达式，留空关闭               | `0 0 * * *`（每天 00:00）      |
 | `feedbackDailyReportLimit` | 反馈  | 每日提醒最多列出多少条工单，其余只显示数量              | `20`                           |
-| `feedbackCloseAuthority` | 反馈   | 关单所需的最小 Koishi 权限等级（回复 / 讨论不受限）     | `3`                            |
+| `feedbackCloseAuthority` | 反馈   | 关单所需的最小 Koishi 权限等级（回复 / 讨论不受限）     | `2`                            |
 | `updateCron`          | 定时     | 页面缓存自动更新的 cron 表达式                          | `0 2 * * *`（每天 02:00）      |
 | `syncFallbackCron`    | 定时     | 每日兜底扫描（全量元数据对账）                          | `0 4 * * *`（每天 04:00）      |
 | `syncCron`            | 增量同步 | 增量对账 cron（**只能改 `koishi.yml`，面板只读**）      | `15 * * * *`（每小时第 15 分） |
@@ -185,7 +189,7 @@ yarn add koishi-plugin-oni-sync-bot
 | `sync.reconcile [scope]`    | `对账`     | 全量对账并入队；`scope` 为 `all`（页面 + 图片）/ `page` / `image` / `module` | 4 |
 | `sync.allpages`             | -          | 全量对账页面 → 找出差异 → 入队 | 4 |
 | `sync.allimages`            | `sync.allimgs` | 全量对账图片 → 找出差异 → 入队 | 4 |
-| `sync.allmodules`           | -          | 手动比对模块差异（模块不自动同步，需在控制台逐条同步） | 2 |
+| `sync.allmodules`           | -          | 全量检测模块变更并生成工单（不写镜像站） | 2 |
 | `sync.retryAlerts`          | -          | 重试全部已熔断条目 | 4 |
 | `sync.contributor <title>`  | -          | 同步指定页面的贡献者 | 4    |
 | `sync.allcontributors`      | -          | 同步所有页面的贡献者 | 4    |
@@ -275,14 +279,16 @@ yarn add koishi-plugin-oni-sync-bot
      会导致「整批都查不到」→ 全站图片被误判为缺图）。
      某一批目标站数据整批为空时视为请求失败，本轮跳过该批次，不动快照。
 3. **增量对账（每小时）**：`list=recentchanges` 按 `rccontinue` **while 循环翻页**，
-   `rctype=edit|new|log`、`rcnamespace=0|6|828`；**模块（828）的记录直接跳过**，
+   `rctype=edit|new|log`、`rcnamespace=0|6|828`；模块（828）的记录**不进入同步队列**，
+   只收集成候选交给 `ModuleWatch` 比对源站版本（见「模块变更检测」），
    其余按 `title` 去重后与快照比对，版本不同且 `retry_count < 3` 的才入队。
    图片的 `upload` / `overwrite` / `revert` 只有 `log` 事件，没有文件描述页的 `edit`，
    因此这些日志也会转成图片候选，并用源站 `sha1` 与快照比对去重。
 4. **日志事件**：`delete` 联动删除 BWiki 页面 / 文件与快照；`move` 查 `logevents`
    拿到新标题，删除旧标题并让新标题入队。同一窗口内删除后又上传 / 编辑的标题，
    按事件先后顺序判定为“仍有新内容”，不会误删目标站。
-5. **每日兜底扫描（04:00）**：全量元数据比对（页面 + 图片），把停机期间漏掉的差异重新入队。
+5. **每日兜底扫描（04:00）**：全量元数据比对（页面 + 图片 + 模块检测），
+   把停机期间漏掉的差异重新入队；模块只生成工单，不写镜像站。
    停机十几天也只会在这一轮里产生差异，随后按队列上限逐轮补齐。
 6. **执行队列**：`page → image` 串行，每成功一条随机停顿（页面 0.4~1.2s、图片 1.5~3.5s），
    失败累计 `retry_count`，达到 3 次转 `error` 熔断并在控制台告警。
@@ -547,13 +553,19 @@ yarn add koishi-plugin-oni-sync-bot
 
 ```
 src/
-├── index.ts                  # 极简组合根：创建服务 → ctx.set → ctx.plugin 三个插件
+├── index.ts                  # 极简组合根：创建服务 → ctx.set → ctx.plugin 各插件
 ├── config.ts                 # 配置的唯一声明处（账号 / 站点 / 通知 / 定时 / 同步）
 ├── services/                 # 核心服务层：只处理业务逻辑，绝对不包含 session.send
 │   ├── WikiService.ts        # 封装 Mwn：登录 / 页面读写 / Diff / 图片 / recentchanges
-│   ├── SyncService.ts        # 同步编排：全量 + 增量、任务状态机、运行记录、推送队列
-│   └── DatabaseService.ts    # 表结构 + 所有 CRUD（页面 / 快照 / 变更 / 忽略 / 运行）
+│   ├── wiki/types.ts         # Wiki 数据结构（同步层只依赖类型，不拖入 mwn）
+│   ├── SyncService.ts        # 同步编排：全量 + 增量、任务状态机、运行记录
+│   ├── sync/protocol.ts      # 对外类型 / 错误类 / RunToken
+│   ├── sync/notifications.ts # 推送子系统：队列 / 限流 / 日周月配额 / 退避
+│   ├── DatabaseService.ts    # 通用 CRUD（页面 / 变更 / 快照 / 忽略 / 运行 / 统计）
+│   ├── db/models.ts          # 表结构注册
+│   └── db/feedback.ts        # 反馈工单仓储（工单 + 讨论区）
 ├── plugins/                  # 交互插件层：接命令、调服务、发消息
+│   ├── channel-authority.plugin.ts # 频道默认权限（中间件 + 管理命令）
 │   ├── chat.plugin.ts        # x / 查wiki、update.*、redirect、relogin、MessageRenderer
 │   ├── sync.plugin.ts        # sync.* 命令、忽略规则命令、cron、通知发送器装配
 │   ├── feedback.plugin.ts    # feedback 命令：提交 / 回复回推 / 列表
@@ -565,6 +577,7 @@ src/
     ├── tools.ts              # 拼音、错误信息、图片标题规范化、文本清洗
     ├── cache.ts              # TTL 缓存（数据看板聚合结果 5 分钟内复用）
     ├── cron.ts               # cron 表达式解析与下次触发时间
+    ├── rateLimit.ts          # 每频道每分钟滑动窗口限流
     ├── renderText.ts         # HTML → 纯文本
     ├── async.ts              # sleep + withRetry
     └── matcher.ts            # 查询打分与模糊匹配
@@ -578,12 +591,12 @@ client/onisync/               # 同步运维前端
 │   ├── ChangeDiffDrawer.vue  # 最近更改 diff 抽屉
 │   ├── SnapshotDrawer.vue    # 待同步 / 已熔断明细（重试 / 立即同步 / 忽略）
 │   └── IgnoreDrawer.vue      # 忽略规则抽屉（增删，权限 2）
-└── format.ts / rpc.ts / types.ts
+└── format.ts / types.ts
 client/wiki/                  # Wiki 数据看板（独立侧边栏入口）
 ├── dashboard.vue             # 关键字 Top 50（柱状图 + 表格）/ 编辑排行榜 Top 50
 └── types.ts                  # RankResult 等接口类型
 client/feedback/              # 反馈工单（独立侧边栏入口）
-├── dashboard.vue             # 待处理 / 已回复 Tab + 表格 + 回复弹窗
+├── dashboard.vue             # 待处理 / 已回复 Tab + 表格 + 回复 / 关单双模式弹窗
 └── types.ts                  # 工单接口类型
 ```
 

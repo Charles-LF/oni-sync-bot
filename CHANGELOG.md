@@ -7,6 +7,49 @@
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **模块变更检测**：模块（命名空间 828）接入每小时增量与每日兜底流程，但**永不自动写镜像站**。
+  - 首次运行只把源站当前版本写入快照作为基线，不生成工单；基线全部入库后才开始检测
+  - 检测到源站版本变化后生成**一张汇总工单**，列出需要手动处理的模块；
+    同一时间只保留一张未关闭工单，已列过的模块不重复提醒，新增变更以系统评论追加
+  - 管理员用 `sync.module` 逐个同步；**关闭工单即视为源站与镜像站已同步**，版本自动推进
+  - `sync.reconcile module` / `sync.allmodules` 改为触发一次全量模块检测
+  - 新增配置键：`module_baseline_at` / `module_ticket_id` / `module_reported_changes`
+
+---
+
+## [0.30.1] — 2026-12-13
+
+### Added
+
+- 关单通知会 @ 提交者（QQ 下用官方 `<qqbot-at-user>`，与回复通知一致）。
+- 反馈工单弹窗改为「回复 / 关闭工单」两个子页：字段与提交按钮随所选操作变化，
+  只会出现一个提交按钮，降低误点风险。
+- 工单表格支持整行点击打开详情；移动端去掉操作列，点行即开全屏弹窗。
+
+### Changed
+
+- **关单默认权限 3 → 2**：`feedbackCloseAuthority` 的 schema 默认值与插件兜底、
+  README 统一为 2（此前只改了插件兜底，实际生效仍是 3）。
+  注意这是行为变化：权限 2 的成员现在可以关单。
+- 代码结构整理：`SyncService` / `DatabaseService` / `WikiService` 按职责拆出
+  `sync/protocol.ts`、`sync/notifications.ts`、`db/models.ts`、`db/feedback.ts`、
+  `wiki/types.ts`；对外 API 由原文件 `export *` 转发，调用方无需改动。
+- 删除无人引用的方法（`aborted` / `taskMeta` / `isReady` / `ofType` /
+  `clearChanges` / `countSnapshots` / `deleteSnapshot` / `listRuns` /
+  `formatDayTick`）与 `client/onisync/rpc.ts` 转发壳。
+- `@types/node-fetch` 从 dependencies 移到 devDependencies。
+
+### Fixed
+
+- `listPendingSnapshots` 的 `order` 类型过宽，未来加入 `module` 会静默取到
+  `undefined` 限额；现已用 `keyof typeof limits` 约束。
+
+---
+
 ## [0.30.0] — 2026-12-10
 
 ### Added

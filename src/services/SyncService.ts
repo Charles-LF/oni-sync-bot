@@ -9,9 +9,6 @@ import {
   type SyncLogPage,
   type SyncLogQuery,
   type SyncRunFinish,
-  type SyncRunItemRow,
-  type SyncRunLogRow,
-  type SyncRunRow,
   type SyncSnapshotRow,
 } from "./DatabaseService";
 import {
@@ -25,267 +22,57 @@ import { sleep } from "../utils/async";
 import {
   classifySyncResult,
   decideIgnore,
-  type IgnoreRuleSet,
   type SyncItemOutcome,
   type SyncResultLike,
 } from "../utils/ignore";
 import {
   getErrorMessage,
   isDuplicateUploadError,
-  isPermanentApiError,
   isUnsupportedUploadError,
   logger,
   normalizeImageTitle,
   stripImagePrefix,
   generatePinyinInfo,
 } from "../utils/tools";
+
+export * from "./sync/protocol";
 import {
-  formatBurstSummary,
-  formatFeedbackClosed,
-  formatFeedbackReply,
-  formatPageChangeCard,
-  formatWikiTime,
-  normalizeChannelId,
-  siteUrl,
-} from "../utils/format";
-import { MinuteRateLimiter } from "../utils/rateLimit";
-
-// ------------------------------------------------------------ 公开类型
-
-/** idle / reconciling（比对中）/ syncing（同步中）之外，保留暂停与停止 */
-export type SyncTaskState =
-  | "idle"
-  | "reconciling"
-  | "syncing"
-  | "paused"
-  | "stopped";
-
-export type SyncTaskId = "delta" | "fallback" | "full";
-export type SyncScope = "all" | "page" | "image" | "module";
-export type SyncLogLevel = "info" | "warn" | "error";
-
-export interface SyncProgress {
-  phase: string;
-  current: number;
-  total: number;
-  /** 已比对条数（对账阶段） */
-  compared: number;
-  /** 发现差异条数 */
-  diffs: number;
-  synced: number;
-  skipped: number;
-  failed: number;
-  message: string;
-}
-
-export interface SyncTaskMeta {
-  id: SyncTaskId;
-  label: string;
-  description: string;
-  /** false = 由代码自动调度，前端不提供开始/暂停/停止 */
-  controllable: boolean;
-}
-
-export interface SyncTaskSnapshot extends SyncTaskMeta {
-  state: SyncTaskState;
-  progress: SyncProgress;
-  startedAt?: number;
-  finishedAt?: number;
-  lastError?: string;
-  lastSummary?: string;
-  lastTrigger?: string;
-  lastRunId?: string;
-}
-
-export interface SyncPanelSnapshot {
-  tasks: SyncTaskSnapshot[];
-  activeId?: SyncTaskId;
-  version: number;
-}
-
-export interface SyncPanelStatus extends SyncPanelSnapshot {
-  deltaCron: string;
-  fallbackCron: string;
-  nextDeltaAt?: number;
-  nextFallbackAt?: number;
-  lastReconcileAt?: string;
-  logCount: number;
-  snapshotCount: number;
-  pendingCount: number;
-  errorCount: number;
-  ignoreCount: number;
-  /** 全局互斥锁是否被占用 */
-  locked: boolean;
-  lockUntil?: number;
-  lockLabel?: string;
-}
-
-export interface SyncRunSummary {
-  synced: number;
-  skipped: number;
-  failed: number;
-  message: string;
-}
-
-export interface SyncTaskDetail {
-  run: SyncRunRow;
-  items: {
-    synced: SyncRunItemRow[];
-    skipped: SyncRunItemRow[];
-    failed: SyncRunItemRow[];
-  };
-  logs: SyncRunLogRow[];
-}
-
-export interface ControlResult {
-  ok: boolean;
-  message: string;
-  status: SyncPanelSnapshot;
-}
-
-export interface SyncControlPayload {
-  taskId: SyncTaskId;
-  action: "start" | "pause" | "resume" | "stop";
-}
-
-export interface SyncIgnorePayload {
-  type: string;
-  name: string;
-  reason?: string;
-}
-
-export interface SyncIgnoreResult {
-  ok: boolean;
-  message: string;
-  rules: import("../utils/ignore").StoredIgnoreRule[];
-}
-
-/**
- * 卡片按钮：QQ 下渲染成官方 keyboard。
- *
- * - `input`：指令按钮，点击后把 `text` 填进输入框（用户补一句内容再发）
- * - `link`：跳转按钮，直接打开 `href`
- *
- * 非 QQ 平台不发按钮，文案里已经带了等价命令提示。
- */
-export interface OutboundButton {
-  label: string;
-  type?: "input" | "link";
-  text?: string;
-  href?: string;
-  primary?: boolean;
-}
-
-/** 控制台 / 插件推给群里的普通消息（走同一套安全队列） */
-export interface OutboundMessage {
-  channelId: string;
-  text: string;
-  actions?: Array<{ label: string; url: string }>;
-  /** QQ markdown 卡片底部的按钮 */
-  buttons?: OutboundButton[];
-  /** 日志里显示的名字，如「工单 #12 回复」 */
-  label: string;
-}
-
-/** 控制台明细抽屉用：快照行 + 操作结果 */
-export interface SyncSnapshotView {
-  snapshotId: string;
-  title: string;
-  type: SnapshotType;
-  version: string;
-  retryCount: number;
-  status: SnapshotStatus;
-  updatedAt: number;
-}
-
-export interface SnapshotListPayload {
-  status?: "pending" | "error";
-  type?: SnapshotType;
-  offset?: number;
-  limit?: number;
-  keyword?: string;
-}
-
-export interface SnapshotListResult {
-  entries: SyncSnapshotView[];
-  total: number;
-}
-
-export interface SnapshotActionResult {
-  ok: boolean;
-  message: string;
-}
-
-export type ProgressReporter = (patch: Partial<SyncProgress>) => void;
-export type SyncPhaseSetter = (phase: "reconciling" | "syncing") => void;
-export type SyncRunner = (
-  token: RunToken,
-  report: ProgressReporter,
-  setPhase: SyncPhaseSetter,
-  recorder: SyncReporter,
-) => Promise<SyncRunSummary>;
-
-export interface SyncItemEvent {
-  title: string;
-  action: "synced" | "skipped" | "failed";
-  reason: string;
-  message: string;
-  at: number;
-}
-
-export interface SyncReporter {
-  log?(level: SyncLogLevel, message: string): void;
-  item?(item: SyncItemEvent): void;
-}
-
-export interface SyncResult extends SyncResultLike {
-  success: boolean;
-  reason?: string;
-  detail?: string;
-}
-
-export interface SyncLogEvent {
-  runId: string;
-  taskId: SyncTaskId;
-  level: SyncLogLevel;
-  message: string;
-  at: number;
-  seq: number;
-}
-
-/** QQ 卡片底部的按钮 */
-export interface NotificationAction {
-  label: string;
-  url: string;
-}
-
-export interface NotificationPayload {
-  text: string;
-  actions: NotificationAction[];
-  /** 指令 / 跳转按钮（QQ 才渲染，其它平台忽略） */
-  buttons?: OutboundButton[];
-}
-
-/** 只负责“把一段文本 + 按钮发到某个频道”，由插件层注入 */
-export interface NotificationSender {
-  (channelId: string, payload: NotificationPayload): Promise<unknown>;
-}
-
-/** 平台没有可用 bot 时抛这个错误：不重试，等下一轮 */
-export class NotificationUnavailableError extends Error {
-  constructor(message = "没有可用的通知 bot") {
-    super(message);
-    this.name = "NotificationUnavailableError";
-  }
-}
-
-/** 全局互斥锁被占用（非异常情况，按“稍后再试”处理） */
-export class SyncBusyError extends Error {
-  constructor(message = "当前已有同步任务在执行") {
-    super(message);
-    this.name = "SyncBusyError";
-  }
-}
+  RunToken,
+  SyncAbortedError,
+  SyncBusyError,
+  type ControlResult,
+  type NotificationSender,
+  type ProgressReporter,
+  type SnapshotActionResult,
+  type SnapshotListPayload,
+  type SnapshotListResult,
+  type SyncControlPayload,
+  type SyncIgnorePayload,
+  type SyncIgnoreResult,
+  type SyncItemEvent,
+  type SyncLogEvent,
+  type SyncLogLevel,
+  type SyncPanelSnapshot,
+  type SyncPanelStatus,
+  type SyncPhaseSetter,
+  type SyncProgress,
+  type SyncReporter,
+  type SyncResult,
+  type SyncRunner,
+  type SyncRunSummary,
+  type SyncScope,
+  type SyncTaskDetail,
+  type SyncTaskId,
+  type SyncTaskMeta,
+  type SyncTaskState,
+} from "./sync/protocol";
+import { NotificationService } from "./sync/notifications";
+import {
+  ModuleWatch,
+  type ModuleCandidate,
+  type ModuleChangeReporter,
+  type ModuleTicketState,
+} from "./sync/module-watch";
 
 // ------------------------------------------------------------ 常量
 
@@ -299,7 +86,6 @@ const DEFAULT_IGNORED_PAGES = new Set([
 const PROGRESS_NOTIFY_DELAY = 400;
 const MODULE_NAMESPACE = 828;
 const FILE_NAMESPACE = 6;
-const NEW_PAGE_PREVIEW_LENGTH = 500;
 
 /** 单条失败达到该次数即熔断（转 error，不再自动重试） */
 const MAX_RETRY = 3;
@@ -322,19 +108,6 @@ const META_BATCH = 50;
  * 抵消写入延迟与时钟差；没有游标时回看 `syncFallbackHours`。
  */
 const RC_OVERLAP_SECONDS = 600;
-
-/** 推送队列上限，超出的丢弃最早的 */
-const NOTIFY_QUEUE_MAX = 100;
-/** 每条消息之后的限流间隔 */
-const NOTIFY_INTERVAL_MS = 1500;
-/** 普通失败退避 */
-const NOTIFY_RETRY_DELAY_MS = 5000;
-/** 命中 429 / 频率风控时的指数退避：15s → 45s（后续保持 45s） */
-const NOTIFY_RATE_LIMIT_BACKOFF = [15_000, 45_000];
-/** 最多重试 3 次 */
-const NOTIFY_MAX_RETRIES = 3;
-/** 降级汇总里展示多少条摘要 */
-const NOTIFY_SUMMARY_ITEMS = 5;
 
 const TASK_META: SyncTaskMeta[] = [
   {
@@ -387,56 +160,6 @@ interface ExecResult {
   detail?: string;
   /** 成功时源站的新版本（revid / sha1），写回快照 */
   version?: string;
-}
-
-class RunToken {
-  private stopped = false;
-  private pausedFlag = false;
-  private waiters: Array<() => void> = [];
-
-  get paused(): boolean {
-    return this.pausedFlag;
-  }
-
-  get aborted(): boolean {
-    return this.stopped;
-  }
-
-  pause(): void {
-    if (!this.stopped) this.pausedFlag = true;
-  }
-
-  resume(): void {
-    this.pausedFlag = false;
-    this.flush();
-  }
-
-  abort(): void {
-    this.stopped = true;
-    this.pausedFlag = false;
-    this.flush();
-  }
-
-  async checkpoint(): Promise<void> {
-    if (this.stopped) throw new SyncAbortedError();
-    while (this.pausedFlag && !this.stopped) {
-      await new Promise<void>((resolve) => this.waiters.push(resolve));
-    }
-    if (this.stopped) throw new SyncAbortedError();
-  }
-
-  private flush(): void {
-    const waiters = this.waiters;
-    this.waiters = [];
-    for (const resolve of waiters) resolve();
-  }
-}
-
-export class SyncAbortedError extends Error {
-  constructor(message = "同步任务已停止") {
-    super(message);
-    this.name = "SyncAbortedError";
-  }
 }
 
 function emptyProgress(): SyncProgress {
@@ -535,28 +258,10 @@ export class SyncService {
   private lockLabel = "";
   private disposed = false;
 
-  private notificationSender?: NotificationSender;
-  private readonly notificationChannels: string[];
-  private readonly consoleUrl: string;
-  private readonly notifyPerMinute: number;
-  private readonly notifyDailyLimit: number;
-  private readonly notifyMonthlyLimit: number;
-  private readonly notifyBurstThreshold: number;
-  private readonly notifyLimiter: MinuteRateLimiter;
-  /** 单频道当日已发条数，跨天自动清零 */
-  private readonly notifyDailyUsage = new Map<
-    string,
-    { day: string; count: number }
-  >();
-  /** 单频道当月已发条数（主动消息额度），跨月自动清零 */
-  private readonly notifyMonthlyUsage = new Map<
-    string,
-    { month: string; count: number }
-  >();
-  private notificationQueue: ChangeItem[] = [];
-  /** 直发消息队列（工单回复等），与卡片流共用限流 / 日配额 */
-  private readonly messageQueue: OutboundMessage[] = [];
-  private notificationDrain?: Promise<void>;
+  /** 推送子系统：队列 / 限流 / 配额都在这里，SyncService 只做转发 */
+  private readonly notifications: NotificationService;
+  /** 模块变更检测：只比较版本并报工单，永不自动写目标站 */
+  private readonly moduleWatch: ModuleWatch;
 
   constructor(
     private readonly ctx: Context,
@@ -566,21 +271,8 @@ export class SyncService {
   ) {
     this.deltaCron = config.syncCron || "15 * * * *";
     this.fallbackCron = config.syncFallbackCron || "0 4 * * *";
-    this.consoleUrl =
-      (config.notifyConsoleUrl ?? "").trim() || `${siteUrl(config.domain)}/`;
-    // QQ 官方单群限制：20 条/分钟、1000 条/天，默认留一点余量
-    this.notifyPerMinute = Math.max(1, config.notifyPerMinute ?? 20);
-    this.notifyDailyLimit = Math.max(1, config.notifyDailyLimit ?? 990);
-    this.notifyMonthlyLimit = Math.max(0, config.notifyMonthlyLimit ?? 0);
-    this.notifyBurstThreshold = Math.max(1, config.notifyBurstThreshold ?? 10);
-    this.notifyLimiter = new MinuteRateLimiter(this.notifyPerMinute);
-    this.notificationChannels = [
-      ...new Set(
-        (config.notifyGroupIds ?? [])
-          .map((id) => normalizeChannelId(String(id)))
-          .filter(Boolean),
-      ),
-    ];
+    this.notifications = new NotificationService(config, wiki);
+    this.moduleWatch = new ModuleWatch(db, wiki);
 
     for (const meta of TASK_META) {
       this.runtimes.set(meta.id, {
@@ -612,7 +304,7 @@ export class SyncService {
     }
     this.statusListener = undefined;
     this.logSink = undefined;
-    this.notificationSender = undefined;
+    this.notifications.dispose();
   }
 
   async start(): Promise<void> {
@@ -622,6 +314,14 @@ export class SyncService {
     await this.purgeLegacyModuleSnapshots();
     await this.refreshStats();
     this.publish(true);
+
+    // 模块检测：首次基线在后台跑（不阻塞启动）。基线全部入库后才会开始比对，
+    // 所以这里只要失败就会在下次兜底同步时自动重试。
+    void this.moduleWatch.ensureBaseline().then((result) => {
+      if (!result.ok) {
+        logger.warn("[模块检测] 首次基线未完成，将在下次兜底同步时重试");
+      }
+    });
 
     // 快照为空 → 首次基线；上次完整对账没跑完（中途重启）也会重新补齐
     const empty = await this.db.isSnapshotEmpty();
@@ -684,20 +384,12 @@ export class SyncService {
     this.logSink = sink;
   }
 
-  setNotificationSender(sender: NotificationSender): void {
-    this.notificationSender = sender;
-  }
-
   setNextDeltaProvider(provider: () => number | undefined): void {
     this.nextDeltaProvider = provider;
   }
 
   setNextFallbackProvider(provider: () => number | undefined): void {
     this.nextFallbackProvider = provider;
-  }
-
-  get taskMeta(): SyncTaskMeta[] {
-    return TASK_META.map((meta) => ({ ...meta }));
   }
 
   // ------------------------------------------------------------ 状态
@@ -1308,6 +1000,8 @@ export class SyncService {
     }> = [];
     const lastEventSeq = new Map<string, number>();
     const records: ChangeItem[] = [];
+    /** 模块只做变更检测（不记录、不入队、不推送卡片），单独收集 */
+    const moduleCandidates = new Map<string, ModuleCandidate>();
     let changes = 0;
     let eventSeq = 0;
 
@@ -1322,8 +1016,11 @@ export class SyncService {
         if (!title) continue;
         const type = typeOfNamespace(item.ns);
         if (!type) continue;
-        // 模块只支持手动同步：不拉记录、不入队、不推送，避免误灌 8000+ 模块
-        if (type === "module") continue;
+        // 模块永远不自动写目标站：这里只收集候选，交给 ModuleWatch 比对版本
+        if (type === "module") {
+          collectModuleCandidate(moduleCandidates, item);
+          continue;
+        }
 
         const snapshotId = DatabaseService.snapshotIdOf(type, title);
         const seq = ++eventSeq;
@@ -1486,6 +1183,21 @@ export class SyncService {
     }
     await this.db.setRecentChangesCursor(now.getTime());
 
+    // 模块变更只报警不写站：失败也不该影响页面 / 图片的增量结果
+    if (!this.moduleWatch.isBaselineReady()) {
+      // 基线还没完成（启动时 Wiki 可能尚未登录）：每小时顺带重试一次，
+      // 避免要等到第二天兜底才有基线
+      void this.moduleWatch.ensureBaseline();
+    } else if (moduleCandidates.size > 0) {
+      try {
+        await this.moduleWatch.detect(moduleCandidates);
+      } catch (error) {
+        logger.warn(
+          `[模块检测] 增量比对失败，本轮跳过：${getErrorMessage(error)}`,
+        );
+      }
+    }
+
     if (records.length > 0) {
       const fresh = await this.db.saveChanges(records);
       if (fresh.length > 0) await this.db.trimChanges(this.config.syncLogLimit ?? 5000);
@@ -1546,11 +1258,28 @@ export class SyncService {
     if (scope === "all" || scope === "image") {
       await this.reconcileImages(token, (next) => bump(next, "对账：图片"));
     }
-    // 模块只支持手动同步：`all` 不包含模块，只有显式 `sync.reconcile module` 才比对
+    // 模块：只检测源站版本变化并报工单，永远不写目标站。
+    // - `all`（每日兜底 / 首次基线）里顺带比对一次，补增量漏掉的变更
+    // - 首次运行时先完成基线入库；基线没完成前不检测、不提醒
+    let moduleFound = 0;
+    if (scope === "all") {
+      try {
+        moduleFound = await this.moduleWatch.detectFull();
+      } catch (error) {
+        logger.warn(
+          `[模块检测] 兜底比对失败，本轮跳过：${getErrorMessage(error)}`,
+        );
+      }
+    }
+    // 手动 `sync.reconcile module`：立即做一次全量检测（而不是按目标站漂移入队）
     if (scope === "module") {
-      await this.reconcilePages("module", MODULE_NAMESPACE, token, (next) =>
-        bump(next, "对账：模块"),
-      );
+      moduleFound = await this.moduleWatch.detectFull();
+      report({
+        phase: "模块检测",
+        compared: moduleFound,
+        diffs: moduleFound,
+        message: `发现 ${moduleFound} 个模块变更（只提醒，不自动同步）`,
+      });
     }
 
     // 只有全量对账跑完才算“基线完成”；单类型手动对账不改变这个标记
@@ -1571,19 +1300,25 @@ export class SyncService {
 
     const prefix = trigger === "baseline" ? "首次基线" : "对账";
     const message =
-      `${prefix}：比对 ${compared.value} 条，差异 ${diffs.value} 条；` +
-      `成功 ${drain.synced}、跳过 ${drain.skipped}、失败 ${drain.failed}`;
+      scope === "module"
+        ? `模块检测：发现 ${moduleFound} 个变更（只提醒，不写目标站）`
+        : `${prefix}：比对 ${compared.value} 条，差异 ${diffs.value} 条；` +
+          `成功 ${drain.synced}、跳过 ${drain.skipped}、失败 ${drain.failed}` +
+          (moduleFound > 0 ? `；模块变更 ${moduleFound} 个` : "");
     return { ...drain, message };
   }
 
   /**
-   * 页面 / 模块对账：流式拉取源站元数据，按批查询目标站元数据并比对。
+   * 页面对账：流式拉取源站元数据，按批查询目标站元数据并比对。
    *
    * 只读元数据（pageid / lastrevid / 最新编辑摘要），**不读正文**；
    * 内存中最多同时保留一个批次的标题。
+   *
+   * 模块不走这里：模块只做「源站版本 vs 本地基线」检测（见 `ModuleWatch`），
+   * 不读目标站、也不入队。
    */
   private async reconcilePages(
-    type: "page" | "module",
+    type: "page",
     namespace: number,
     token: RunToken,
     onProgress: (stats: { compared: number; diffs: number }) => void,
@@ -2468,514 +2203,73 @@ export class SyncService {
     return { ok: true, message: `已忽略 ${row.type}/${row.title}` };
   }
 
-  // ------------------------------------------------------------ 推送队列
+  // ------------------------------------------------------------ 推送（转发给 NotificationService）
 
-  /**
-   * 最近更改推送：先入有界队列（>100 丢弃最早的），再串行发送。
-   *
-   * 两级策略：
-   * - 队列 ≤ `notifyBurstThreshold`：逐条发 GitHub 风格卡片（每条间隔 1.5s）；
-   * - 队列 > `notifyBurstThreshold`（原站大爆发）：**禁止逐条发**，
-   *   只发一条汇总（前 5 条摘要 + 控制台按钮），其余详情仅入库。
-   *
-   * 另外每个频道还有「每分钟 N 条」滑动窗口与「每天 M 条」硬熔断，防封号。
-   */
-  enqueueNotifications(changes: ChangeItem[]): void {
-    if (changes.length === 0) return;
-    if (!this.notificationSender || this.notificationChannels.length === 0) {
-      logger.debug("[通知] 未配置群号或通知发送器，跳过最近更改推送");
-      return;
-    }
-
-    this.notificationQueue.push(...changes);
-    const dropped = this.trimNotificationQueue();
-    if (dropped > 0) {
-      logger.warn(
-        `[通知] 推送队列超过 ${NOTIFY_QUEUE_MAX} 条，丢弃最早的 ${dropped} 条（详情仍已入库）`,
-      );
-    }
-
-    this.kickNotifications();
+  setNotificationSender(sender: NotificationSender): void {
+    this.notifications.setSender(sender);
   }
 
-  /** 队列防溢出：超过上限时丢弃最早的，返回丢弃条数 */
-  private trimNotificationQueue(): number {
-    let dropped = 0;
-    while (this.notificationQueue.length > NOTIFY_QUEUE_MAX) {
-      this.notificationQueue.shift();
-      dropped++;
-    }
-    return dropped;
+  enqueueNotifications(
+    changes: Parameters<NotificationService["enqueueNotifications"]>[0],
+  ): void {
+    this.notifications.enqueueNotifications(changes);
   }
 
-  // ------------------------------------------------------------ 直发消息（工单回复等）
-
-  /**
-   * 把一条普通消息塞进同一个安全队列。
-   *
-   * 复用最近更改推送的限流器 / 日配额 / 指数退避，所以工单回复也享受
-   * 「每频道 20 条/分钟、990 条/天、429 自动退避」的保护，不会因为管理员连点被封号。
-   */
-  enqueueDirectMessage(message: OutboundMessage): boolean {
-    if (!this.notificationSender) {
-      logger.warn(`[通知] 未配置推送 bot，无法发送「${message.label}」`);
-      return false;
-    }
-    // 主动消息月额度：先用完的频道直接拒收，调用方会给出「手动转达」提示
-    if (!this.checkMonthlyQuota(message.channelId)) {
-      logger.warn(
-        `[通知] ${message.channelId} 本月主动消息额度已用尽，「${message.label}」未推送`,
-      );
-      return false;
-    }
-
-    this.messageQueue.push(message);
-    while (this.messageQueue.length > NOTIFY_QUEUE_MAX) {
-      this.messageQueue.shift();
-      logger.warn(`[通知] 直发队列超过 ${NOTIFY_QUEUE_MAX} 条，丢弃最早的一条`);
-    }
-
-    this.kickNotifications();
-    return true;
+  enqueueDirectMessage(
+    message: Parameters<NotificationService["enqueueDirectMessage"]>[0],
+  ): boolean {
+    return this.notifications.enqueueDirectMessage(message);
   }
 
-  /** 控制台反馈工单页地址（卡片按钮跳转用） */
   feedbackPageUrl(): string {
-    return `${this.consoleUrl.replace(/\/+$/, "")}/feedbacks`;
+    return this.notifications.feedbackPageUrl();
   }
 
-  /**
-   * 工单回复回推：@提交者 + 原反馈摘要 + 回复内容，走同一个安全队列。
-   * QQ 下附带「补充内容 / 工单详情」按钮，方便直接接着讨论。
-   * 返回 false 表示推送队列不可用（未配置 bot）。
-   */
-  pushFeedbackReply(row: {
-    id: number;
-    userId?: string;
-    channelId: string;
-    platform?: string;
-    content: string;
-    replyContent: string;
-    repliedBy?: string;
-    repliedAt?: number;
-  }): boolean {
-    // 老工单可能没记 platform：回落到推送 bot 的平台，保证 @ 标签可用
-    const platform =
-      (row.platform || this.config.notifyBotPlatform || "qq").toLowerCase();
-
-    return this.enqueueDirectMessage({
-      channelId: row.channelId,
-      text: formatFeedbackReply({ ...row, platform }),
-      buttons:
-        platform === "qq"
-          ? [
-              {
-                label: "✏️ 补充内容",
-                type: "input",
-                text: `/补充反馈 ${row.id} `,
-                primary: true,
-              },
-              {
-                label: "🔍 工单详情",
-                type: "input",
-                text: `/反馈详情 ${row.id}`,
-              },
-            ]
-          : undefined,
-      label: `工单 #${row.id} 回复`,
-    });
+  pushFeedbackReply(
+    row: Parameters<NotificationService["pushFeedbackReply"]>[0],
+  ): boolean {
+    return this.notifications.pushFeedbackReply(row);
   }
 
-  /** 关单通知：@ 提交者，推到提交者所在群 */
-  pushFeedbackClosed(row: {
-    id: number;
-    /** 提交者（平台内的 userId），QQ 下用它生成官方 at 标签 */
-    userId?: string;
-    channelId: string;
-    platform?: string;
-    closedBy?: string;
-    closeReason?: string;
-    closedAt?: number;
-  }): boolean {
-    const platform =
-      (row.platform || this.config.notifyBotPlatform || "qq").toLowerCase();
-    return this.enqueueDirectMessage({
-      channelId: row.channelId,
-      text: formatFeedbackClosed({
-        id: row.id,
-        userId: row.userId,
-        platform,
-        closedBy: row.closedBy,
-        reason: row.closeReason,
-        closedAt: row.closedAt,
-      }),
-      label: `工单 #${row.id} 关闭`,
-    });
+  pushFeedbackClosed(
+    row: Parameters<NotificationService["pushFeedbackClosed"]>[0],
+  ): boolean {
+    return this.notifications.pushFeedbackClosed(row);
   }
 
-  /** 兼容旧调用：入队并等待本轮发送完成（测试与命令用） */
   async processNotificationQueue(changes: ChangeItem[]): Promise<void> {
-    if (changes.length === 0) return;
-    this.enqueueNotifications(changes);
-    await this.notificationDrain;
+    await this.notifications.processNotificationQueue(changes);
   }
 
-  /** 启动后台发送（已在发送中则复用同一个 Promise） */
-  private kickNotifications(): void {
-    if (this.notificationDrain) return;
-    this.notificationDrain = (async () => {
-      try {
-        await this.drainNotifications();
-      } finally {
-        this.notificationDrain = undefined;
-        // 发送结束时队列里还有新条目（并发入队），再补一轮
-        if (this.notificationQueue.length > 0 || this.messageQueue.length > 0) {
-          this.kickNotifications();
-        }
-      }
-    })();
+  buildGitHubStyleMessage(changeItem: ChangeItem): Promise<string> {
+    return this.notifications.buildGitHubStyleMessage(changeItem);
   }
 
-  private async drainNotifications(): Promise<void> {
-    if (!this.notificationSender) return;
+  // ------------------------------------------------------------ 模块变更检测
 
-    while (
-      this.notificationQueue.length > 0 ||
-      this.messageQueue.length > 0
-    ) {
-      // 直发消息（工单回复等）优先：它们是一次性的人工动作，不该排在卡片流后面
-      const direct = this.messageQueue.shift();
-      if (direct) {
-        await this.sendDirectMessage(direct);
-        continue;
-      }
-
-      // 所有频道当天配额都触顶：剩余推送直接放弃（详情已入库，不再空转）
-      if (!this.notificationChannels.some((id) => this.checkDailyQuota(id))) {
-        logger.warn(
-          `[通知] 所有频道今日配额已用尽，放弃剩余 ${this.notificationQueue.length} 条推送（详情请到控制台查看）`,
-        );
-        this.notificationQueue.length = 0;
-        return;
-      }
-
-      // 大爆发：一次性折叠成汇总，发完直接清空，剩余详情只留在数据库
-      if (this.notificationQueue.length > this.notifyBurstThreshold) {
-        await this.flushBurstSummary();
-        continue;
-      }
-
-      const change = this.notificationQueue.shift()!;
-      let text: string;
-      try {
-        text = await this.buildGitHubStyleMessage(change);
-      } catch (error) {
-        logger.error(
-          `[通知] 构建「${change.title}」的卡片失败：${getErrorMessage(error)}`,
-        );
-        continue;
-      }
-
-      const payload: NotificationPayload = {
-        text,
-        actions:
-          change.type === "log"
-            ? [{ label: "同步记录", url: this.consoleUrl }]
-            : [
-                {
-                  label: "查看对比",
-                  url: this.wiki.buildDiffUrl(
-                    change.title,
-                    change.parentid,
-                    change.revid,
-                  ),
-                },
-                { label: "同步记录", url: this.consoleUrl },
-              ],
-      };
-
-      for (const channelId of this.notificationChannels) {
-        if (!this.checkDailyQuota(channelId)) continue;
-        const result = await this.sendNotificationWithRetry(
-          channelId,
-          payload,
-          change.title,
-        );
-        if (result === "unavailable") return;
-        await sleep(NOTIFY_INTERVAL_MS);
-      }
-    }
+  /** 插件层注入「发现模块变更后怎么办」（建工单 + 推送） */
+  setModuleChangeReporter(reporter: ModuleChangeReporter | undefined): void {
+    this.moduleWatch.setReporter(reporter);
   }
 
-  /**
-   * 直发一条普通消息（工单回复等）：单频道、单条，同样受限流与日配额保护。
-   */
-  private async sendDirectMessage(message: OutboundMessage): Promise<void> {
-    if (!this.checkDailyQuota(message.channelId)) return;
-
-    const result = await this.sendNotificationWithRetry(
-      message.channelId,
-      {
-        text: message.text,
-        actions: message.actions ?? [],
-        buttons: message.buttons,
-      },
-      message.label,
-    );
-    if (result !== "unavailable") await sleep(NOTIFY_INTERVAL_MS);
+  moduleTicketState(): ModuleTicketState {
+    return this.moduleWatch.ticketState();
   }
 
-  /**
-   * 大爆发降级：只发一条汇总（前 5 条摘要），然后清空队列。
-   *
-   * 清空是刻意的——几百条逐条推送必然触发 QQ 风控甚至封号，
-   * 剩余条目的详情已经写进 `sync_logs`，控制台随时可查。
-   */
-  private async flushBurstSummary(): Promise<void> {
-    const batch = this.notificationQueue.slice();
-    this.notificationQueue.length = 0;
-
-    const total = batch.length;
-    const shown = batch.slice(0, NOTIFY_SUMMARY_ITEMS);
-    const text = formatBurstSummary({
-      total,
-      time: formatWikiTime(new Date().toISOString()),
-      shown: shown.map((item) => ({
-        title: item.title,
-        sizeDiff: item.sizeDiff,
-        user: item.user,
-      })),
-      remaining: total - shown.length,
-    });
-    const payload: NotificationPayload = {
-      text,
-      actions: [{ label: "同步记录", url: this.consoleUrl }],
-    };
-
-    logger.warn(
-      `[通知] 待推送 ${total} 条（超过阈值 ${this.notifyBurstThreshold}），` +
-        `已降级为一条汇总，剩余详情仅入库`,
-    );
-
-    for (const channelId of this.notificationChannels) {
-      if (!this.checkDailyQuota(channelId)) continue;
-      const result = await this.sendNotificationWithRetry(
-        channelId,
-        payload,
-        `批量汇总（${total} 条）`,
-      );
-      if (result === "unavailable") return;
-      await sleep(NOTIFY_INTERVAL_MS);
-    }
+  saveModuleTicketState(state: ModuleTicketState): Promise<void> {
+    return this.moduleWatch.saveTicketState(state);
   }
 
-  private async sendNotificationWithRetry(
-    channelId: string,
-    payload: NotificationPayload,
-    label: string,
-  ): Promise<"sent" | "failed" | "unavailable"> {
-    const sender = this.notificationSender;
-    if (!sender) return "unavailable";
-
-    for (let attempt = 0; attempt <= NOTIFY_MAX_RETRIES; attempt++) {
-      try {
-        await this.waitForNotificationSlot(channelId);
-        await sender(channelId, payload);
-        this.recordDailySend(channelId);
-        logger.info(
-          `[通知] 已推送「${label}」到 ${channelId}` +
-            (attempt > 0 ? `（第 ${attempt} 次重试成功）` : ""),
-        );
-        return "sent";
-      } catch (error) {
-        if (error instanceof NotificationUnavailableError) {
-          logger.warn(`[通知] 跳过 ${channelId}：${getErrorMessage(error)}`);
-          return "unavailable";
-        }
-        // 群 ID 失效、参数错误这类 4xx 重试也没用，直接把平台给的原因写进日志
-        if (isPermanentApiError(error)) {
-          logger.error(
-            `[通知] 推送「${label}」到 ${channelId} 失败（不可恢复，已放弃重试）：` +
-              getErrorMessage(error),
-          );
-          return "failed";
-        }
-        if (attempt >= NOTIFY_MAX_RETRIES) {
-          logger.error(
-            `[通知] 推送「${label}」到 ${channelId} 失败（已重试 ${NOTIFY_MAX_RETRIES} 次）：` +
-              getErrorMessage(error),
-          );
-          return "failed";
-        }
-        const delay = this.retryDelayFor(error, attempt);
-        logger.warn(
-          `[通知] 推送「${label}」失败（${attempt + 1}/${NOTIFY_MAX_RETRIES}），` +
-            `等待 ${Math.round(delay / 1000)}s 后重试：${getErrorMessage(error)}`,
-        );
-        await sleep(delay);
-      }
-    }
-
-    return "failed";
+  /** 工单关闭即视为源站与镜像站已同步：推进版本并清空工单状态 */
+  acknowledgeModuleTicket(ticketId?: number): Promise<number> {
+    return this.moduleWatch.acknowledge(ticketId);
   }
 
-  /**
-   * 主动消息配额：每频道每分钟最多 `notifyPerMinute` 条。
-   * 超出时等到窗口滑动出空位，避免平台 429 / 风控。
-   */
-  private async waitForNotificationSlot(channelId: string): Promise<void> {
-    const delay = this.notifyLimiter.delayFor(channelId);
-    if (delay > 0) {
-      logger.info(
-        `[通知] ${channelId} 已达 ${this.notifyPerMinute} 条/分钟上限，等待 ${Math.ceil(delay / 1000)}s`,
-      );
-      await sleep(delay);
-    }
-    // 重试同样占用配额，所以在这里（真正发出前）记录
-    this.notifyLimiter.record(channelId);
+  /** 手动触发一次模块全量检测，返回发现的变化条数 */
+  scanModules(): Promise<number> {
+    return this.moduleWatch.detectFull();
   }
 
-  // ------------------------------------------------------------ 日限额
-
-  /** 本地日期键（YYYY-MM-DD），跨天即视为新配额 */
-  private todayKey(now = new Date()): string {
-    const pad = (n: number) => String(n).padStart(2, "0");
-    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-  }
-
-  /** 当日已发条数；跨天自动清零 */
-  private dailyUsed(channelId: string): number {
-    const day = this.todayKey();
-    const usage = this.notifyDailyUsage.get(channelId);
-    if (!usage || usage.day !== day) {
-      this.notifyDailyUsage.set(channelId, { day, count: 0 });
-      return 0;
-    }
-    return usage.count;
-  }
-
-  private recordDailySend(channelId: string): void {
-    const used = this.dailyUsed(channelId);
-    this.notifyDailyUsage.set(channelId, {
-      day: this.todayKey(),
-      count: used + 1,
-    });
-    this.recordMonthlySend(channelId);
-  }
-
-  /** 日限额熔断：超出后当天不再向该频道发送，并告警（每个频道只警告一次） */
-  private checkDailyQuota(channelId: string): boolean {
-    const used = this.dailyUsed(channelId);
-    if (used < this.notifyDailyLimit) return true;
-
-    if (used === this.notifyDailyLimit) {
-      logger.error(
-        `[通知] ${channelId} 今日已推送 ${used} 条，达到上限 ${this.notifyDailyLimit} 条，` +
-          `暂停发送至次日 0 点（详情请到控制台查看）`,
-      );
-      // 记一条超额标记，避免同一天反复刷日志
-      this.notifyDailyUsage.set(channelId, {
-        day: this.todayKey(),
-        count: used + 1,
-      });
-    }
-    return false;
-  }
-
-  /** 本地月份键（YYYY-MM），跨月即视为新额度 */
-  private monthKey(now = new Date()): string {
-    const pad = (n: number) => String(n).padStart(2, "0");
-    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}`;
-  }
-
-  /** 当月已发条数；跨月自动清零。`notifyMonthlyLimit = 0` 表示不限制 */
-  private monthlyUsed(channelId: string): number {
-    const month = this.monthKey();
-    const usage = this.notifyMonthlyUsage.get(channelId);
-    if (!usage || usage.month !== month) {
-      this.notifyMonthlyUsage.set(channelId, { month, count: 0 });
-      return 0;
-    }
-    return usage.count;
-  }
-
-  private recordMonthlySend(channelId: string): void {
-    if (this.notifyMonthlyLimit <= 0) return;
-    const used = this.monthlyUsed(channelId);
-    this.notifyMonthlyUsage.set(channelId, {
-      month: this.monthKey(),
-      count: used + 1,
-    });
-  }
-
-  /**
-   * 主动消息月额度：管理员隔几小时回复工单，早已超出被动回复的有效期，
-   * 平台按「主动消息」计月度额度。用尽后不再发，避免撞平台拒绝。
-   */
-  private checkMonthlyQuota(channelId: string): boolean {
-    if (this.notifyMonthlyLimit <= 0) return true;
-    const used = this.monthlyUsed(channelId);
-    if (used < this.notifyMonthlyLimit) return true;
-
-    if (used === this.notifyMonthlyLimit) {
-      logger.error(
-        `[通知] ${channelId} 本月主动消息已达上限 ${this.notifyMonthlyLimit} 条，` +
-          `暂停发送至下月（可调高 notifyMonthlyLimit）`,
-      );
-      this.notifyMonthlyUsage.set(channelId, {
-        month: this.monthKey(),
-        count: used + 1,
-      });
-    }
-    return false;
-  }
-
-  /**
-   * 平台限流错误退避：429 / 频率类错误 15s → 45s 指数退避，
-   * 其他网络抖动 5s 后重试。
-   */
-  private retryDelayFor(error: unknown, attempt = 0): number {
-    const message = getErrorMessage(error);
-    if (/429|22009|11244|频率|rate limit|too many/i.test(message)) {
-      const index = Math.min(attempt, NOTIFY_RATE_LIMIT_BACKOFF.length - 1);
-      return NOTIFY_RATE_LIMIT_BACKOFF[index];
-    }
-    return NOTIFY_RETRY_DELAY_MS;
-  }
-
-  /** 生成 GitHub 风格的单条页面变动卡片 */
-  async buildGitHubStyleMessage(changeItem: ChangeItem): Promise<string> {
-    const isNew =
-      changeItem.type === "new" ||
-      !changeItem.parentid ||
-      changeItem.parentid === "0";
-
-    let diffText: string;
-    if (changeItem.type === "log") {
-      diffText = `🗒️ 日志事件：${changeItem.comment || "无摘要"}`;
-    } else if (isNew) {
-      const preview = await this.wiki.getPagePreview(
-        changeItem.title,
-        NEW_PAGE_PREVIEW_LENGTH,
-      );
-      diffText = `🆕 这是一个新建页面。摘要：${preview || "（暂无内容）"}...`;
-    } else {
-      const diff = await this.wiki.getPageDiff(
-        changeItem.parentid,
-        changeItem.revid,
-      );
-      diffText = diff || "（源站未返回可显示的差异，请点击下方按钮查看）";
-    }
-
-    return formatPageChangeCard({
-      title: changeItem.title,
-      user: changeItem.user || "未知",
-      time: formatWikiTime(changeItem.timestamp),
-      sizeDiff: changeItem.sizeDiff,
-      comment: changeItem.comment,
-      diffText,
-    });
-  }
 
   // ------------------------------------------------------------ 结果上报
 
@@ -3002,6 +2296,43 @@ export class SyncService {
   }
 }
 
+
+/**
+ * 把一条 recentchanges 记录转成模块候选。
+ *
+ * 只关心「正文编辑」和「删除」：移动会表现为「旧标题删除 + 新标题重新出现」，
+ * 由全量兜底补齐，不在增量里做半套改名映射。
+ */
+function collectModuleCandidate(
+  map: Map<string, ModuleCandidate>,
+  item: RecentChangeItem,
+): void {
+  const title = item.title?.trim();
+  if (!title) return;
+  const snapshotId = DatabaseService.snapshotIdOf("module", title);
+
+  if (item.type === "log") {
+    const logtype = (item.logtype ?? "").toLowerCase();
+    const action = (item.logaction ?? "").toLowerCase();
+    if (logtype === "delete" || action === "delete") {
+      map.set(snapshotId, {
+        revid: "",
+        deleted: true,
+        user: item.user,
+        comment: item.comment,
+        timestamp: item.timestamp,
+      });
+    }
+    return;
+  }
+
+  map.set(snapshotId, {
+    revid: String(item.revid ?? ""),
+    user: item.user,
+    comment: item.comment,
+    timestamp: item.timestamp,
+  });
+}
 
 function toChangeRecord(
   item: RecentChangeItem,

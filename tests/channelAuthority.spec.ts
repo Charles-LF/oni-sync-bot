@@ -71,7 +71,7 @@ function createHarness(options: HarnessOptions = {}) {
     },
   };
 
-  new ChannelAuthorityPlugin(ctx, {} as any);
+  new ChannelAuthorityPlugin(ctx);
 
   return {
     ctx,

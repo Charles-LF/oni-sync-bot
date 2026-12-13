@@ -41,7 +41,7 @@
 <script lang="ts" setup>
 import { computed, ref, watch } from "vue";
 import { Close } from "@element-plus/icons-vue";
-import { call } from "../rpc";
+import { call } from "../../shared/rpc";
 import { formatISO, formatSize, sizeClass } from "../format";
 import type { ChangeDetail, ChangeItem, DiffLine } from "../types";
 

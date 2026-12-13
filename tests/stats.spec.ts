@@ -211,7 +211,7 @@ describe("工单回复直发队列", () => {
     });
     assert.equal(queued, true);
 
-    await (service as any).notificationDrain;
+    await (service as any).notifications.notificationDrain;
     assert.equal(sent.length, 1);
     const text: string = sent[0].payload.text;
     assert.ok(text.startsWith('<qqbot-at-user id="10001" />'), "必须用官方 at 标签才会提醒到人");
@@ -245,7 +245,7 @@ describe("工单回复直发队列", () => {
       closedAt: Date.now(),
     });
     assert.equal(queued, true);
-    await (service as any).notificationDrain;
+    await (service as any).notifications.notificationDrain;
 
     assert.equal(sent.length, 1);
     assert.equal(sent[0].channelId, "group:abc");
@@ -271,7 +271,7 @@ describe("工单回复直发队列", () => {
       closedAt: Date.now(),
     });
     assert.equal(queued, true);
-    await (service as any).notificationDrain;
+    await (service as any).notifications.notificationDrain;
 
     assert.equal(sent.length, 1);
     assert.ok(sent[0].payload.text.startsWith("**🔒"), "没有提交者时卡片直接从标题开始");
@@ -310,7 +310,7 @@ describe("工单回复直发队列", () => {
       label: "工单 #1 回复",
     };
     assert.equal(service.enqueueDirectMessage(message), true);
-    await (service as any).notificationDrain;
+    await (service as any).notifications.notificationDrain;
 
     assert.equal(
       service.enqueueDirectMessage({ ...message, label: "工单 #2 回复" }),
@@ -320,7 +320,7 @@ describe("工单回复直发队列", () => {
     assert.equal(sent.length, 1);
 
     // 跨月后额度自动恢复
-    const usage = (service as any).notifyMonthlyUsage as Map<string, any>;
+    const usage = (service as any).notifications.notifyMonthlyUsage as Map<string, any>;
     for (const [key, value] of usage) usage.set(key, { ...value, month: "2000-01" });
     assert.equal(service.enqueueDirectMessage(message), true);
   });

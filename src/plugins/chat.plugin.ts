@@ -246,10 +246,7 @@ export class ChatPlugin {
   private readonly renderer: MessageRenderer;
   private pageCache?: { at: number; task: Promise<WikiPages[]> };
 
-  constructor(
-    private readonly ctx: Context,
-    private readonly config: Config,
-  ) {
+  constructor(ctx: Context, config: Config) {
     this.renderer = new MessageRenderer(ctx, config.domain);
     this.registerCommands(ctx);
   }

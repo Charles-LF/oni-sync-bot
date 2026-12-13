@@ -416,7 +416,9 @@ export class SyncPlugin {
           "command",
         );
         const hint =
-          normalized === "module" ? "（模块不自动同步，请在控制台逐条手动同步）" : "";
+          normalized === "module"
+            ? "（只检测源站变更并生成工单，不会自动写镜像站）"
+            : "";
         return result.ok
           ? `✅ ${result.message}${hint}，详见控制台「同步运维」`
           : `⚠️ ${result.message}`;
@@ -489,13 +491,13 @@ export class SyncPlugin {
       });
 
     ctx
-      .command("sync.allmodules", "手动比对模块差异（模块不自动同步）", {
+      .command("sync.allmodules", "检测模块变更并生成工单（不自动写镜像站）", {
         authority: 2,
       })
       .action(async () => {
         const result = await ctx.oniSync.startReconcile("module", "command");
         return result.ok
-          ? `✅ ${result.message}（模块不自动同步，请在控制台「待同步」逐条手动同步）`
+          ? `✅ ${result.message}（需要手动执行 sync.module 逐个同步）`
           : `⚠️ ${result.message}`;
       });
 

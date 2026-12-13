@@ -95,7 +95,7 @@
 <script lang="ts" setup>
 import { computed, ref, watch } from "vue";
 import { Close, Refresh, Search } from "@element-plus/icons-vue";
-import { call } from "../rpc";
+import { call } from "../../shared/rpc";
 import { typeLabel } from "../format";
 import type { IgnoreRuleView } from "../types";
 

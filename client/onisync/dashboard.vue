@@ -218,7 +218,7 @@ import ChangeDiffDrawer from "./components/ChangeDiffDrawer.vue";
 import IgnoreDrawer from "./components/IgnoreDrawer.vue";
 import SnapshotDrawer from "./components/SnapshotDrawer.vue";
 import TaskDetailDrawer from "./components/TaskDetailDrawer.vue";
-import { call } from "./rpc";
+import { call } from "../shared/rpc";
 import {
   formatISO,
   formatSize,

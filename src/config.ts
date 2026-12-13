@@ -116,7 +116,7 @@ export interface FeedbackConfig {
   feedbackDailyReportCron?: string;
   /** 每日工单提醒最多列出多少条待处理工单 */
   feedbackDailyReportLimit?: number;
-  /** 关闭工单所需的最小权限等级（Koishi authority，默认 3） */
+  /** 关闭工单所需的最小权限等级（Koishi authority，默认 2） */
   feedbackCloseAuthority?: number;
 }
 
@@ -150,10 +150,10 @@ export const FeedbackConfig: Schema<FeedbackConfig> = Schema.object({
     .max(100),
   feedbackCloseAuthority: Schema.natural()
     .description(
-      "关闭工单所需的最小权限等级（Koishi authority，默认 3 = 管理员）。" +
+      "关闭工单所需的最小权限等级（Koishi authority，默认 2 = 管理员）。" +
         "回复与补充讨论不受此限制，只有关单需要",
     )
-    .default(3)
+    .default(2)
     .min(1)
     .max(4),
 });

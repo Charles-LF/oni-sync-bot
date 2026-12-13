@@ -91,7 +91,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { Close } from "@element-plus/icons-vue";
 import { useContext } from "@koishijs/client";
-import { call } from "../rpc";
+import { call } from "../../shared/rpc";
 import { formatClock, formatTime, normalizeLogLine, runStateLabel } from "../format";
 import type {
   RunTab,

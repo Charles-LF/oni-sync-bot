@@ -660,15 +660,15 @@ describe("图片同步：旧版本清理", () => {
 describe("推送队列防溢出", () => {
   it("超过 100 条时丢弃最早的", () => {
     const service = createSync({} as any, {} as any);
-    (service as any).notificationQueue = Array.from({ length: 100 }, (_, index) => ({
+    (service as any).notifications.notificationQueue = Array.from({ length: 100 }, (_, index) => ({
       id: String(index),
     }));
-    (service as any).notificationQueue.push(
+    (service as any).notifications.notificationQueue.push(
       ...Array.from({ length: 5 }, (_, index) => ({ id: `new-${index}` })),
     );
 
-    const dropped = (service as any).trimNotificationQueue();
-    const queue = (service as any).notificationQueue;
+    const dropped = (service as any).notifications.trimNotificationQueue();
+    const queue = (service as any).notifications.notificationQueue;
 
     assert.equal(dropped, 5);
     assert.equal(queue.length, 100);
@@ -705,7 +705,7 @@ describe("recentchanges 游标翻页", () => {
       },
     };
 
-    const wiki = new WikiService({} as any, {
+    const wiki = new WikiService({
       main_site: "example.test",
       bwiki_site: "bwiki.test",
       ggUsername: "u",

@@ -5,6 +5,7 @@ import type {
   FeedbackRow,
 } from "../services/DatabaseService";
 import type { OutboundButton } from "../services/SyncService";
+import type { ModuleChange } from "../services/sync/module-watch";
 import { getErrorMessage, logger } from "../utils/tools";
 import { TtlCache } from "../utils/cache";
 import {
@@ -15,6 +16,7 @@ import {
   formatFeedbackReply,
   formatFeedbackTicket,
   formatFeedbackThread,
+  formatModuleChangeTicket,
   normalizeChannelId,
 } from "../utils/format";
 
@@ -45,6 +47,10 @@ function cardElements(text: string, buttons: OutboundButton[] = []): h[] {
   }
   return elements;
 }
+
+/** 模块变更工单的系统提交者（不用真实用户，避免占用冷却与权限判断） */
+const MODULE_SYSTEM_USER = "system:module-sync";
+const MODULE_SYSTEM_NAME = "模块同步检测";
 
 /**
  * 取一个能让人看懂的名字：优先 QQ 群名片，其次通用用户名。
@@ -83,6 +89,92 @@ export class FeedbackPlugin {
   ) {
     this.registerCommands(ctx);
     this.registerDailyReport(ctx);
+    this.setupModuleReporting(ctx);
+  }
+
+  /**
+   * 模块变更：由 `ModuleWatch` 检测出来，这里负责建工单 / 追加评论 / 推送。
+   *
+   * 放插件层而不是服务层，是因为「创建工单 + 通知管理员」属于反馈业务，
+   * 同步服务只关心版本差异。
+   */
+  private setupModuleReporting(ctx: Context): void {
+    ctx.oniSync.setModuleChangeReporter((changes) =>
+      this.reportModuleChanges(changes),
+    );
+  }
+
+  /**
+   * 把模块变更写进工单并提醒管理员。
+   *
+   * 去重规则：同一时刻只保留一张未关闭的模块工单；已列过的模块（标题 + 版本）
+   * 不再重复提醒，只有新出现的变更才追加一条系统评论。
+   */
+  private async reportModuleChanges(changes: ModuleChange[]): Promise<void> {
+    const ctx = this.ctx;
+    const channels = this.adminChannels();
+    if (!channels.length) {
+      logger.warn("[模块检测] 未配置管理员群，变更只入库、不生成工单");
+      return;
+    }
+
+    const state = ctx.oniSync.moduleTicketState();
+    const existing = state.ticketId
+      ? await ctx.oniDb.getFeedback(state.ticketId)
+      : undefined;
+    // 上一张工单已关闭（或被清理）：重新开始计数，否则旧记录会压住新变更
+    const openTicketId =
+      existing && existing.status !== "closed" ? state.ticketId : undefined;
+    let reported = openTicketId ? { ...state.reported } : {};
+
+    const fresh = changes.filter(
+      (change) => reported[change.title] !== change.version,
+    );
+    if (fresh.length === 0) return;
+
+    const text = formatModuleChangeTicket({ changes: fresh });
+    const platform = this.config.notifyBotPlatform || "qq";
+    let ticketId = openTicketId;
+
+    if (openTicketId) {
+      // 同一张工单只追加新变更，避免每小时刷一张新工单
+      await ctx.oniDb.addFeedbackComment(openTicketId, {
+        userId: MODULE_SYSTEM_USER,
+        userName: MODULE_SYSTEM_NAME,
+        role: "system",
+        content: text,
+      });
+    } else {
+      const row = await ctx.oniDb.createFeedback({
+        userId: MODULE_SYSTEM_USER,
+        userName: MODULE_SYSTEM_NAME,
+        channelId: channels[0],
+        platform,
+        content: text,
+      });
+      ticketId = row.id;
+      reported = {};
+      ctx.oniSync.enqueueDirectMessage({
+        channelId: channels[0],
+        text:
+          `🤖 模块同步检测：源站有 ${fresh.length} 个模块需要处理，已生成工单 #${row.id}`,
+        buttons: [
+          {
+            label: "🔍 查看工单",
+            type: "input",
+            text: `/反馈详情 ${row.id}`,
+            primary: true,
+          },
+        ],
+        label: `模块变更 #${row.id}`,
+      });
+    }
+
+    for (const change of changes) reported[change.title] = change.version;
+    await ctx.oniSync.saveModuleTicketState({ ticketId, reported });
+    logger.info(
+      `[模块检测] 记录 ${fresh.length} 个模块变更（工单 #${ticketId}）`,
+    );
   }
 
   /** 关单所需的最小权限（可配置，默认 2） */
@@ -482,6 +574,14 @@ export class FeedbackPlugin {
             closedBy,
             reason,
           );
+          // 关单 = 管理员确认源站与镜像站已同步：模块工单要推进已确认版本
+          try {
+            await ctx.oniSync.acknowledgeModuleTicket(feedbackId);
+          } catch (error) {
+            logger.warn(
+              `[反馈] 关单后推进模块版本失败：${getErrorMessage(error)}`,
+            );
+          }
           const queued = ctx.oniSync.pushFeedbackClosed(row);
           return [
             `🔒 工单 #${feedbackId} 已关闭${row.closeReason ? `：${row.closeReason}` : ""}`,

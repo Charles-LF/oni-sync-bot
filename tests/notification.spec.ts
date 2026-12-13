@@ -300,7 +300,7 @@ describe("大爆发降级与日限额", function () {
       sent[0].payload.actions.map((action: any) => action.label),
       ["同步记录"],
     );
-    assert.equal((service as any).notificationQueue.length, 0, "汇总后必须清空队列");
+    assert.equal((service as any).notifications.notificationQueue.length, 0, "汇总后必须清空队列");
   });
 
   it("队列不超过阈值时仍然逐条发送", async () => {
@@ -335,7 +335,7 @@ describe("大爆发降级与日限额", function () {
     assert.equal(sent.length, 2, "超出日限额后必须停止发送");
 
     // 把计数挪到昨天，等价于次日 0 点重置
-    const usage = (service as any).notifyDailyUsage as Map<string, any>;
+    const usage = (service as any).notifications.notifyDailyUsage as Map<string, any>;
     for (const [key, value] of usage) usage.set(key, { ...value, day: "2000-01-01" });
 
     await service.processNotificationQueue(many(1));
@@ -346,7 +346,8 @@ describe("大爆发降级与日限额", function () {
 describe("限流退避", () => {
   it("429 类错误按 15s → 45s 指数退避，其他错误 5s", () => {
     const service = new SyncService(ctx, { notifyGroupIds: [] } as any, {} as any, {} as any);
-    const delayFor = (service as any).retryDelayFor.bind(service);
+    const notifier = (service as any).notifications;
+    const delayFor = notifier.retryDelayFor.bind(notifier);
 
     assert.equal(delayFor(new Error("429 Too Many Requests"), 0), 15_000);
     assert.equal(delayFor(new Error("429 Too Many Requests"), 1), 45_000);

@@ -7,7 +7,7 @@ import { WikiService } from "../src/services/WikiService";
  * 整个图片对账会误判成「目标站缺图」→ 每天把全站图片重新入队。
  */
 function serviceWithTarget(response: unknown) {
-  const service = new WikiService({} as any, {} as any);
+  const service = new WikiService({} as any);
   (service as any).bwikibot = {
     async request() {
       return response;
@@ -23,7 +23,7 @@ describe("WikiService：图片上传与旧版本清理", () => {
   function targetService(rawRequest: (options: any) => Promise<any>) {
     const calls: any[] = [];
     const deletes: Array<{ title: string; reason: string; options: any }> = [];
-    const service = new WikiService({} as any, {} as any);
+    const service = new WikiService({} as any);
     (service as any).bwikibot = {
       async getCsrfToken() {
         return "token-1";

@@ -1,5 +1,4 @@
 import { Context, Session } from "koishi";
-import type { Config } from "../config";
 import { TtlCache } from "../utils/cache";
 import { getErrorMessage, logger } from "../utils/tools";
 
@@ -98,10 +97,7 @@ export class ChannelAuthorityPlugin {
 
   private readonly cache = new TtlCache<number>(CHANNEL_CACHE_TTL);
 
-  constructor(
-    private readonly ctx: Context,
-    private readonly config: Config,
-  ) {
+  constructor(private readonly ctx: Context) {
     this.extendChannelModel(ctx);
     this.registerMiddleware(ctx);
     this.registerCommands(ctx);

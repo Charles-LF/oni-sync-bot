@@ -112,12 +112,6 @@ export class IgnoreRuleSet {
     }
     return undefined;
   }
-
-  ofType(type: IgnoreType): IgnoreRule[] {
-    return this.compiled
-      .filter((item) => item.rule.type === type)
-      .map((item) => item.rule);
-  }
 }
 
 export interface IgnoreDecision {

@@ -19,8 +19,3 @@ export function formatClock(value?: number, fallback = ""): string {
   if (!value) return fallback;
   return Time.template("hh:mm:ss", new Date(value));
 }
-
-/** `2024-05-01` → `05-01`（图表横轴用） */
-export function formatDayTick(date: string): string {
-  return date.length >= 10 ? date.slice(5) : date;
-}

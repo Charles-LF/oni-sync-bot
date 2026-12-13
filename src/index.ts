@@ -27,14 +27,14 @@ declare module "koishi" {
 }
 
 /**
- * 极简组合根：创建三个服务 -> 挂到 ctx -> 加载三个插件。
+ * 极简组合根：创建三个服务 -> 挂到 ctx -> 加载各插件。
  *
  * 依赖顺序固定为：数据库 -> Wiki 客户端 -> 同步服务。
  * 插件只拿 ctx 上的服务，不自己 new 同步器。
  */
 export function apply(ctx: Context, config: Config) {
   const db = new DatabaseService(ctx);
-  const wiki = new WikiService(ctx, config);
+  const wiki = new WikiService(config);
   const sync = new SyncService(ctx, config, db, wiki);
 
   ctx.set("oniDb", db);
@@ -42,7 +42,7 @@ export function apply(ctx: Context, config: Config) {
   ctx.set("oniSync", sync);
 
   // 频道默认权限要在命令插件之前注册，保证中间件先于命令解析生效
-  ctx.plugin(ChannelAuthorityPlugin, config);
+  ctx.plugin(ChannelAuthorityPlugin);
   ctx.plugin(ChatPlugin, config);
   ctx.plugin(SyncPlugin, config);
   ctx.plugin(FeedbackPlugin, config);

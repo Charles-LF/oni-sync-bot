@@ -32,6 +32,7 @@ import type {
 } from "../services/DatabaseService";
 import { TtlCache } from "../utils/cache";
 import { formatFeedbackReply, siteUrl } from "../utils/format";
+import { getErrorMessage, logger } from "../utils/tools";
 
 /** 排行榜接口返回体：附带查询窗口，前端可直接展示「最近 N 天」 */
 export interface RankResult<T> {
@@ -290,7 +291,8 @@ export class ConsolePlugin {
     ctx.console.addListener("wiki/editor-rank", editorRank, { authority: 0 });
     ctx.console.addListener("get-editor-rank", editorRank, { authority: 0 });
 
-    // 工单：列表只读（0），回复要写库 + 回推群聊（4，和 QQ 命令一致）
+    // 工单：列表读取（0，控制台登录即可查看），写入（回复 / 关单）要求 4
+    // 注意 QQ 命令里的 feedback.reply 只要求 2，这里是更严格的控制台侧限制
     const feedbackList = (payload?: FeedbackListQuery) =>
       ctx.oniDb.listFeedbacks(payload ?? {});
     const replyFeedback = (payload: FeedbackReplyPayload) =>
@@ -367,6 +369,13 @@ export class ConsolePlugin {
       );
     } catch (error) {
       return { ok: false, message: (error as Error).message };
+    }
+
+    // 关单 = 管理员确认源站与镜像站已同步：模块工单要推进已确认版本
+    try {
+      await ctx.oniSync.acknowledgeModuleTicket(id);
+    } catch (error) {
+      logger.warn(`[反馈] 关单后推进模块版本失败：${getErrorMessage(error)}`);
     }
 
     const queued = ctx.oniSync.pushFeedbackClosed(entry);
