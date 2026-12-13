@@ -705,13 +705,26 @@ npm run build    # 产出 lib/（tsc + esbuild）与 dist/（控制台前端）
 
 ### 发布到 npm
 
-推一个 GitHub Release（发布状态）就会触发 `.github/workflows/publish.yml`：
-版本校验 → 安装依赖 → 跑测试 → 构建 → `npm publish`。
+**改完 `package.json` 的版本号直接 push 到 master 就会自动发布**，不需要建 Release：
 
-发布前会做两道校验，不通过直接失败：
+```
+push 到 master
+  └─ 读取 package.json.version
+      ├─ npm 上已存在该版本 → 跳过（普通提交不会触发发布）
+      └─ 未发布 → 跑测试 / 构建 → npm publish → 自动打 tag 并创建 Release
+```
 
-- **tag 与 `package.json` 版本必须一致**（tag 可带 `v` 前缀，如 `v0.31.2` 对应 `0.31.2`）
+commit message 只影响 Release notes 的可读性，不参与版本判断；版本号以 `package.json`
+为唯一事实源。版本号没升就想发版是不会发生的——这正是防止误发版的保护。
+
+也可以手动触发：Actions → **Publish to npm** → Run workflow；
+或走「新建 GitHub Release」，此时会额外校验 tag 与 `package.json` 版本一致。
+
+发布前会做这些校验，不通过直接失败：
+
+- Release 触发时：**tag 与 `package.json` 版本必须一致**（tag 可带 `v` 前缀）
 - **该版本在 npm 上必须还不存在**，避免重复发布
+- 版本未发布但同名 tag 已存在：跳过并提示手动重跑（避免重复建 tag）
 
 发布使用 **npm Trusted Publishing（OIDC）**，不需要保存任何 npm token。
 一次性配置（二选一）：
@@ -728,7 +741,6 @@ npm run build    # 产出 lib/（tsc + esbuild）与 dist/（控制台前端）
 - 配置完成后建议两天内先发一次，否则 npm 侧配置可能过期需重新确认
 - `npm publish` 会自动附带 provenance
 
-也可以手动触发：Actions → **Publish to npm** → Run workflow。
 `prepublishOnly` 会再执行一次构建，避免本地手动 `npm publish` 时漏掉产物。
 
 > 旧的 `NPM_TOKEN`（Granular / Automation token）方式仍可用，但 workflow 已不读取它；

@@ -3,17 +3,70 @@ name: Publish to npm
 on:
   release:
     types: [published]
+  # 版本号变化后推送到 master 即自动发布（同一 workflow 文件，兼容 npm Trusted Publisher 绑定）
+  push:
+    branches: [master]
   workflow_dispatch:
 
 permissions:
-  contents: read
+  # push 触发时需要创建 tag / Release
+  contents: write
   # Trusted Publishing（OIDC）必需：GitHub 据此签发短期身份令牌，无需 npm token
   id-token: write
 
 jobs:
+  # 决定这次要不要发布：Release 触发 → 发；push 触发 → 仅当 package.json 版本还没上 npm
+  check:
+    name: Check whether to publish
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.decide.outputs.publish }}
+      version: ${{ steps.decide.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Decide
+        id: decide
+        run: |
+          PKG_NAME="$(node -p "require('./package.json').name")"
+          VERSION="$(node -p "require('./package.json').version")"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "package=$PKG_NAME version=$VERSION event=$GITHUB_EVENT_NAME"
+
+          # Release 触发：走完整校验后发布
+          if [ "$GITHUB_EVENT_NAME" = "release" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # push / 手动触发：版本已在 npm 上就跳过
+          if npm view "$PKG_NAME@$VERSION" version >/dev/null 2>&1; then
+            echo "::notice::$PKG_NAME@$VERSION 已经发布过，本次不发布"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 版本没发布但 tag 已存在：多半是上次发布失败，避免重复建 tag
+          if git ls-remote --tags --refs origin "refs/tags/v$VERSION" | grep -q .; then
+            echo "::warning::v$VERSION 尚未发布，但 tag 已存在；请到 Actions 手动重跑 Publish to npm"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
   publish:
     name: Build & publish
+    needs: check
+    if: needs.check.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
 
@@ -64,3 +117,27 @@ jobs:
       # 不传 NODE_AUTH_TOKEN：走 OIDC 换取短期凭证，并自动附带 provenance
       - name: Publish
         run: npm publish --access public
+
+  # push 触发时补建 tag 与 Release（发布成功后）；Release 触发时不需要
+  tag-release:
+    name: Tag & create release
+    needs: [check, publish]
+    if: needs.check.outputs.publish == 'true' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${{ needs.check.outputs.version }}"
+          TAG="v$VERSION"
+          echo "创建 $TAG -> $GITHUB_SHA"
+          gh release create "$TAG" \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --generate-notes \
+            --latest
