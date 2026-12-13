@@ -1,17 +1,16 @@
 import { Context, Session } from "koishi";
 import type { Config } from "../config";
-import type {
-  FeedbackCommentRow,
-  FeedbackRow,
-} from "../services/DatabaseService";
+import type { FeedbackRow } from "../services/DatabaseService";
 import type { OutboundButton } from "../services/SyncService";
-import type {
-  WatchedChange,
-  WatchKind,
-} from "../services/sync/namespace-watch";
 import { getErrorMessage, logger } from "../utils/tools";
 import { TtlCache } from "../utils/cache";
 import { cardElements } from "./shared/card";
+import {
+  notifyAdmins,
+  notifyComment,
+  pushDailyReport,
+  reportWatchedChanges,
+} from "./feedback/notify";
 import {
   askOnce,
   parsePositiveInt as parseTicketId,
@@ -19,14 +18,9 @@ import {
 } from "./shared/usage";
 import {
   formatFeedbackAccepted,
-  formatFeedbackComment,
-  formatFeedbackDailyReport,
   formatFeedbackListCard,
   formatFeedbackReply,
-  formatFeedbackTicket,
   formatFeedbackThread,
-  formatWatchedChangeTicket,
-  normalizeChannelId,
 } from "../utils/format";
 
 /**
@@ -78,7 +72,7 @@ export class FeedbackPlugin {
   private setupWatchedReporting(ctx: Context): void {
     for (const kind of ["module", "template"] as const) {
       ctx.oniSync.setWatchedChangeReporter(kind, (changes) =>
-        this.reportWatchedChanges(kind, changes),
+        reportWatchedChanges(ctx, this.config, kind, changes),
       );
     }
   }
@@ -89,77 +83,6 @@ export class FeedbackPlugin {
    * 去重规则：同一时刻只保留一张未关闭的工单；已列过的条目（标题 + 版本）
    * 不再重复提醒，只有新出现的变更才追加一条系统评论。
    */
-  private async reportWatchedChanges(
-    kind: WatchKind,
-    changes: WatchedChange[],
-  ): Promise<void> {
-    const ctx = this.ctx;
-    const label = kind === "template" ? "模板" : "模块";
-    const systemUser = `system:${kind}-sync`;
-    const systemName = `${label}同步检测`;
-    const channels = this.adminChannels();
-    if (!channels.length) {
-      logger.warn(`[${label}检测] 未配置管理员群，变更只入库、不生成工单`);
-      return;
-    }
-
-    const state = ctx.oniSync.watchedTicketState(kind);
-    const existing = state.ticketId
-      ? await ctx.oniDb.getFeedback(state.ticketId)
-      : undefined;
-    // 上一张工单已关闭（或被清理）：重新开始计数，否则旧记录会压住新变更
-    const openTicketId =
-      existing && existing.status !== "closed" ? state.ticketId : undefined;
-    let reported = openTicketId ? { ...state.reported } : {};
-
-    const fresh = changes.filter(
-      (change) => reported[change.title] !== change.version,
-    );
-    if (fresh.length === 0) return;
-
-    const text = formatWatchedChangeTicket({ label, changes: fresh });
-    const platform = this.config.notifyBotPlatform || "qq";
-    let ticketId = openTicketId;
-
-    if (openTicketId) {
-      // 同一张工单只追加新变更，避免每小时刷一张新工单
-      await ctx.oniDb.addFeedbackComment(openTicketId, {
-        userId: systemUser,
-        userName: systemName,
-        role: "system",
-        content: text,
-      });
-    } else {
-      const row = await ctx.oniDb.createFeedback({
-        userId: systemUser,
-        userName: systemName,
-        channelId: channels[0],
-        platform,
-        content: text,
-      });
-      ticketId = row.id;
-      reported = {};
-      ctx.oniSync.enqueueDirectMessage({
-        channelId: channels[0],
-        text: `🤖 ${label}同步检测：源站有 ${fresh.length} 个${label}需要处理，已生成工单 #${row.id}`,
-        buttons: [
-          {
-            label: "🔍 查看工单",
-            type: "input",
-            text: `/反馈详情 ${row.id}`,
-            primary: true,
-          },
-        ],
-        label: `${label}变更 #${row.id}`,
-      });
-    }
-
-    for (const change of changes) reported[change.title] = change.version;
-    await ctx.oniSync.saveWatchedTicketState(kind, { ticketId, reported });
-    logger.info(
-      `[${label}检测] 记录 ${fresh.length} 个${label}变更（工单 #${ticketId}）`,
-    );
-  }
 
   /** 关单所需的最小权限（可配置，默认 2） */
   private get closeAuthority(): number {
@@ -252,7 +175,7 @@ export class FeedbackPlugin {
       }
       scheduled(
         expression,
-        () => this.pushDailyReport(target),
+        () => pushDailyReport(target, this.config),
         "每日工单提醒（待处理工单汇总）",
       );
     };
@@ -268,80 +191,8 @@ export class FeedbackPlugin {
     }
   }
 
-  private async pushDailyReport(ctx: Context): Promise<void> {
-    const channels = this.adminChannels();
-    if (!channels.length) {
-      logger.debug("[反馈] 未配置提醒群，跳过每日工单提醒");
-      return;
-    }
-
-    const limit = Math.max(1, this.config.feedbackDailyReportLimit ?? 20);
-    let digest: Awaited<ReturnType<typeof ctx.oniDb.feedbackDigest>>;
-    try {
-      digest = await ctx.oniDb.feedbackDigest(
-        Date.now() - 24 * 3600_000,
-        limit,
-      );
-    } catch (error) {
-      logger.error(`[反馈] 每日工单提醒读取失败：${getErrorMessage(error)}`);
-      return;
-    }
-
-    const text = formatFeedbackDailyReport({
-      platform: this.config.notifyBotPlatform || "qq",
-      openTotal: digest.openTotal,
-      pendingTotal: digest.pendingTotal,
-      recentTotal: digest.recentTotal,
-      items: digest.entries,
-    });
-
-    let queued = 0;
-    for (const channelId of channels) {
-      if (
-        ctx.oniSync.enqueueDirectMessage({
-          channelId,
-          text,
-          buttons:
-            this.config.notifyBotPlatform === "qq"
-              ? [
-                  {
-                    label: "📋 反馈列表",
-                    type: "input",
-                    text: "/反馈列表",
-                    primary: true,
-                  },
-                ]
-              : undefined,
-          label: "每日工单提醒",
-        })
-      ) {
-        queued += 1;
-      }
-    }
-
-    if (queued) {
-      logger.info(
-        `[反馈] 每日提醒已入队 ${queued} 个群（未关闭 ${digest.openTotal} 条）`,
-      );
-    } else {
-      logger.warn(
-        `[反馈] 每日提醒未入队（推送 bot 未就绪或额度用尽），未关闭 ${digest.openTotal} 条`,
-      );
-    }
-  }
 
   /** 管理员群：`feedbackNotifyGroupIds` 优先，留空沿用 `notifyGroupIds` */
-  private adminChannels(): string[] {
-    const configured = (this.config.feedbackNotifyGroupIds ?? [])
-      .map((id) => String(id ?? "").trim())
-      .filter(Boolean);
-    const targets = configured.length
-      ? configured
-      : (this.config.notifyGroupIds ?? [])
-          .map((id) => String(id ?? "").trim())
-          .filter(Boolean);
-    return [...new Set(targets.map(normalizeChannelId))].filter(Boolean);
-  }
 
   private registerCommands(ctx: Context): void {
     ctx
@@ -403,7 +254,7 @@ export class FeedbackPlugin {
           logger.info(
             `[反馈] #${row.id} 来自 ${row.userName || row.userId || "未知"} @ ${row.channelId}`,
           );
-          this.notifyAdmins(ctx, row);
+          notifyAdmins(ctx, this.config, row);
 
           // 回推走的是主动消息：本群没开权限时，在被动回复里提前说明，
           // 并给出反馈页入口，避免用户以为被忽略了。
@@ -594,7 +445,7 @@ export class FeedbackPlugin {
               : `✅ 已回复工单 #${feedbackId}，但推送未发出（未配置推送 bot 或本月额度已用尽）`;
           }
 
-          this.notifyComment(ctx, row, comment);
+          notifyComment(ctx, this.config, row, comment);
           return `✅ 已补充工单 #${feedbackId}，管理员会收到提醒`;
         } catch (error) {
           return `❌ 补充失败：${getErrorMessage(error)}`;
@@ -797,118 +648,8 @@ export class FeedbackPlugin {
    * 走同步服务的安全队列（限流 / 日/月配额 / 退避统一兜底），
    * 提醒失败绝不影响用户侧提交结果。
    */
-  private notifyAdmins(ctx: Context, row: FeedbackRow): void {
-    try {
-      const channels = this.adminChannels();
-      if (!channels.length) {
-        logger.debug("[反馈] 未配置提醒群，跳过新工单提醒");
-        return;
-      }
-
-      const platform = this.config.notifyBotPlatform || "qq";
-      const text = formatFeedbackTicket({
-        id: row.id,
-        userName: row.userName,
-        platform,
-        content: row.content,
-        createdAt: row.createdAt,
-        mentions: (this.config.feedbackNotifyUserIds ?? []).map((id) =>
-          String(id ?? "").trim(),
-        ),
-      });
-
-      let queued = 0;
-      for (const channelId of channels) {
-        if (
-          ctx.oniSync.enqueueDirectMessage({
-            channelId,
-            text,
-            // QQ 下底部的「处理」提示换成两个按钮：点击即把命令填进输入框
-            buttons:
-              platform === "qq"
-                ? [
-                    {
-                      label: "💬 回复反馈",
-                      type: "input",
-                      text: `/回复反馈 ${row.id} `,
-                      primary: true,
-                    },
-                    {
-                      label: "📋 反馈列表",
-                      type: "input",
-                      text: "/反馈列表",
-                    },
-                  ]
-                : undefined,
-            label: `新工单 #${row.id}`,
-          })
-        ) {
-          queued += 1;
-        }
-      }
-      if (queued) {
-        logger.info(
-          `[反馈] #${row.id} 已提醒 ${queued} 个群：${channels.join(", ")}`,
-        );
-      } else {
-        logger.warn(
-          `[反馈] #${row.id} 提醒未入队（推送 bot 未就绪或额度用尽），可到控制台「反馈工单」查看`,
-        );
-      }
-    } catch (error) {
-      logger.error(`[反馈] 新工单提醒失败：${getErrorMessage(error)}`);
-    }
-  }
 
   /** 提交者补充内容 → 管理员群提醒（带「回复反馈 / 工单详情」按钮） */
-  private notifyComment(
-    ctx: Context,
-    row: FeedbackRow,
-    comment: FeedbackCommentRow,
-  ): void {
-    try {
-      const channels = this.adminChannels();
-      if (!channels.length) {
-        logger.debug("[反馈] 未配置提醒群，跳过补充内容提醒");
-        return;
-      }
-
-      const platform = this.config.notifyBotPlatform || "qq";
-      const text = formatFeedbackComment({
-        id: row.id,
-        platform,
-        userName: comment.userName,
-        content: comment.content,
-        createdAt: comment.createdAt,
-      });
-
-      for (const channelId of channels) {
-        ctx.oniSync.enqueueDirectMessage({
-          channelId,
-          text,
-          buttons:
-            platform === "qq"
-              ? [
-                  {
-                    label: "💬 回复反馈",
-                    type: "input",
-                    text: `/回复反馈 ${row.id} `,
-                    primary: true,
-                  },
-                  {
-                    label: "🔍 工单详情",
-                    type: "input",
-                    text: `/反馈详情 ${row.id}`,
-                  },
-                ]
-              : undefined,
-          label: `工单 #${row.id} 补充`,
-        });
-      }
-    } catch (error) {
-      logger.error(`[反馈] 补充内容提醒失败：${getErrorMessage(error)}`);
-    }
-  }
 
   /**
    * 写回复 + 回推。

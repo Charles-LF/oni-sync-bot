@@ -17,6 +17,11 @@
 
 ### Internal
 
+- `utils/format.ts` 按领域拆为 `utils/format/{common,page,feedback,watched}.ts`，
+  `format.ts` 仅做 re-export，既有 import 路径不变
+- `MessageRenderer` 从 `chat.plugin.ts` 移到 `chat/renderer.ts`（并 re-export 保持兼容）
+- 工单通知类方法从 `feedback.plugin.ts` 移到 `feedback/notify.ts`
+
 - 新增 `src/plugins/shared/`：`usage.ts`（命令提示与追问）、`card.ts`（QQ 卡片）、
   `cron-scheduler.ts`（内置 cron，从 `sync.plugin` 抽出）
 - `feedback.plugin.ts` 移除重复的提示 / 卡片代码，改为引用 shared

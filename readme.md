@@ -580,12 +580,20 @@ src/
 │   │   ├── card.ts             # QQ 卡片 + 底部按钮（qq:markdown + button-group）
 │   │   └── cron-scheduler.ts   # 内置 cron 调度器（不依赖 koishi-plugin-cron）
 │   ├── channel-authority.plugin.ts # 频道默认权限（中间件 + 管理命令）
-│   ├── chat.plugin.ts        # x / 查wiki、update.*、redirect、relogin、MessageRenderer
+│   ├── chat/
+│   │   └── renderer.ts       # MessageRenderer：QQ 卡片 / 键盘 / 分页渲染
+│   ├── chat.plugin.ts        # x / 查wiki、update.*、redirect、relogin
 │   ├── sync.plugin.ts        # sync.* 命令、忽略规则命令、通知发送器装配
+│   ├── feedback/
+│   │   └── notify.ts         # 新工单 / 补充 / 每日汇总 / 模块工单的推送
 │   ├── feedback.plugin.ts    # feedback 命令：提交 / 回复回推 / 列表 / 模块工单
 │   └── console.plugin.ts     # 控制台 DataService / RPC 事件 / 短链路由
 └── utils/                    # 纯函数工具
-    ├── format.ts             # 时间、字节数、diff 截断、GitHub 卡片、全量摘要
+    ├── format/               # 文案格式化（format.ts 为 barrel，import 路径不变）
+    │   ├── common.ts         # 时间 / 字节数 / diff 截断 / 站点链接
+    │   ├── page.ts           # 页面变动卡片 / 爆发汇总
+    │   ├── feedback.ts       # 工单相关全部文案
+    │   └── watched.ts        # 模块 / 模板工单文案
     ├── diff.ts               # compare 失败时的行级 diff 兜底（保证 + / - 行）
     ├── ignore.ts             # 忽略规则值对象、同步三态判定、内置默认规则
     ├── tools.ts              # 拼音、错误信息、图片标题规范化、文本清洗
