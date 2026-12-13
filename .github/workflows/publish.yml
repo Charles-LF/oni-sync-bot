@@ -1,10 +1,17 @@
 name: Publish to npm
 
-# 唯一触发方式：推送到 master 时检测 package.json 的 version。
-# 版本已经在 npm 上就跳过；版本是新的才发布，并在成功后补 tag / Release。
+# 触发方式：
+# - push 到 master：检测 package.json 的 version，版本是新的才发布
+# - 手动（Actions → Run workflow）：同样的检测逻辑，可选用 force 忽略 tag 检查
 on:
   push:
     branches: [master]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "忽略「同名 tag 已存在」的检查（仍不会重复发布 npm 上已有的版本）"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -29,12 +36,14 @@ jobs:
 
       - name: Decide
         id: decide
+        env:
+          FORCE: ${{ inputs.force }}
         run: |
           PKG_NAME="$(node -p "require('./package.json').name")"
           VERSION="$(node -p "require('./package.json').version")"
           TAG="v$VERSION"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "package=$PKG_NAME version=$VERSION tag=$TAG"
+          echo "package=$PKG_NAME version=$VERSION tag=$TAG force=${FORCE:-false}"
 
           if git ls-remote --tags --refs origin "refs/tags/$TAG" | grep -q .; then
             TAG_EXISTS=true
@@ -49,8 +58,8 @@ jobs:
             exit 0
           fi
 
-          if [ "$TAG_EXISTS" = "true" ]; then
-            echo "::warning::版本 $VERSION 尚未发布，但 tag $TAG 已存在；请升版本号后再推送"
+          if [ "$TAG_EXISTS" = "true" ] && [ "${FORCE:-false}" != "true" ]; then
+            echo "::warning::版本 $VERSION 尚未发布，但 tag $TAG 已存在；请升版本号后再推送，或用 force 手动运行"
             echo "publish=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
