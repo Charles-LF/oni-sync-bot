@@ -717,14 +717,13 @@ push 到 master
 commit message 只影响 Release notes 的可读性，不参与版本判断；版本号以 `package.json`
 为唯一事实源。版本号没升就想发版是不会发生的——这正是防止误发版的保护。
 
-也可以手动触发：Actions → **Publish to npm** → Run workflow；
-或走「新建 GitHub Release」，此时会额外校验 tag 与 `package.json` 版本一致。
+**唯一的发布方式就是这个，不存在 Release 或手动触发**：
+想补发时，升一个版本号再推即可；如果上次发布成功但建 tag 失败，下一次推送会自动补上。
 
 发布前会做这些校验，不通过直接失败：
 
-- Release 触发时：**tag 与 `package.json` 版本必须一致**（tag 可带 `v` 前缀）
 - **该版本在 npm 上必须还不存在**，避免重复发布
-- 版本未发布但同名 tag 已存在：跳过并提示手动重跑（避免重复建 tag）
+- **版本未发布但同名 tag 已存在**：跳过并提示升版本号（避免重复建 tag）
 
 发布使用 **npm Trusted Publishing（OIDC）**，不需要保存任何 npm token。
 一次性配置（二选一）：
