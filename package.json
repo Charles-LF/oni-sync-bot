@@ -38,13 +38,15 @@
   "devDependencies": {
     "@koishijs/client": "^5.30.11",
     "@types/mocha": "^10.0.10",
+    "@types/node": "^22.20.5",
     "@types/node-fetch": "^2.6.13",
     "esbuild": "^0.23.1",
     "mocha": "^12.0.3",
     "typescript": "^5.6.2",
     "yakumo": "^1.0.0",
     "yakumo-esbuild": "^1.0.0",
-    "yakumo-tsc": "^1.0.0"
+    "yakumo-tsc": "^1.0.0",
+    "yml-register": "^1.2.5"
   },
   "peerDependencies": {
     "@koishijs/plugin-console": "^5.30.11",
