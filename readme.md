@@ -706,7 +706,12 @@ npm run build    # 产出 lib/（tsc + esbuild）与 dist/（控制台前端）
 ### 发布到 npm
 
 推一个 GitHub Release（发布状态）就会触发 `.github/workflows/publish.yml`：
-安装依赖 → 跑测试 → 构建 → `npm publish`。
+版本校验 → 安装依赖 → 跑测试 → 构建 → `npm publish`。
+
+发布前会做两道校验，不通过直接失败：
+
+- **tag 与 `package.json` 版本必须一致**（tag 可带 `v` 前缀，如 `v0.31.2` 对应 `0.31.2`）
+- **该版本在 npm 上必须还不存在**，避免重复发布
 
 需要先在仓库 Settings → Secrets and variables → Actions 里添加：
 
