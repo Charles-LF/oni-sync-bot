@@ -165,6 +165,9 @@ yarn add koishi-plugin-oni-sync-bot
 ## 📚 命令列表
 
 > 命令名**不区分大小写**；下表中的「命令」是注册时的规范名称。
+>
+> 缺少参数时命令会**追问一次**（如只发「关闭工单」会先问工单号）；
+> 参数写错或追问超时则会给出「📖 用法」+ 参数含义 + 一句可直接复制的示例。
 
 ### 🔍 查询
 
@@ -572,10 +575,14 @@ src/
 │   ├── db/models.ts          # 表结构注册
 │   └── db/feedback.ts        # 反馈工单仓储（工单 + 讨论区）
 ├── plugins/                  # 交互插件层：接命令、调服务、发消息
+│   ├── shared/
+│   │   ├── usage.ts            # 命令提示：缺参追问、可复制用法、正整数解析
+│   │   ├── card.ts             # QQ 卡片 + 底部按钮（qq:markdown + button-group）
+│   │   └── cron-scheduler.ts   # 内置 cron 调度器（不依赖 koishi-plugin-cron）
 │   ├── channel-authority.plugin.ts # 频道默认权限（中间件 + 管理命令）
 │   ├── chat.plugin.ts        # x / 查wiki、update.*、redirect、relogin、MessageRenderer
-│   ├── sync.plugin.ts        # sync.* 命令、忽略规则命令、cron、通知发送器装配
-│   ├── feedback.plugin.ts    # feedback 命令：提交 / 回复回推 / 列表
+│   ├── sync.plugin.ts        # sync.* 命令、忽略规则命令、通知发送器装配
+│   ├── feedback.plugin.ts    # feedback 命令：提交 / 回复回推 / 列表 / 模块工单
 │   └── console.plugin.ts     # 控制台 DataService / RPC 事件 / 短链路由
 └── utils/                    # 纯函数工具
     ├── format.ts             # 时间、字节数、diff 截断、GitHub 卡片、全量摘要

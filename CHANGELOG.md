@@ -7,6 +7,22 @@
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+- **命令交互统一**：所有带参数的 QQ 命令在缺参 / 错参时给出「📖 用法 + 参数含义 +
+  可直接复制的示例」，缺参时先追问一次（覆盖 `sync.*`、`x`、`重定向`、频道权限、反馈系列）
+- 工单号支持 `22` / `#22` / `＃22` 等写法
+
+### Internal
+
+- 新增 `src/plugins/shared/`：`usage.ts`（命令提示与追问）、`card.ts`（QQ 卡片）、
+  `cron-scheduler.ts`（内置 cron，从 `sync.plugin` 抽出）
+- `feedback.plugin.ts` 移除重复的提示 / 卡片代码，改为引用 shared
+
+---
+
 ## [0.31.3] — 2026-12-14
 
 ### Changed

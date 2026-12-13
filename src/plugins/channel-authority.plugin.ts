@@ -1,5 +1,6 @@
 import { Context, Session } from "koishi";
 import { TtlCache } from "../utils/cache";
+import { askOnce, textOf, usageNotice } from "./shared/usage";
 import { getErrorMessage, logger } from "../utils/tools";
 
 /**
@@ -226,23 +227,36 @@ export class ChannelAuthorityPlugin {
 
     ctx
       .command(
-        `channel.authority.set <level:natural>`,
+        `channel.authority.set [level:string]`,
         `设置当前频道的默认权限（0-${MAX_CHANNEL_AUTHORITY}，0 = 关闭）`,
         { authority: 4 },
       )
       .alias("设置频道权限")
-      .action(async ({ session }, level) => {
-        if (!session || session.isDirect || !session.channelId) {
-          return "💬 私聊没有频道信息，无法设置频道默认权限。";
+      .action(async ({ session }, rawLevel) => {
+        let levelText = textOf(rawLevel);
+        if (!levelText) {
+          levelText = await askOnce(
+            session,
+            `请发送权限等级（0-${MAX_CHANNEL_AUTHORITY}，0 = 关闭）：`,
+          );
         }
 
-        const value = Number(level);
+        const value = Number(levelText);
         if (
+          !levelText ||
           !Number.isInteger(value) ||
           value < 0 ||
           value > MAX_CHANNEL_AUTHORITY
         ) {
-          return `❌ 权限等级必须是 0-${MAX_CHANNEL_AUTHORITY} 的整数。`;
+          return usageNotice(`设置频道权限 <0-${MAX_CHANNEL_AUTHORITY}>`, [
+            "0：关闭，不提升任何成员权限",
+            `1-${MAX_CHANNEL_AUTHORITY}：该频道内成员至少拥有此权限（不会降低更高权限）`,
+            "私聊没有频道信息，命令只在群里生效",
+          ], "设置频道权限 2");
+        }
+
+        if (!session || session.isDirect || !session.channelId) {
+          return "💬 私聊没有频道信息，无法设置频道默认权限。";
         }
 
         const database = this.database();

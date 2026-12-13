@@ -1,6 +1,7 @@
 import { Context, Session } from "koishi";
 import type { Config } from "../config";
 import { generatePinyinInfo, logger } from "../utils/tools";
+import { askOnce, textOf, usageNotice } from "./shared/usage";
 import { findFuzzyMatches, type MatchResult } from "../utils/matcher";
 import type { WikiPages } from "../services/DatabaseService";
 
@@ -253,10 +254,16 @@ export class ChatPlugin {
 
   private registerCommands(ctx: Context): void {
     ctx
-      .command("x <itemName:text>", "查询缺氧中文wiki，精准匹配+拼音模糊匹配")
+      .command("x [itemName:text]", "查询缺氧中文wiki，精准匹配+拼音模糊匹配")
       .alias("/查wiki")
       .action(async ({ session }, itemName = "") => {
-        const rawKey = itemName.trim();
+        let rawKey = itemName.trim();
+        if (!rawKey) {
+          rawKey = await askOnce(
+            session,
+            "请发送要查询的词条（例如 电解器，也支持 dianjieqi / djq）：",
+          );
+        }
         const queryKey = rawKey.toLowerCase();
 
         if (!rawKey) return this.renderer.usageMessage(session);
@@ -504,13 +511,32 @@ export class ChatPlugin {
       });
 
     ctx
-      .command("redirect <pageName> <targetPageName>", "添加原站点重定向", {
-        authority: 2,
-      })
+      .command(
+        "redirect [pageName:string] [targetPageName:string]",
+        "添加原站点重定向",
+        { authority: 2 },
+      )
       .alias("重定向")
-      .action(async ({ session }, pageName, targetPageName) => {
+      .action(async ({ session }, rawPage, rawTarget) => {
+        let pageName = textOf(rawPage);
+        let targetPageName = textOf(rawTarget);
+        if (!pageName) {
+          pageName = await askOnce(
+            session,
+            "请发送原页面名（要创建的重定向页，例如 电解器旧名）：",
+          );
+        }
+        if (!targetPageName) {
+          targetPageName = await askOnce(
+            session,
+            "请发送目标页面名（重定向到哪个页面，例如 电解器）：",
+          );
+        }
         if (!pageName || !targetPageName) {
-          return "❌ 参数错误！用法：redirect <原页面名> <目标页面名>";
+          return usageNotice("添加重定向 <原页面名> <目标页面名>", [
+            "原页面名：要创建的重定向页，例如 电解器旧名",
+            "目标页面名：重定向指向的页面，例如 电解器",
+          ], "重定向 电解器旧名 电解器");
         }
         try {
           await ctx.oniWiki.createPage(

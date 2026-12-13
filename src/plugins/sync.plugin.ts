@@ -5,147 +5,15 @@ import {
   type OutboundButton,
 } from "../services/SyncService";
 import { getErrorMessage, logger } from "../utils/tools";
-import { nextCronTime, parseCron, type CronSchedule } from "../utils/cron";
+import { askOnce, textOf, usageNotice } from "./shared/usage";
+import {
+  createCronScheduler,
+  type CronJobInfo,
+  type CronScheduler,
+  type CronTask,
+} from "./shared/cron-scheduler";
 
-/** 定时任务回调：抛错只记日志，不影响后续调度 */
-export type CronTask = () => unknown | Promise<unknown>;
-
-export interface CronJobInfo {
-  id: string;
-  name: string;
-  expression: string;
-  next?: Date;
-}
-
-export interface CronScheduler {
-  (expression: string, task: CronTask, name?: string): string;
-  cancel(id: string): void;
-  list(): CronJobInfo[];
-}
-
-declare module "koishi" {
-  interface Context {
-    /** 插件内置 cron 调度器（不依赖 koishi-plugin-cron） */
-    oniCron: CronScheduler;
-  }
-}
-
-const MAX_DELAY = 2 ** 31 - 1;
-
-interface JobState {
-  info: CronJobInfo;
-  schedule: CronSchedule;
-  task: CronTask;
-  timer?: () => void;
-  running: boolean;
-  cancelled: boolean;
-}
-
-/**
- * 用 `ctx.setTimeout` 排期的极简 cron。
- * 同一任务串行执行（上次未结束则本次跳过），异常只记日志。
- */
-function createCronScheduler(ctx: Context): CronScheduler {
-  const jobs = new Map<string, JobState>();
-  let seq = 0;
-
-  const scheduleNext = (id: string): void => {
-    const job = jobs.get(id);
-    if (!job || job.cancelled) return;
-
-    const next = nextCronTime(job.schedule, new Date());
-    if (!next) {
-      logger.warn(
-        `定时任务「${job.info.name}」的表达式 ${job.info.expression} 未来 4 年内不会触发，已停用`,
-      );
-      return;
-    }
-    job.info.next = next;
-
-    const delay = Math.max(0, next.getTime() - Date.now());
-    try {
-      job.timer = ctx.setTimeout(
-        () => {
-          if (delay > MAX_DELAY) {
-            scheduleNext(id);
-            return;
-          }
-          void fire(id);
-        },
-        Math.min(delay, MAX_DELAY),
-      );
-    } catch (error) {
-      // 上下文已失活（HMR / 插件卸载）
-      job.cancelled = true;
-      job.timer = undefined;
-      logger.debug(
-        `定时任务「${job.info.name}」停止排期：${getErrorMessage(error)}`,
-      );
-    }
-  };
-
-  const fire = async (id: string): Promise<void> => {
-    const job = jobs.get(id);
-    if (!job || job.cancelled) return;
-
-    job.timer = undefined;
-    if (job.running) {
-      logger.warn(`定时任务「${job.info.name}」上一次还没跑完，本次跳过`);
-    } else {
-      job.running = true;
-      try {
-        await job.task();
-      } catch (error) {
-        logger.error(
-          `定时任务「${job.info.name}」执行失败：${getErrorMessage(error)}`,
-        );
-      } finally {
-        job.running = false;
-      }
-    }
-    scheduleNext(id);
-  };
-
-  const register = ((
-    expression: string,
-    task: CronTask,
-    name?: string,
-  ): string => {
-    let schedule: CronSchedule;
-    try {
-      schedule = parseCron(expression);
-    } catch (error) {
-      logger.error(
-        `定时任务表达式无效「${expression}」：${getErrorMessage(error)}，已跳过`,
-      );
-      return "";
-    }
-
-    const id = `oni-cron-${++seq}`;
-    jobs.set(id, {
-      info: { id, name: name ?? expression, expression: schedule.expression },
-      schedule,
-      task,
-      running: false,
-      cancelled: false,
-    });
-    logger.debug(`已注册定时任务「${name ?? expression}」（${expression}）`);
-    scheduleNext(id);
-    return id;
-  }) as CronScheduler;
-
-  register.cancel = (id: string) => {
-    const job = jobs.get(id);
-    if (!job) return;
-    job.cancelled = true;
-    job.timer?.();
-    jobs.delete(id);
-  };
-
-  register.list = () => [...jobs.values()].map((job) => ({ ...job.info }));
-
-  return register;
-}
+export type { CronJobInfo, CronScheduler, CronTask };
 
 /**
  * 同步插件：`sync.*` 命令、定时任务、以及通知发送器的装配。
@@ -351,11 +219,24 @@ export class SyncPlugin {
     ctx
       // 命令名直接用 `sync`：Koishi 会为 `sync.page` 之类的名字自动建一个同名父命令，
       // 再给 `sync.page` 加 `sync` 别名就会撞车（duplicate command names: "sync"）。
-      .command("sync <pageTitle:text>", "强制同步指定页面（忽略快照）", {
+      .command("sync [pageTitle:text]", "强制同步指定页面（忽略快照）", {
         authority: 4,
       })
       .alias("sync.page")
-      .action(async (_argv, pageTitle) => {
+      .action(async ({ session }, rawTitle) => {
+        let pageTitle = textOf(rawTitle);
+        if (!pageTitle) {
+          pageTitle = await askOnce(
+            session,
+            "请发送要同步的页面标题（例如 电解器）：",
+          );
+        }
+        if (!pageTitle) {
+          return usageNotice("同步页面 <页面标题>", [
+            "标题：与 Wiki 页面标题一致，不含链接；子页面用 / 分隔",
+            "会忽略快照，直接用源站内容覆盖镜像站",
+          ], "sync 电解器");
+        }
         if (!(await this.ensureReady())) {
           return "❌ Wiki 机器人未就绪，请检查登录配置或查看日志";
         }
@@ -364,11 +245,24 @@ export class SyncPlugin {
       });
 
     ctx
-      .command("sync.image <imgTitle:text>", "强制同步指定图片（忽略快照）", {
+      .command("sync.image [imgTitle:text]", "强制同步指定图片（忽略快照）", {
         authority: 4,
       })
       .alias("sync.img")
-      .action(async (_argv, imgTitle) => {
+      .action(async ({ session }, rawTitle) => {
+        let imgTitle = textOf(rawTitle);
+        if (!imgTitle) {
+          imgTitle = await askOnce(
+            session,
+            "请发送要同步的图片文件名（例如 电解器.png）：",
+          );
+        }
+        if (!imgTitle) {
+          return usageNotice("同步图片 <文件名>", [
+            "文件名：xxx.png 即可；带 File: / 文件: 前缀也能识别",
+            "会重新上传源站图片并清理历史版本",
+          ], "sync.image 电解器.png");
+        }
         if (!(await this.ensureReady())) {
           return "❌ Wiki 机器人未就绪，请检查登录配置或查看日志";
         }
@@ -377,10 +271,23 @@ export class SyncPlugin {
       });
 
     ctx
-      .command("sync.module <moduleTitle:text>", "强制同步指定模块（忽略快照）", {
+      .command("sync.module [moduleTitle:text]", "强制同步指定模块（忽略快照）", {
         authority: 2,
       })
-      .action(async (_argv, moduleTitle) => {
+      .action(async ({ session }, rawTitle) => {
+        let moduleTitle = textOf(rawTitle);
+        if (!moduleTitle) {
+          moduleTitle = await askOnce(
+            session,
+            "请发送模块标题（例如 Module:Infobox）：",
+          );
+        }
+        if (!moduleTitle) {
+          return usageNotice("同步模块 <模块标题>", [
+            "标题：以 Module: 开头，例如 Module:Infobox",
+            "模块不会自动同步，这里手动写入镜像站",
+          ], "sync.module Module:Infobox");
+        }
         if (!(await this.ensureReady())) {
           return "❌ Wiki 机器人未就绪，请检查登录配置或查看日志";
         }
@@ -409,7 +316,11 @@ export class SyncPlugin {
         const normalized = scope.trim().toLowerCase();
         const allowed = ["all", "page", "image", "module", "template"];
         if (!allowed.includes(normalized)) {
-          return "📖 用法：sync.reconcile [all|page|image|module|template]";
+          return usageNotice("对账 [范围]", [
+            "all（默认）：页面 + 图片 + 模块/模板检测",
+            "page / image：只对账对应类型，差异自动入队",
+            "module / template：只检测变更并生成工单，不写镜像站",
+          ], "对账 all");
         }
         const result = await ctx.oniSync.startReconcile(
           normalized as "all" | "page" | "image" | "module" | "template",
@@ -503,12 +414,25 @@ export class SyncPlugin {
 
     ctx
       .command(
-        "sync.template <templateTitle:text>",
+        "sync.template [templateTitle:text]",
         "强制同步指定模板（模板不自动同步）",
         { authority: 2 },
       )
       .alias("sync.tpl")
-      .action(async (_argv, templateTitle) => {
+      .action(async ({ session }, rawTitle) => {
+        let templateTitle = textOf(rawTitle);
+        if (!templateTitle) {
+          templateTitle = await askOnce(
+            session,
+            "请发送模板标题（例如 Template:Infobox）：",
+          );
+        }
+        if (!templateTitle) {
+          return usageNotice("同步模板 <模板标题>", [
+            "标题：以 Template: 开头，例如 Template:Infobox",
+            "模板不会自动同步，这里手动写入镜像站",
+          ], "sync.template Template:Infobox");
+        }
         if (!(await this.ensureReady())) {
           return "❌ Wiki 机器人未就绪，请检查登录配置或查看日志";
         }
@@ -562,12 +486,36 @@ export class SyncPlugin {
         { authority: 2 },
       )
       .alias("忽略添加")
-      .action(async (_argv, type, name, reason) => {
+      .action(async ({ session }, rawType, rawName, reason) => {
+        let type = textOf(rawType);
+        let name = textOf(rawName);
+        if (!type) {
+          type = await askOnce(
+            session,
+            "请发送要忽略的类型（page / image / module / template）：",
+          );
+        }
+        if (!name) {
+          name = await askOnce(
+            session,
+            "请发送要忽略的名称（页面 / 文件 / 模块 / 模板标题）：",
+          );
+        }
         if (!type || !name) {
-          return "📖 用法：sync.ignore.add <page|image|module> <名称> [原因]";
+          return usageNotice("忽略添加 <类型> <名称> [原因]", [
+            "类型：page / image / module / template",
+            "名称：标题即可，File: / Module: / Template: 前缀可写可不写",
+            "添加后该条目不再自动同步，也不再提醒",
+          ], "忽略添加 page 教程");
         }
         const result = await ctx.oniSync.addIgnoreRule({ type, name, reason });
-        return result.ok ? `✅ ${result.message}` : `❌ ${result.message}`;
+        if (result.ok) return `✅ ${result.message}`;
+        return [
+          `❌ ${result.message}`,
+          "",
+          "可选类型：page / image / module / template",
+          `直接发送：忽略添加 page ${name}`,
+        ].join("\n");
       });
 
     ctx
@@ -577,12 +525,31 @@ export class SyncPlugin {
         { authority: 2 },
       )
       .alias("忽略移除")
-      .action(async (_argv, type, name) => {
+      .action(async ({ session }, rawType, rawName) => {
+        let type = textOf(rawType);
+        let name = textOf(rawName);
+        if (!type) {
+          type = await askOnce(
+            session,
+            "请发送要移除的类型（page / image / module / template）：",
+          );
+        }
+        if (!name) {
+          name = await askOnce(session, "请发送要移除的名称：");
+        }
         if (!type || !name) {
-          return "📖 用法：sync.ignore.remove <page|image|module> <名称>";
+          return usageNotice("忽略移除 <类型> <名称>", [
+            "类型：page / image / module / template",
+            "名称：与添加时一致即可",
+          ], "忽略移除 page 教程");
         }
         const result = await ctx.oniSync.removeIgnoreRule({ type, name });
-        return result.ok ? `✅ ${result.message}` : `❌ ${result.message}`;
+        if (result.ok) return `✅ ${result.message}`;
+        return [
+          `❌ ${result.message}`,
+          "",
+          `直接发送：忽略移除 page ${name}`,
+        ].join("\n");
       });
 
     ctx

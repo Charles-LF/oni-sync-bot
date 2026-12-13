@@ -108,11 +108,15 @@ function createHarness(
       const row = findRow(id);
       if (!row) throw new Error(`工单 #${id} 不存在`);
       if (row.status === "closed") throw new Error(`工单 #${id} 已经关闭`);
+      const reasonText = String(reason ?? "").trim();
+      if (!reasonText) {
+        throw new Error("关单理由不能为空（例如：已修复 / 重复反馈）");
+      }
       Object.assign(row, {
         status: "closed",
         closedBy,
         closedAt: Date.now(),
-        closeReason: reason,
+        closeReason: reasonText,
       });
       return row;
     },
@@ -806,6 +810,32 @@ describe("feedback 命令：关单", () => {
       1,
     );
     assert.ok(String(again).includes("已经关闭"));
+  });
+
+  it("缺理由时给出可直接复制的示例，且不关单", async () => {
+    const { actions, rows } = createHarness({ rows: [ticketRow()] });
+
+    const result = String(
+      await actions.get("feedback.close")!({ session: session("admin") }, 1),
+    );
+
+    assert.ok(result.includes("理由不能为空"));
+    assert.ok(result.includes("直接发送：关闭工单 1 已修复"));
+    assert.equal(rows[0].status, "replied", "缺理由不应关单");
+  });
+
+  it("工单号写错时明确指出并给出示例", async () => {
+    const { actions } = createHarness({ rows: [ticketRow()] });
+
+    const result = String(
+      await actions.get("feedback.close")!(
+        { session: session("admin") },
+        "abc",
+      ),
+    );
+
+    assert.ok(result.includes("不是有效的工单号"));
+    assert.ok(result.includes("直接发送：关闭工单 22 已修复"));
   });
 });
 
