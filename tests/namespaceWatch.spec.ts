@@ -7,6 +7,7 @@ import {
 } from "../src/services/sync/namespace-watch";
 import { DatabaseService, SYNC_CONFIG_KEYS } from "../src/services/DatabaseService";
 import { formatWatchedChangeTicket } from "../src/utils/format";
+import { IgnoreRuleSet } from "../src/utils/ignore";
 
 /**
  * 模块 / 模板检测的核心约束（按需求固定下来）：
@@ -350,6 +351,50 @@ describe("命名空间检测：模板与模块互不干扰", () => {
 
     assert.deepEqual([...moduleMap.keys()], ["module:Module:A"]);
     assert.deepEqual([...templateMap.keys()], ["template:Template:A"]);
+  });
+});
+
+describe("命名空间检测：忽略规则", () => {
+  const ready = { [SYNC_CONFIG_KEYS.moduleBaselineAt]: "2026-12-13T00:00:00Z" };
+  const baselineRow = (title: string, version: string): FakeSnapshot => ({
+    snapshotId: MODULE_ID(title),
+    title,
+    type: "module",
+    last_synced_version: version,
+    retry_count: 0,
+    sync_status: "synced",
+    updatedAt: 1,
+  });
+
+  it("被忽略的条目变更不提醒，版本直接推进", async () => {
+    const { db, watch, reported } = setup({
+      config: ready,
+      snapshots: [baselineRow("Module:A", "1")],
+    });
+    (db as any).loadIgnoreRuleSet = async () =>
+      new IgnoreRuleSet([{ type: "module", name: "Module:A" }]);
+
+    const count = await watch.detect(candidate(MODULE_ID("Module:A"), "2"));
+
+    assert.equal(count, 0);
+    assert.equal(reported.length, 0, "命中忽略规则后不应再提醒");
+    const row = db.snapshots.get(MODULE_ID("Module:A"))!;
+    assert.equal(row.sync_status, "synced");
+    assert.equal(row.last_synced_version, "2", "版本直接记为已确认");
+  });
+
+  it("忽略规则按类型生效：模板规则不影响模块", async () => {
+    const { db, watch, reported } = setup({
+      config: ready,
+      snapshots: [baselineRow("Module:A", "1")],
+    });
+    (db as any).loadIgnoreRuleSet = async () =>
+      new IgnoreRuleSet([{ type: "template", name: "Module:A" }]);
+
+    const count = await watch.detect(candidate(MODULE_ID("Module:A"), "2"));
+
+    assert.equal(count, 1);
+    assert.equal(reported.length, 1);
   });
 });
 

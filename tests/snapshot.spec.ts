@@ -252,8 +252,10 @@ describe("对账：页面元数据比对", () => {
 
   function dbStub(rows: any[] = []) {
     const store = new Map(rows.map((item) => [item.snapshotId, item]));
+    const config = new Map<string, string>();
     return {
       store,
+      config,
       async getSnapshots(ids: string[]) {
         const map = new Map();
         for (const id of ids) {
@@ -264,6 +266,12 @@ describe("对账：页面元数据比对", () => {
       },
       async upsertSnapshots(list: any[]) {
         for (const item of list) store.set(item.snapshotId, item);
+      },
+      getConfig(key: string, fallback = "") {
+        return config.get(key) ?? fallback;
+      },
+      async setConfig(key: string, value: string) {
+        config.set(key, value);
       },
     } as any;
   }
@@ -283,12 +291,17 @@ describe("对账：页面元数据比对", () => {
     assert.equal(db.store.get("page:A").last_synced_version, "10");
   });
 
-  it("目标页缺失 → pending；无标记的历史页面 → 信任为 synced", async () => {
+  it("目标页缺失 → pending；无标记页面正文相同 → synced", async () => {
     const db = dbStub();
-    const wiki = wikiWithTargets({
-      C: { title: "C", missing: true },
-      D: { title: "D", missing: false, comment: "由：同步坤器人 触发更改" },
-    });
+    const wiki = {
+      ...wikiWithTargets({
+        C: { title: "C", missing: true },
+        D: { title: "D", missing: false, comment: "由：同步坤器人 触发更改" },
+      }),
+      async getPageContents(_side: string, titles: string[]) {
+        return new Map(titles.map((title) => [title, "same"]));
+      },
+    };
     const service = createSync(db, wiki);
 
     await (service as any).reconcilePages("page", 0, token, () => {});
@@ -296,6 +309,66 @@ describe("对账：页面元数据比对", () => {
     assert.equal(db.store.get("page:C").sync_status, "pending");
     assert.equal(db.store.get("page:D").sync_status, "synced");
     assert.equal(db.store.get("page:D").last_synced_version, "40");
+  });
+
+  it("无标记且正文不同 → pending（不再永久信任）", async () => {
+    const db = dbStub();
+    const wiki = {
+      ...wikiWithTargets({
+        D: { title: "D", missing: false, comment: "Importing from source" },
+      }),
+      async getPageContents(side: string, titles: string[]) {
+        const content = side === "source" ? "来自源站" : "目标站旧内容";
+        return new Map(titles.map((title) => [title, content]));
+      },
+    };
+    const service = createSync(db, wiki);
+
+    await (service as any).reconcilePages("page", 0, token, () => {});
+
+    assert.equal(db.store.get("page:D").sync_status, "pending");
+  });
+
+  it("无标记页面每轮最多校验 50 个，其余留到下一轮", async () => {
+    const pages = Array.from({ length: 60 }, (_, index) => ({
+      title: `P${String(index).padStart(2, "0")}`,
+      pageid: index + 1,
+      revid: "1",
+      length: 10,
+    }));
+    const wiki = {
+      async *iteratePagesWithInfo() {
+        yield pages.slice(0, 50);
+        yield pages.slice(50);
+      },
+      async getTargetPagesMeta() {
+        return new Map(
+          pages.map((page) => [
+            page.title,
+            { title: page.title, missing: false, comment: "导入", length: 10 },
+          ]),
+        );
+      },
+      async getPageContents(_side: string, titles: string[]) {
+        return new Map(titles.map((title) => [title, "same"]));
+      },
+    } as any;
+    const db = dbStub();
+    const service = createSync(db, wiki);
+
+    await (service as any).reconcilePages("page", 0, token, () => {});
+    const verifiedFirst = pages.filter((page) =>
+      db.store.has(`page:${page.title}`),
+    );
+    assert.equal(verifiedFirst.length, 50, "第一轮只校验 50 个");
+    assert.equal(db.config.get("page_verify_skip"), "50");
+
+    await (service as any).reconcilePages("page", 0, token, () => {});
+    const verifiedAll = pages.filter((page) =>
+      db.store.has(`page:${page.title}`),
+    );
+    assert.equal(verifiedAll.length, 60, "第二轮补齐剩下的 10 个");
+    assert.equal(db.config.get("page_verify_skip"), "0", "扫完后轮转归零");
   });
 
   it("已熔断的条目不会被对账覆盖", async () => {
@@ -678,7 +751,7 @@ describe("推送队列防溢出", () => {
 });
 
 describe("recentchanges 游标翻页", () => {
-  it("用 rccontinue 循环翻页，并带上 edit|new|log 与 0|6|828", async () => {
+  it("用 rccontinue 循环翻页，并带上 edit|new|log 与 0|6|10|828", async () => {
     const calls: any[] = [];
     const fakeBot = {
       async request(params: any) {
@@ -722,7 +795,7 @@ describe("recentchanges 游标翻页", () => {
 
     assert.equal(calls.length, 2, "第一页带 continue，第二页应再请求一次");
     assert.equal(calls[0].rctype, "edit|new|log");
-    assert.equal(calls[0].rcnamespace, "0|6|828");
+    assert.equal(calls[0].rcnamespace, "0|6|10|828");
     assert.equal(calls[1].rccontinue, "cursor-1");
     assert.equal(batches.length, 3);
   });

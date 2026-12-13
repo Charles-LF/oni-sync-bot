@@ -313,6 +313,8 @@ export const SYNC_CONFIG_KEYS = {
   recentChangesCursor: "recent_changes_cursor",
   /** 上次完整对账完成时间 */
   lastReconcileAt: "last_reconcile_at",
+  /** 页面内容校验的轮转位置（无 rev 标记的页面按批次分批校验） */
+  pageVerifySkip: "page_verify_skip",
   /** v2 前缀：早期版本写下的结果文案不再展示 */
   lastResultPrefix: "last_result:v2:",
   ignoreSeedVersion: "ignore_seed_version",

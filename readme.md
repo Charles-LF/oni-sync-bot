@@ -264,12 +264,15 @@ yarn add koishi-plugin-oni-sync-bot
 1. **本地快照**：`snapshotId = ${type}:${title}`，`last_synced_version` 记录
    「这个页面 / 图片 / 模块已经同步到源站的哪个版本」（页面存 `revid`，图片存 `sha1`）。
 2. **首次基线（Baseline）**：快照表为空时自动触发一次全量对账（只覆盖页面 + 图片，
-   模块不参与自动同步）。只拉**元数据**
+   模块 / 模板不参与自动同步）。只拉**元数据**
    （`generator=allpages + prop=info`、`list=allimages + aiprop=sha1`、目标站
-   `prop=revisions / imageinfo`），**绝不读取正文、绝不向 BWiki 灌数据**。
+   `prop=revisions / imageinfo`），**不向 BWiki 灌数据**。
    - 页面：BWiki 最新编辑摘要里带 `oni-sync rev <id>` 标记，与源站 `revid` 一致 → `synced`；
      不一致或目标页缺失 → `pending`。
-   - 历史页面（旧版本同步、摘要里没有标记）：信任一次并记录当前 `revid`，避免升级时重灌整站。
+   - 没有标记的页面（导入页 / 人工编辑 / 旧版本同步）：**读两边正文比对**，
+     相同 → `synced`，不同 → `pending`。这类页面每轮最多校验 50 个（每批只发两次
+     批量请求），用 `page_verify_skip` 轮转，保证全站最终都能覆盖一遍；
+     校验失败的保持原快照、下一轮重试。
    - 图片：**以本地快照为准**。目标站缺图 → `pending`；目标站有图且源站 `sha1`
      与快照里上次成功上传的版本一致 → `synced`；源站 `sha1` 变了 → `pending`。
      BWiki 会对部分图片做转码 / 压缩（实测约 1/40 会变，字节数也变），

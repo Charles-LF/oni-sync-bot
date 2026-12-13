@@ -116,6 +116,15 @@ const META_BATCH = 50;
  */
 const RC_OVERLAP_SECONDS = 600;
 
+/** 每轮对账最多做正文校验的无标记页面数（避免把两边 API 打爆） */
+const PAGE_VERIFY_PER_RUN = 50;
+
+/** 解析轮转游标：非法值一律按 0 处理 */
+function parseVerifyCursor(raw: string): number {
+  const value = Number(raw);
+  return Number.isInteger(value) && value > 0 ? value : 0;
+}
+
 const TASK_META: SyncTaskMeta[] = [
   {
     id: "delta",
@@ -1334,11 +1343,12 @@ export class SyncService {
   /**
    * 页面对账：流式拉取源站元数据，按批查询目标站元数据并比对。
    *
-   * 只读元数据（pageid / lastrevid / 最新编辑摘要），**不读正文**；
-   * 内存中最多同时保留一个批次的标题。
+   * 正常情况下只读元数据（lastrevid + 最近一次编辑摘要里的 rev 标记）。
+   * 目标站最新编辑不是本插件写的（导入页 / 人工编辑 / 旧版本没有标记）时，
+   * 无法用标记判断，改为**读两边正文比对**；这类页面每轮最多 50 个，
+   * 用轮转位置保证跑完全站。
    *
-   * 模块不走这里：模块只做「源站版本 vs 本地基线」检测（见 `ModuleWatch`），
-   * 不读目标站、也不入队。
+   * 模块 / 模板不走这里：它们只做「源站版本 vs 本地基线」检测（见 `NamespaceWatch`）。
    */
   private async reconcilePages(
     type: "page",
@@ -1348,6 +1358,13 @@ export class SyncService {
   ): Promise<void> {
     let compared = 0;
     let diffs = 0;
+    // 无 rev 标记页面的正文校验预算与轮转位置
+    let verifyBudget = PAGE_VERIFY_PER_RUN;
+    const verifySkip = parseVerifyCursor(
+      this.db.getConfig(SYNC_CONFIG_KEYS.pageVerifySkip),
+    );
+    let verifySeen = 0;
+    let verifyAttempted = 0;
 
     for await (const batch of this.wiki.iteratePagesWithInfo(
       "source",
@@ -1374,7 +1391,13 @@ export class SyncService {
         continue;
       }
 
-      const rows: SyncSnapshotRow[] = [];
+      type PageDecision = (typeof batch)[number];
+      type Decision = {
+        src: PageDecision;
+        status: SnapshotStatus | "verify" | "defer";
+      };
+      const decisions: Decision[] = [];
+
       for (const src of batch) {
         compared++;
         const snapshotId = DatabaseService.snapshotIdOf(type, src.title);
@@ -1382,23 +1405,66 @@ export class SyncService {
 
         // 已熔断的条目不再被自动对账改写，等人工处理
         if (prev?.sync_status === "error" && prev.retry_count >= MAX_RETRY) {
+          decisions.push({ src, status: "defer" });
           continue;
         }
 
         const target = targetMeta.get(src.title);
-        let status: SnapshotStatus;
         if (!target || target.missing) {
-          status = "pending";
-        } else {
-          const marker = parseRevisionMarker(target.comment);
-          if (marker) {
-            status = marker === src.revid ? "synced" : "pending";
-          } else {
-            // 历史页面（旧版本同步，没有 rev 标记）：无法可靠比对，
-            // 信任一次并把当前 revid 记为基线，避免首次升级重灌整站。
-            status = "synced";
-          }
+          decisions.push({ src, status: "pending" });
+          continue;
         }
+
+        const marker = parseRevisionMarker(target.comment);
+        if (marker) {
+          decisions.push({
+            src,
+            status: marker === src.revid ? "synced" : "pending",
+          });
+          continue;
+        }
+
+        // 没有 rev 标记：导入页 / 人工编辑 / 旧版本同步，标记不可信。
+        // 按轮转位置分批做正文比对，避免一轮把整站正文全拉一遍。
+        if (verifySeen < verifySkip || verifyBudget <= 0) {
+          verifySeen++;
+          decisions.push({ src, status: "defer" });
+          continue;
+        }
+        verifySeen++;
+        verifyBudget--;
+        verifyAttempted++;
+        decisions.push({ src, status: "verify" });
+      }
+
+      const verifyTitles = decisions
+        .filter((decision) => decision.status === "verify")
+        .map((decision) => decision.src.title);
+      if (verifyTitles.length > 0) {
+        const [sourceContents, targetContents] = await Promise.all([
+          this.wiki.getPageContents("source", verifyTitles),
+          this.wiki.getPageContents("target", verifyTitles),
+        ]);
+        for (const decision of decisions) {
+          if (decision.status !== "verify") continue;
+          const source = sourceContents.get(decision.src.title);
+          const target = targetContents.get(decision.src.title);
+          // 读取失败（undefined）不能当成「内容不同」，保持快照原样、下轮再试
+          decision.status =
+            source === undefined || target === undefined
+              ? "defer"
+              : source === target
+                ? "synced"
+                : "pending";
+        }
+      }
+
+      const rows: SyncSnapshotRow[] = [];
+      for (const { src, status } of decisions) {
+        // defer = 本轮跳过（保持原快照）；verify 在上一段已经全部落定
+        if (status === "defer" || status === "verify") continue;
+        const snapshotId = DatabaseService.snapshotIdOf(type, src.title);
+        const prev = existing.get(snapshotId);
 
         if (status === "pending") diffs++;
         rows.push({
@@ -1422,6 +1488,15 @@ export class SyncService {
       onProgress({ compared, diffs });
       this.publish(false);
     }
+
+    // 预算没用完说明已经扫到结尾，下一轮从头的未校验页面开始；
+    // 否则从本轮停下的位置继续，保证所有无标记页面最终都被校验一遍。
+    const nextSkip =
+      verifyBudget > 0 ? 0 : verifySkip + verifyAttempted;
+    await this.db.setConfig(
+      SYNC_CONFIG_KEYS.pageVerifySkip,
+      String(nextSkip),
+    );
 
     onProgress({ compared, diffs });
   }
@@ -1965,15 +2040,13 @@ export class SyncService {
   }
 
   async syncSingleModule(moduleTitle: string, user = "sync-bot"): Promise<SyncResult> {
-    return this.forceSync("module", moduleTitle, () =>
-      this.syncModule(moduleTitle, user),
-    );
+    const title = normalizeWatchedTitle("module", moduleTitle);
+    return this.forceSync("module", title, () => this.syncModule(title, user));
   }
 
   async syncSingleTemplate(templateTitle: string, user = "sync-bot"): Promise<SyncResult> {
-    return this.forceSync("template", templateTitle, () =>
-      this.syncTemplate(templateTitle, user),
-    );
+    const title = normalizeWatchedTitle("template", templateTitle);
+    return this.forceSync("template", title, () => this.syncTemplate(title, user));
   }
 
   async syncSingleImage(fileName: string): Promise<SyncResult> {
@@ -2372,6 +2445,37 @@ export class SyncService {
   }
 }
 
+
+/**
+ * 把 bwiki 的中文本地化前缀换成源站规范名。
+ *
+ * 源站（wiki.gg）只认 `Template:` / `Module:`，而管理员常常直接从 bwiki 复制
+ * `模板:Foo` / `模块:Foo`；不归一化会查不到源站页面，误判成「源站不存在」。
+ */
+function normalizeWatchedTitle(
+  kind: "module" | "template",
+  title: string,
+): string {
+  const trimmed = String(title ?? "").trim();
+  if (!trimmed) return trimmed;
+  const aliases =
+    kind === "template"
+      ? [
+          ["模板:", "Template:"],
+          ["template:", "Template:"],
+        ]
+      : [
+          ["模块:", "Module:"],
+          ["module:", "Module:"],
+        ];
+  const lower = trimmed.toLowerCase();
+  for (const [from, to] of aliases) {
+    if (lower.startsWith(from.toLowerCase())) {
+      return `${to}${trimmed.slice(from.length).trim()}`;
+    }
+  }
+  return trimmed;
+}
 
 function toChangeRecord(
   item: RecentChangeItem,

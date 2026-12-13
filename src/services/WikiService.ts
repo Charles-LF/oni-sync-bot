@@ -653,6 +653,62 @@ export class WikiService {
     };
   }
 
+  /**
+   * 批量读取页面正文（清洗后、去掉尾部空白），用于「没有 rev 标记」页面的
+   * 内容级比对。每 50 个标题只发一次请求，避免逐页读取把 API 打爆。
+   */
+  async getPageContents(
+    side: WikiSide,
+    titles: string[],
+  ): Promise<Map<string, string>> {
+    const result = new Map<string, string>();
+    const unique = [...new Set(titles.filter(Boolean))];
+
+    for (let i = 0; i < unique.length; i += 50) {
+      const chunk = unique.slice(i, i + 50);
+      try {
+        const res: any = await this.getBot(side).request({
+          action: "query",
+          format: "json",
+          formatversion: "2",
+          prop: "revisions",
+          titles: chunk.join("|"),
+          rvprop: "content",
+          rvslots: "main",
+        });
+        if (!res?.query) {
+          logger.warn(
+            `[Wiki] 批量读取正文无结果（${chunk.length} 个标题），本轮跳过`,
+          );
+          continue;
+        }
+        const aliases = buildTitleAliases(res);
+        for (const page of normalizePages(res.query.pages)) {
+          if (!page?.title) continue;
+          const raw = String(page.title);
+          const revision = page.revisions?.[0];
+          const content = page.missing
+            ? ""
+            : cleanPageText(
+                String(
+                  revision?.slots?.main?.content ??
+                    revision?.slots?.main?.["*"] ??
+                    "",
+                ),
+              ).trimEnd();
+          const key = aliasTitle(aliases, raw);
+          result.set(key, content);
+          if (key !== raw) result.set(raw, content);
+        }
+      } catch (error) {
+        logger.debug(
+          `[Wiki] 批量读取页面正文失败：${getErrorMessage(error)}`,
+        );
+      }
+    }
+    return result;
+  }
+
   /** 源站页面的最新 revid（强制同步后写回快照用） */
   async getLatestRevision(title: string): Promise<string> {
     try {
@@ -856,7 +912,8 @@ export class WikiService {
         rcend: endIso,
         rcdir: "newer",
         rctype: "edit|new|log",
-        rcnamespace: "0|6|828",
+        // 0 = 主命名空间，6 = 文件，10 = 模板，828 = 模块
+        rcnamespace: "0|6|10|828",
         rclimit: "max",
         rcprop: "title|user|comment|timestamp|ids|sizes|loginfo",
       };

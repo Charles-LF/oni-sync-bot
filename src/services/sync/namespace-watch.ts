@@ -1,4 +1,5 @@
 import { getErrorMessage, logger } from "../../utils/tools";
+import { decideIgnore, type IgnoreRuleSet } from "../../utils/ignore";
 import {
   DatabaseService,
   SYNC_CONFIG_KEYS,
@@ -183,6 +184,7 @@ export class NamespaceWatch {
     if (!this.isBaselineReady() || candidates.size === 0) return 0;
 
     const snapshots = await this.db.getSnapshots([...candidates.keys()]);
+    const ignoreRules = await this.loadIgnoreRules();
     const changes: WatchedChange[] = [];
     const rows: SyncSnapshotRow[] = [];
 
@@ -193,6 +195,17 @@ export class NamespaceWatch {
       if (!prev) {
         // 基线之后新增的条目：只补基线，不提醒（避免一次刷出全站）
         rows.push(this.baselineRow(snapshotId, title, candidate.revid));
+        continue;
+      }
+      // 忽略规则同样作用于检测：命中就直接把版本记成已确认，不再提醒
+      if (this.isIgnored(ignoreRules, title)) {
+        rows.push(
+          this.baselineRow(
+            snapshotId,
+            title,
+            candidate.revid || prev.last_synced_version,
+          ),
+        );
         continue;
       }
       if (candidate.deleted) {
@@ -241,6 +254,7 @@ export class NamespaceWatch {
 
     const changes: WatchedChange[] = [];
     const seen = new Set<string>();
+    const ignoreRules = await this.loadIgnoreRules();
     try {
       for await (const batch of this.wiki.iteratePagesWithInfo(
         "source",
@@ -256,6 +270,10 @@ export class NamespaceWatch {
           seen.add(snapshotId);
           const prev = existing.get(snapshotId);
           if (!prev) {
+            rows.push(this.baselineRow(snapshotId, page.title, page.revid));
+            continue;
+          }
+          if (this.isIgnored(ignoreRules, page.title)) {
             rows.push(this.baselineRow(snapshotId, page.title, page.revid));
             continue;
           }
@@ -285,6 +303,7 @@ export class NamespaceWatch {
     const removedRows: SyncSnapshotRow[] = [];
     for (const row of stored) {
       if (seen.has(row.snapshotId) || row.sync_status === "pending") continue;
+      if (this.isIgnored(ignoreRules, row.title)) continue;
       changes.push({
         title: row.title,
         version: "",
@@ -354,6 +373,23 @@ export class NamespaceWatch {
 
   private snapshotIdOf(title: string): string {
     return `${this.spec.kind}:${title}`;
+  }
+
+  /** 忽略规则：命中后连提醒也跳过（「永不同步」等同于「不再提醒」） */
+  private async loadIgnoreRules(): Promise<IgnoreRuleSet | undefined> {
+    if (typeof this.db.loadIgnoreRuleSet !== "function") return undefined;
+    try {
+      return await this.db.loadIgnoreRuleSet();
+    } catch (error) {
+      logger.debug(
+        `[${this.spec.label}检测] 读取忽略规则失败，本轮不应用忽略：${getErrorMessage(error)}`,
+      );
+      return undefined;
+    }
+  }
+
+  private isIgnored(rules: IgnoreRuleSet | undefined, title: string): boolean {
+    return decideIgnore(rules, this.spec.kind, title).ignored;
   }
 
   private titleOf(snapshotId: string): string {
