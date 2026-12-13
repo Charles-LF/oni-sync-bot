@@ -713,14 +713,26 @@ npm run build    # 产出 lib/（tsc + esbuild）与 dist/（控制台前端）
 - **tag 与 `package.json` 版本必须一致**（tag 可带 `v` 前缀，如 `v0.31.2` 对应 `0.31.2`）
 - **该版本在 npm 上必须还不存在**，避免重复发布
 
-需要先在仓库 Settings → Secrets and variables → Actions 里添加：
+发布使用 **npm Trusted Publishing（OIDC）**，不需要保存任何 npm token。
+一次性配置（二选一）：
 
-| Secret | 说明 |
-|---|---|
-| `NPM_TOKEN` | npm Automation token（npmjs.com → Access Tokens → Generate New Token → Automation） |
+1. **网页配置**：npmjs.com → 该包 → Settings → Trusted Publishing → 添加
+   GitHub Actions，填写 `Charles-LF` / `oni-sync-bot` / `publish.yml`
+2. **命令行**（npm ≥ 11.15）：`npm trust github koishi-plugin-oni-sync-bot --repo Charles-LF/oni-sync-bot --file publish.yml`
+
+注意事项：
+
+- 只支持 GitHub 托管的 runner（本项目即是）
+- workflow 里**不要**设置 `registry-url` 或 `NODE_AUTH_TOKEN`，否则会覆盖 OIDC
+- `package.json` 的 `repository` 必须与 GitHub 仓库一致（已配置）
+- 配置完成后建议两天内先发一次，否则 npm 侧配置可能过期需重新确认
+- `npm publish` 会自动附带 provenance
 
 也可以手动触发：Actions → **Publish to npm** → Run workflow。
 `prepublishOnly` 会再执行一次构建，避免本地手动 `npm publish` 时漏掉产物。
+
+> 旧的 `NPM_TOKEN`（Granular / Automation token）方式仍可用，但 workflow 已不读取它；
+> npm 正在收紧绕过 2FA 的直接发布，Trusted Publishing 是长期方案。
 
 ## 🔒 安全与权限
 

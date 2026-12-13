@@ -7,6 +7,8 @@ on:
 
 permissions:
   contents: read
+  # Trusted Publishing（OIDC）必需：GitHub 据此签发短期身份令牌，无需 npm token
+  id-token: write
 
 jobs:
   publish:
@@ -17,8 +19,14 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
-          registry-url: https://registry.npmjs.org
+          # Trusted Publishing 要求 Node >= 22.14 且 npm CLI >= 11.5.1
+          # 注意：不要设置 registry-url，它会写入占位 _authToken 从而覆盖 OIDC
+          node-version: 24
+
+      - name: Ensure npm CLI supports trusted publishing
+        run: |
+          npm install -g npm@^11.5.1
+          npm --version
 
       # Release 的 tag 必须和 package.json 的版本一致（tag 可带 v 前缀）
       - name: Verify tag matches package.json version
@@ -53,7 +61,6 @@ jobs:
       - name: Build
         run: npm run build
 
+      # 不传 NODE_AUTH_TOKEN：走 OIDC 换取短期凭证，并自动附带 provenance
       - name: Publish
         run: npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

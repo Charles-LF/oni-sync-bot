@@ -9,6 +9,14 @@
     "dist"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Charles-LF/oni-sync-bot.git"
+  },
+  "homepage": "https://github.com/Charles-LF/oni-sync-bot#readme",
+  "bugs": {
+    "url": "https://github.com/Charles-LF/oni-sync-bot/issues"
+  },
   "keywords": [
     "chatbot",
     "koishi",
