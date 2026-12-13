@@ -15,7 +15,10 @@
     "plugin"
   ],
   "scripts": {
-    "test": "tsc -p tsconfig.test.json && mocha --recursive .test-build/tests"
+    "build": "yakumo build",
+    "clean": "yakumo clean",
+    "test": "tsc -p tsconfig.test.json && mocha --recursive .test-build/tests",
+    "prepublishOnly": "npm run build"
   },
   "koishi": {
     "description": "缺氧 Wiki 镜像同步 · 拼音查询 · AI 问答（Function Calling）",
@@ -28,8 +31,12 @@
     "@koishijs/client": "^5.30.11",
     "@types/mocha": "^10.0.10",
     "@types/node-fetch": "^2.6.13",
+    "esbuild": "^0.23.1",
     "mocha": "^12.0.3",
-    "typescript": "^5.6.2"
+    "typescript": "^5.6.2",
+    "yakumo": "^1.0.0",
+    "yakumo-esbuild": "^1.0.0",
+    "yakumo-tsc": "^1.0.0"
   },
   "peerDependencies": {
     "@koishijs/plugin-console": "^5.30.11",

@@ -694,16 +694,28 @@ x 电解器
 
 ## 🧪 测试与开发
 
-本仓库**只有** `test` 脚本：
-
 ```bash
-yarn test        # tsc 编译到 .test-build/，再用 mocha 跑
+npm install      # 或 yarn
+npm test         # tsc 编译到 .test-build/，再用 mocha 跑
+npm run build    # 产出 lib/（tsc + esbuild）与 dist/（控制台前端）
 ```
 
+仓库自带 `yakumo.yml`，因此可以独立构建，不依赖 Koishi 实例根。
 测试用 `tsc` 进程内编译 + `mocha` 单进程加载，**不依赖 esbuild / ts-node**。
 
-> `yarn build` 与 `yarn dev` 来自 **Koishi 实例根**，不在本仓库 —— 本插件按 Koishi 约定的
-> workspace 方式放在实例的 `external/` 目录下，由实例的 yakumo 统一构建。
+### 发布到 npm
+
+推一个 GitHub Release（发布状态）就会触发 `.github/workflows/publish.yml`：
+安装依赖 → 跑测试 → 构建 → `npm publish`。
+
+需要先在仓库 Settings → Secrets and variables → Actions 里添加：
+
+| Secret | 说明 |
+|---|---|
+| `NPM_TOKEN` | npm Automation token（npmjs.com → Access Tokens → Generate New Token → Automation） |
+
+也可以手动触发：Actions → **Publish to npm** → Run workflow。
+`prepublishOnly` 会再执行一次构建，避免本地手动 `npm publish` 时漏掉产物。
 
 ## 🔒 安全与权限
 

@@ -1,0 +1,18 @@
+- id: local-yakumo
+  name: yakumo
+  config:
+    pipeline:
+      build:
+        - tsc
+        - esbuild
+        - client
+      clean:
+        - tsc --clean
+- id: local-tsc
+  name: yakumo-tsc
+- id: local-esbuild
+  name: yakumo-esbuild
+- id: local-client
+  name: '@koishijs/client/lib'
+- id: axl2fg
+  name: yakumo/run
