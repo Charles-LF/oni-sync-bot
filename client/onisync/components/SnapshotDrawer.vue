@@ -51,7 +51,7 @@
             <span class="row-title" :title="row.title">{{ row.title }}</span>
             <span class="row-meta">
               <span v-if="row.retryCount > 0" class="is-danger">失败 {{ row.retryCount }} 次</span>
-              <span v-else-if="row.type === 'module'" class="is-manual">需手动同步</span>
+              <span v-else-if="(row.type === 'module' || row.type === 'template')" class="is-manual">需手动同步</span>
               <span v-else>版本 {{ row.version || "—" }}</span>
             </span>
             <span class="row-actions">
@@ -291,6 +291,11 @@ defineExpose({ reload: () => load(true) });
   &.is-module {
     color: var(--el-color-warning);
     background: color-mix(in srgb, var(--el-color-warning) 16%, transparent);
+  }
+
+  &.is-template {
+    color: var(--el-color-info);
+    background: color-mix(in srgb, var(--el-color-info) 16%, transparent);
   }
 }
 

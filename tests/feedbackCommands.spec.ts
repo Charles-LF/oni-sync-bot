@@ -156,13 +156,13 @@ function createHarness(
       direct.push(message);
       return true;
     },
-    // 模块检测相关（工单插件构造时会注册回调、关单时会确认）
-    setModuleChangeReporter() {},
-    moduleTicketState() {
+    // 模块 / 模板检测相关（工单插件构造时会注册回调、关单时会确认）
+    setWatchedChangeReporter() {},
+    watchedTicketState() {
       return { reported: {} };
     },
-    async saveModuleTicketState() {},
-    async acknowledgeModuleTicket() {
+    async saveWatchedTicketState() {},
+    async acknowledgeClosedTicket() {
       return 0;
     },
   };

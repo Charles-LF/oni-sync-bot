@@ -1,14 +1,20 @@
 import assert from "node:assert/strict";
-import { ModuleWatch } from "../src/services/sync/module-watch";
+import {
+  NamespaceWatch,
+  MODULE_WATCH,
+  TEMPLATE_WATCH,
+  collectWatchedCandidate,
+} from "../src/services/sync/namespace-watch";
 import { DatabaseService, SYNC_CONFIG_KEYS } from "../src/services/DatabaseService";
-import { formatModuleChangeTicket } from "../src/utils/format";
+import { formatWatchedChangeTicket } from "../src/utils/format";
 
 /**
- * 模块检测的核心约束（按需求固定下来）：
+ * 模块 / 模板检测的核心约束（按需求固定下来）：
  * - 首次基线只入库，绝不推送
  * - 基线没完成前不检测
  * - 基线之后只有版本变化才提醒
  * - 关单 = 双方已同步：推进版本并清空工单状态
+ * - 模块与模板各自独立记账，互不影响
  */
 
 interface FakeSnapshot {
@@ -75,6 +81,7 @@ function setup(input: {
   fail?: boolean;
   snapshots?: FakeSnapshot[];
   config?: Record<string, string>;
+  spec?: typeof MODULE_WATCH | typeof TEMPLATE_WATCH;
 }) {
   const db = createDb();
   for (const row of input.snapshots ?? []) db.snapshots.set(row.snapshotId, { ...row });
@@ -82,7 +89,7 @@ function setup(input: {
     db.config.set(key, value);
   }
   const wiki = createWiki(input);
-  const watch = new ModuleWatch(db as any, wiki as any);
+  const watch = new NamespaceWatch(db as any, wiki as any, input.spec ?? MODULE_WATCH);
   const reported: any[] = [];
   watch.setReporter((changes) => {
     reported.push(changes);
@@ -92,6 +99,7 @@ function setup(input: {
 
 const MODULE_ID = (title: string) =>
   DatabaseService.snapshotIdOf("module", title);
+const TEMPLATE_ID = (title: string) => `template:${title}`;
 
 function candidate(
   id: string,
@@ -101,7 +109,7 @@ function candidate(
   return new Map([[id, { revid, ...extra }]]);
 }
 
-describe("模块检测：首次基线", () => {
+describe("命名空间检测：首次基线", () => {
   it("只入库、不推送，完成后才写 baseline 标记", async () => {
     const { db, watch, reported } = setup({
       pages: [
@@ -160,8 +168,8 @@ describe("模块检测：首次基线", () => {
   });
 });
 
-describe("模块检测：基线完成前的检测", () => {
-  it("增量与全量都不做任何事", async () => {
+describe("命名空间检测：基线完成前的检测", () => {
+  it("增量与全量都不产生提醒", async () => {
     const { watch, reported } = setup({
       pages: [{ title: "Module:A", revid: "1" }],
     });
@@ -172,7 +180,7 @@ describe("模块检测：基线完成前的检测", () => {
   });
 });
 
-describe("模块检测：增量比对", () => {
+describe("命名空间检测：增量比对", () => {
   const ready = { [SYNC_CONFIG_KEYS.moduleBaselineAt]: "2026-12-13T00:00:00Z" };
   const baselineRow = (title: string, version: string): FakeSnapshot => ({
     snapshotId: MODULE_ID(title),
@@ -219,7 +227,7 @@ describe("模块检测：增量比对", () => {
     assert.equal(reported.length, 0);
   });
 
-  it("基线之后新增的模块 → 只补基线，不报", async () => {
+  it("基线之后新增的条目 → 只补基线，不报", async () => {
     const { db, watch, reported } = setup({ config: ready });
 
     assert.equal(await watch.detect(candidate(MODULE_ID("Module:New"), "5")), 0);
@@ -243,10 +251,10 @@ describe("模块检测：增量比对", () => {
   });
 });
 
-describe("模块检测：全量兜底", () => {
+describe("命名空间检测：全量兜底", () => {
   const ready = { [SYNC_CONFIG_KEYS.moduleBaselineAt]: "2026-12-13T00:00:00Z" };
 
-  it("发现源站已没有的模块", async () => {
+  it("发现源站已没有的条目", async () => {
     const { db, watch, reported } = setup({
       config: ready,
       pages: [{ title: "Module:A", revid: "1" }],
@@ -281,7 +289,71 @@ describe("模块检测：全量兜底", () => {
   });
 });
 
-describe("模块工单：关单确认", () => {
+describe("命名空间检测：模板与模块互不干扰", () => {
+  it("模板用自己的基线键、快照前缀与工单状态", async () => {
+    const { db, watch, reported } = setup({
+      spec: TEMPLATE_WATCH,
+      config: {
+        [SYNC_CONFIG_KEYS.templateBaselineAt]: "2026-12-13T00:00:00Z",
+      },
+      snapshots: [
+        {
+          snapshotId: TEMPLATE_ID("Template:Infobox"),
+          title: "Template:Infobox",
+          type: "template",
+          last_synced_version: "10",
+          retry_count: 0,
+          sync_status: "synced",
+          updatedAt: 1,
+        },
+      ],
+    });
+
+    // 模块的基线键不应让模板被视为已就绪
+    assert.equal(watch.isBaselineReady(), true);
+
+    const count = await watch.detect(
+      candidate(TEMPLATE_ID("Template:Infobox"), "11"),
+    );
+    assert.equal(count, 1);
+    assert.equal(reported[0][0].title, "Template:Infobox");
+    assert.equal(
+      db.snapshots.get(TEMPLATE_ID("Template:Infobox"))!.sync_status,
+      "pending",
+    );
+
+    await watch.saveTicketState({
+      ticketId: 7,
+      reported: { "Template:Infobox": "11" },
+    });
+    assert.equal(db.config.get(SYNC_CONFIG_KEYS.templateTicketId), "7");
+    assert.equal(
+      db.config.get(SYNC_CONFIG_KEYS.moduleTicketId),
+      undefined,
+      "模板工单不能写到模块的键上",
+    );
+  });
+
+  it("收集候选时会带正确的类型前缀", () => {
+    const moduleMap = new Map<string, any>();
+    const templateMap = new Map<string, any>();
+    collectWatchedCandidate(
+      moduleMap,
+      { title: "Module:A", type: "edit", revid: 3 },
+      "module",
+    );
+    collectWatchedCandidate(
+      templateMap,
+      { title: "Template:A", type: "edit", revid: 4 },
+      "template",
+    );
+
+    assert.deepEqual([...moduleMap.keys()], ["module:Module:A"]);
+    assert.deepEqual([...templateMap.keys()], ["template:Template:A"]);
+  });
+});
+
+describe("工单确认（关单）", () => {
   it("推进到上报版本并清空工单状态", async () => {
     const title = "Module:A";
     const { db, watch } = setup({
@@ -313,7 +385,7 @@ describe("模块工单：关单确认", () => {
     assert.equal(db.config.get(SYNC_CONFIG_KEYS.moduleReportedChanges), "");
   });
 
-  it("不是模块工单的关单不做任何事", async () => {
+  it("不是本类工单的关单不做任何事", async () => {
     const { db, watch } = setup({
       config: {
         [SYNC_CONFIG_KEYS.moduleTicketId]: "42",
@@ -326,7 +398,7 @@ describe("模块工单：关单确认", () => {
   });
 });
 
-describe("模块变更文案", () => {
+describe("变更文案", () => {
   const change = (overrides: Record<string, unknown> = {}) => ({
     title: "Module:Foo",
     version: "12345",
@@ -336,7 +408,8 @@ describe("模块变更文案", () => {
   });
 
   it("包含版本对比、处理方式和关单口径", () => {
-    const text = formatModuleChangeTicket({
+    const text = formatWatchedChangeTicket({
+      label: "模块",
       changes: [
         change({ user: "Alice", comment: "修正排序", timestamp: "2026-12-13T02:20:00Z" }),
       ],
@@ -351,11 +424,22 @@ describe("模块变更文案", () => {
     assert.ok(text.includes("关单即视为源站与镜像站已经同步"));
   });
 
+  it("模板文案使用 sync.template", () => {
+    const text = formatWatchedChangeTicket({
+      label: "模板",
+      changes: [change({ title: "Template:Foo" })],
+    });
+
+    assert.ok(text.includes("源站有 1 个模板发生变化"));
+    assert.ok(text.includes("sync.template <模板名>"));
+    assert.ok(!text.includes("sync.module"));
+  });
+
   it("超出上限时折叠并显示剩余数量", () => {
     const changes = Array.from({ length: 5 }, (_, i) =>
       change({ title: `Module:M${i}` }),
     );
-    const text = formatModuleChangeTicket({ changes, limit: 2 });
+    const text = formatWatchedChangeTicket({ label: "模块", changes, limit: 2 });
 
     assert.ok(text.includes("1. Module:M0"));
     assert.ok(text.includes("2. Module:M1"));
@@ -363,8 +447,9 @@ describe("模块变更文案", () => {
     assert.ok(text.includes("另有 3 个模块未列出"));
   });
 
-  it("删除模块给出单独说明", () => {
-    const text = formatModuleChangeTicket({
+  it("删除条目给出单独说明", () => {
+    const text = formatWatchedChangeTicket({
+      label: "模块",
       changes: [change({ title: "Module:Gone", version: "", kind: "deleted" })],
     });
     assert.ok(text.includes("已从源站删除"));

@@ -10,7 +10,7 @@
  * 图片与模块再去掉命名空间前缀，这样 `File:A.png` 与 `A.png` 视为同一条规则。
  */
 
-export const IGNORE_TYPES = ["page", "image", "module"] as const;
+export const IGNORE_TYPES = ["page", "image", "module", "template"] as const;
 
 export type IgnoreType = (typeof IGNORE_TYPES)[number];
 
@@ -35,6 +35,7 @@ export function isIgnoreType(value: unknown): value is IgnoreType {
 
 const IMAGE_PREFIXES = ["file:", "image:", "文件:"];
 const MODULE_PREFIX = "module:";
+const TEMPLATE_PREFIXES = ["template:", "模板:"];
 
 /** 归一化：规则与被检查对象都走这一套，保证「写法不同、含义相同」能命中 */
 export function normalizeIgnoreName(type: IgnoreType, name: string): string {
@@ -54,6 +55,13 @@ export function normalizeIgnoreName(type: IgnoreType, name: string): string {
     }
   } else if (type === "module" && value.startsWith(MODULE_PREFIX)) {
     value = value.slice(MODULE_PREFIX.length).trim();
+  } else if (type === "template") {
+    for (const prefix of TEMPLATE_PREFIXES) {
+      if (value.startsWith(prefix)) {
+        value = value.slice(prefix.length).trim();
+        break;
+      }
+    }
   }
   return value;
 }

@@ -59,7 +59,8 @@ export function runStateLabel(state: SyncRunRow["state"]): string {
 export function typeLabel(type: IgnoreRuleView["type"]): string {
   if (type === "page") return "页面";
   if (type === "image") return "图片";
-  return "模块";
+  if (type === "module") return "模块";
+  return "模板";
 }
 
 /** 最近更改的同步状态列 */

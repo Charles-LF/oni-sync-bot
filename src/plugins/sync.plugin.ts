@@ -407,16 +407,16 @@ export class SyncPlugin {
       .alias("对账")
       .action(async (_argv, scope = "all") => {
         const normalized = scope.trim().toLowerCase();
-        const allowed = ["all", "page", "image", "module"];
+        const allowed = ["all", "page", "image", "module", "template"];
         if (!allowed.includes(normalized)) {
-          return "📖 用法：sync.reconcile [all|page|image|module]";
+          return "📖 用法：sync.reconcile [all|page|image|module|template]";
         }
         const result = await ctx.oniSync.startReconcile(
-          normalized as "all" | "page" | "image" | "module",
+          normalized as "all" | "page" | "image" | "module" | "template",
           "command",
         );
         const hint =
-          normalized === "module"
+          normalized === "module" || normalized === "template"
             ? "（只检测源站变更并生成工单，不会自动写镜像站）"
             : "";
         return result.ok
@@ -498,6 +498,35 @@ export class SyncPlugin {
         const result = await ctx.oniSync.startReconcile("module", "command");
         return result.ok
           ? `✅ ${result.message}（需要手动执行 sync.module 逐个同步）`
+          : `⚠️ ${result.message}`;
+      });
+
+    ctx
+      .command(
+        "sync.template <templateTitle:text>",
+        "强制同步指定模板（模板不自动同步）",
+        { authority: 2 },
+      )
+      .alias("sync.tpl")
+      .action(async (_argv, templateTitle) => {
+        if (!(await this.ensureReady())) {
+          return "❌ Wiki 机器人未就绪，请检查登录配置或查看日志";
+        }
+        const result = await ctx.oniSync.syncSingleTemplate(
+          templateTitle,
+          "sync-bot",
+        );
+        return this.describeResult("模板", templateTitle, result);
+      });
+
+    ctx
+      .command("sync.alltemplates", "检测模板变更并生成工单（不自动写镜像站）", {
+        authority: 2,
+      })
+      .action(async () => {
+        const result = await ctx.oniSync.startReconcile("template", "command");
+        return result.ok
+          ? `✅ ${result.message}（需要手动执行 sync.template 逐个同步）`
           : `⚠️ ${result.message}`;
       });
 

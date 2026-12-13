@@ -82,7 +82,7 @@ export interface DiffLine {
 export interface SyncSnapshotView {
   snapshotId: string;
   title: string;
-  type: "page" | "image" | "module";
+  type: "page" | "image" | "module" | "template";
   version: string;
   retryCount: number;
   status: "synced" | "pending" | "error";
@@ -154,7 +154,7 @@ export interface SyncLogEvent {
 
 export interface IgnoreRuleView {
   id: number;
-  type: "page" | "image" | "module";
+  type: "page" | "image" | "module" | "template";
   name: string;
   reason: string;
   createdAt: number;

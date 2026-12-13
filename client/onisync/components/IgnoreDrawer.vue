@@ -20,6 +20,7 @@
             <el-option label="页面" value="page" />
             <el-option label="图片" value="image" />
             <el-option label="模块" value="module" />
+            <el-option label="模板" value="template" />
           </el-select>
           <el-input
             v-model="draft.name"

@@ -68,11 +68,15 @@ import {
 } from "./sync/protocol";
 import { NotificationService } from "./sync/notifications";
 import {
-  ModuleWatch,
-  type ModuleCandidate,
-  type ModuleChangeReporter,
-  type ModuleTicketState,
-} from "./sync/module-watch";
+  NamespaceWatch,
+  MODULE_WATCH,
+  TEMPLATE_WATCH,
+  collectWatchedCandidate,
+  type WatchedCandidate,
+  type WatchedChangeReporter,
+  type WatchedTicketState,
+  type WatchKind,
+} from "./sync/namespace-watch";
 
 // ------------------------------------------------------------ 常量
 
@@ -85,6 +89,8 @@ const DEFAULT_IGNORED_PAGES = new Set([
 ]);
 const PROGRESS_NOTIFY_DELAY = 400;
 const MODULE_NAMESPACE = 828;
+/** MediaWiki 的 Template 命名空间 */
+const TEMPLATE_NAMESPACE = 10;
 const FILE_NAMESPACE = 6;
 
 /** 单条失败达到该次数即熔断（转 error，不再自动重试） */
@@ -98,6 +104,7 @@ const WRITE_DELAY: Record<SnapshotType, [number, number]> = {
   page: [400, 1200],
   image: [1500, 3500],
   module: [400, 1200],
+  template: [400, 1200],
 };
 
 /** 对账时每批处理的标题数 */
@@ -178,6 +185,7 @@ function emptyProgress(): SyncProgress {
 
 function typeOfNamespace(ns: number | undefined): SnapshotType | undefined {
   if (ns === MODULE_NAMESPACE) return "module";
+  if (ns === TEMPLATE_NAMESPACE) return "template";
   if (ns === FILE_NAMESPACE) return "image";
   if (ns === 0 || ns === undefined) return "page";
   return undefined;
@@ -260,8 +268,9 @@ export class SyncService {
 
   /** 推送子系统：队列 / 限流 / 配额都在这里，SyncService 只做转发 */
   private readonly notifications: NotificationService;
-  /** 模块变更检测：只比较版本并报工单，永不自动写目标站 */
-  private readonly moduleWatch: ModuleWatch;
+  /** 模块 / 模板变更检测：只比较版本并报工单，永不自动写目标站 */
+  private readonly moduleWatch: NamespaceWatch;
+  private readonly templateWatch: NamespaceWatch;
 
   constructor(
     private readonly ctx: Context,
@@ -272,7 +281,8 @@ export class SyncService {
     this.deltaCron = config.syncCron || "15 * * * *";
     this.fallbackCron = config.syncFallbackCron || "0 4 * * *";
     this.notifications = new NotificationService(config, wiki);
-    this.moduleWatch = new ModuleWatch(db, wiki);
+    this.moduleWatch = new NamespaceWatch(db, wiki, MODULE_WATCH);
+    this.templateWatch = new NamespaceWatch(db, wiki, TEMPLATE_WATCH);
 
     for (const meta of TASK_META) {
       this.runtimes.set(meta.id, {
@@ -315,14 +325,17 @@ export class SyncService {
     await this.refreshStats();
     this.publish(true);
 
-    // 模块检测：首次基线在后台跑（不阻塞启动）。基线全部入库后才会开始比对，
+    // 模块 / 模板检测：首次基线在后台跑（不阻塞启动）。基线全部入库后才会开始比对，
     // 所以这里只要失败就会在下次兜底同步时自动重试。
-    void this.moduleWatch.ensureBaseline().then((result) => {
-      if (!result.ok) {
-        logger.warn("[模块检测] 首次基线未完成，将在下次兜底同步时重试");
-      }
-    });
-
+    for (const watch of [this.moduleWatch, this.templateWatch]) {
+      void watch.ensureBaseline().then((result) => {
+        if (!result.ok) {
+          logger.warn(
+            `[${watch.label}检测] 首次基线未完成，将在下次兜底同步时重试`,
+          );
+        }
+      });
+    }
     // 快照为空 → 首次基线；上次完整对账没跑完（中途重启）也会重新补齐
     const empty = await this.db.isSnapshotEmpty();
     const neverReconciled = this.db.getLastReconcileAt() === undefined;
@@ -1000,8 +1013,11 @@ export class SyncService {
     }> = [];
     const lastEventSeq = new Map<string, number>();
     const records: ChangeItem[] = [];
-    /** 模块只做变更检测（不记录、不入队、不推送卡片），单独收集 */
-    const moduleCandidates = new Map<string, ModuleCandidate>();
+    /** 模块 / 模板只做变更检测（不记录、不入队、不推送卡片），单独收集 */
+    const watchedCandidates: Record<WatchKind, Map<string, WatchedCandidate>> = {
+      module: new Map(),
+      template: new Map(),
+    };
     let changes = 0;
     let eventSeq = 0;
 
@@ -1016,9 +1032,9 @@ export class SyncService {
         if (!title) continue;
         const type = typeOfNamespace(item.ns);
         if (!type) continue;
-        // 模块永远不自动写目标站：这里只收集候选，交给 ModuleWatch 比对版本
-        if (type === "module") {
-          collectModuleCandidate(moduleCandidates, item);
+        // 模块 / 模板永远不自动写目标站：只收集候选，交给 Watch 比对版本
+        if (type === "module" || type === "template") {
+          collectWatchedCandidate(watchedCandidates[type], item, type);
           continue;
         }
 
@@ -1183,18 +1199,22 @@ export class SyncService {
     }
     await this.db.setRecentChangesCursor(now.getTime());
 
-    // 模块变更只报警不写站：失败也不该影响页面 / 图片的增量结果
-    if (!this.moduleWatch.isBaselineReady()) {
-      // 基线还没完成（启动时 Wiki 可能尚未登录）：每小时顺带重试一次，
-      // 避免要等到第二天兜底才有基线
-      void this.moduleWatch.ensureBaseline();
-    } else if (moduleCandidates.size > 0) {
-      try {
-        await this.moduleWatch.detect(moduleCandidates);
-      } catch (error) {
-        logger.warn(
-          `[模块检测] 增量比对失败，本轮跳过：${getErrorMessage(error)}`,
-        );
+    // 模块 / 模板变更只报警不写站：失败也不该影响页面 / 图片的增量结果
+    for (const kind of ["module", "template"] as const) {
+      const watch = this.watchOf(kind);
+      const candidates = watchedCandidates[kind];
+      if (!watch.isBaselineReady()) {
+        // 基线还没完成（启动时 Wiki 可能尚未登录）：每小时顺带重试一次，
+        // 避免要等到第二天兜底才有基线
+        void watch.ensureBaseline();
+      } else if (candidates.size > 0) {
+        try {
+          await watch.detect(candidates);
+        } catch (error) {
+          logger.warn(
+            `[${watch.label}检测] 增量比对失败，本轮跳过：${getErrorMessage(error)}`,
+          );
+        }
       }
     }
 
@@ -1258,27 +1278,30 @@ export class SyncService {
     if (scope === "all" || scope === "image") {
       await this.reconcileImages(token, (next) => bump(next, "对账：图片"));
     }
-    // 模块：只检测源站版本变化并报工单，永远不写目标站。
+    // 模块 / 模板：只检测源站版本变化并报工单，永远不写目标站。
     // - `all`（每日兜底 / 首次基线）里顺带比对一次，补增量漏掉的变更
     // - 首次运行时先完成基线入库；基线没完成前不检测、不提醒
-    let moduleFound = 0;
+    let watchedFound = 0;
     if (scope === "all") {
-      try {
-        moduleFound = await this.moduleWatch.detectFull();
-      } catch (error) {
-        logger.warn(
-          `[模块检测] 兜底比对失败，本轮跳过：${getErrorMessage(error)}`,
-        );
+      for (const watch of [this.moduleWatch, this.templateWatch]) {
+        try {
+          watchedFound += await watch.detectFull();
+        } catch (error) {
+          logger.warn(
+            `[${watch.label}检测] 兜底比对失败，本轮跳过：${getErrorMessage(error)}`,
+          );
+        }
       }
     }
-    // 手动 `sync.reconcile module`：立即做一次全量检测（而不是按目标站漂移入队）
-    if (scope === "module") {
-      moduleFound = await this.moduleWatch.detectFull();
+    // 手动 `sync.reconcile module|template`：立即做一次全量检测
+    if (scope === "module" || scope === "template") {
+      const watch = this.watchOf(scope);
+      watchedFound = await watch.detectFull();
       report({
-        phase: "模块检测",
-        compared: moduleFound,
-        diffs: moduleFound,
-        message: `发现 ${moduleFound} 个模块变更（只提醒，不自动同步）`,
+        phase: `${watch.label}检测`,
+        compared: watchedFound,
+        diffs: watchedFound,
+        message: `发现 ${watchedFound} 个${watch.label}变更（只提醒，不自动同步）`,
       });
     }
 
@@ -1300,11 +1323,11 @@ export class SyncService {
 
     const prefix = trigger === "baseline" ? "首次基线" : "对账";
     const message =
-      scope === "module"
-        ? `模块检测：发现 ${moduleFound} 个变更（只提醒，不写目标站）`
+      scope === "module" || scope === "template"
+        ? `${this.watchOf(scope).label}检测：发现 ${watchedFound} 个变更（只提醒，不写目标站）`
         : `${prefix}：比对 ${compared.value} 条，差异 ${diffs.value} 条；` +
           `成功 ${drain.synced}、跳过 ${drain.skipped}、失败 ${drain.failed}` +
-          (moduleFound > 0 ? `；模块变更 ${moduleFound} 个` : "");
+          (watchedFound > 0 ? `；模块 / 模板变更 ${watchedFound} 个` : "");
     return { ...drain, message };
   }
 
@@ -1630,6 +1653,7 @@ export class SyncService {
       return this.syncImage(row.title, row.last_synced_version);
     }
     if (row.type === "module") return this.syncModule(row.title);
+    if (row.type === "template") return this.syncTemplate(row.title);
     return this.syncPage(row.title);
   }
 
@@ -1677,6 +1701,29 @@ export class SyncService {
     await this.wiki.savePage(
       "target",
       targetTitle,
+      source.content,
+      buildSyncSummary(user, source.revid),
+    );
+    return { success: true, reason: "synced", version: source.revid };
+  }
+
+  /** 模板同步：与模块同构，但不做 `Dev:` 路径映射 */
+  private async syncTemplate(title: string, user = DEFAULT_USER): Promise<ExecResult> {
+    const [source, target] = await Promise.all([
+      this.wiki.getPageContentWithRevision("source", title),
+      this.wiki.getPageContentWithRevision("target", title),
+    ]);
+
+    if (!source.revid && !source.content) {
+      return { success: true, reason: "source_missing", detail: "源站模板不存在" };
+    }
+    if (source.content && source.content === target.content) {
+      return { success: true, reason: "no_change", version: source.revid };
+    }
+
+    await this.wiki.savePage(
+      "target",
+      title,
       source.content,
       buildSyncSummary(user, source.revid),
     );
@@ -1920,6 +1967,12 @@ export class SyncService {
   async syncSingleModule(moduleTitle: string, user = "sync-bot"): Promise<SyncResult> {
     return this.forceSync("module", moduleTitle, () =>
       this.syncModule(moduleTitle, user),
+    );
+  }
+
+  async syncSingleTemplate(templateTitle: string, user = "sync-bot"): Promise<SyncResult> {
+    return this.forceSync("template", templateTitle, () =>
+      this.syncTemplate(templateTitle, user),
     );
   }
 
@@ -2173,8 +2226,8 @@ export class SyncService {
     const suffix =
       after?.sync_status === "error"
         ? `已熔断（连续失败 ${retry} 次），请在「已熔断」里重试或加入忽略名单`
-        : row.type === "module"
-          ? "模块不自动重试，请稍后再次点「立即同步」"
+        : row.type === "module" || row.type === "template"
+          ? `${row.type === "template" ? "模板" : "模块"}不自动重试，请稍后再次点「立即同步」`
           : `已重新排队，第 ${retry} 次自动重试`;
     return { ok: false, message: `${label} 同步失败：${detail}；${suffix}` };
   }
@@ -2245,31 +2298,54 @@ export class SyncService {
     return this.notifications.buildGitHubStyleMessage(changeItem);
   }
 
-  // ------------------------------------------------------------ 模块变更检测
+  // ------------------------------------------------------------ 模块 / 模板变更检测
 
-  /** 插件层注入「发现模块变更后怎么办」（建工单 + 推送） */
-  setModuleChangeReporter(reporter: ModuleChangeReporter | undefined): void {
-    this.moduleWatch.setReporter(reporter);
+  private watchOf(kind: WatchKind): NamespaceWatch {
+    return kind === "template" ? this.templateWatch : this.moduleWatch;
   }
 
-  moduleTicketState(): ModuleTicketState {
-    return this.moduleWatch.ticketState();
+  /** 插件层注入「发现变更后怎么办」（建工单 + 推送） */
+  setWatchedChangeReporter(
+    kind: WatchKind,
+    reporter: WatchedChangeReporter | undefined,
+  ): void {
+    this.watchOf(kind).setReporter(reporter);
   }
 
-  saveModuleTicketState(state: ModuleTicketState): Promise<void> {
-    return this.moduleWatch.saveTicketState(state);
+  watchedTicketState(kind: WatchKind): WatchedTicketState {
+    return this.watchOf(kind).ticketState();
   }
 
-  /** 工单关闭即视为源站与镜像站已同步：推进版本并清空工单状态 */
-  acknowledgeModuleTicket(ticketId?: number): Promise<number> {
-    return this.moduleWatch.acknowledge(ticketId);
+  saveWatchedTicketState(
+    kind: WatchKind,
+    state: WatchedTicketState,
+  ): Promise<void> {
+    return this.watchOf(kind).saveTicketState(state);
   }
 
-  /** 手动触发一次模块全量检测，返回发现的变化条数 */
+  /**
+   * 关单即视为源站与镜像站已同步：哪一类工单匹配就推进哪一类。
+   * 对普通工单（id 不匹配）不做任何事。
+   */
+  async acknowledgeClosedTicket(ticketId?: number): Promise<number> {
+    if (ticketId === undefined) return 0;
+    const moduleAcked = await this.moduleWatch.acknowledge(ticketId);
+    if (moduleAcked > 0) return moduleAcked;
+    return this.templateWatch.acknowledge(ticketId);
+  }
+
+  /** 手动触发一次全量检测，返回发现的变化条数 */
+  scanWatched(kind: WatchKind): Promise<number> {
+    return this.watchOf(kind).detectFull();
+  }
+
   scanModules(): Promise<number> {
     return this.moduleWatch.detectFull();
   }
 
+  scanTemplates(): Promise<number> {
+    return this.templateWatch.detectFull();
+  }
 
   // ------------------------------------------------------------ 结果上报
 
@@ -2296,43 +2372,6 @@ export class SyncService {
   }
 }
 
-
-/**
- * 把一条 recentchanges 记录转成模块候选。
- *
- * 只关心「正文编辑」和「删除」：移动会表现为「旧标题删除 + 新标题重新出现」，
- * 由全量兜底补齐，不在增量里做半套改名映射。
- */
-function collectModuleCandidate(
-  map: Map<string, ModuleCandidate>,
-  item: RecentChangeItem,
-): void {
-  const title = item.title?.trim();
-  if (!title) return;
-  const snapshotId = DatabaseService.snapshotIdOf("module", title);
-
-  if (item.type === "log") {
-    const logtype = (item.logtype ?? "").toLowerCase();
-    const action = (item.logaction ?? "").toLowerCase();
-    if (logtype === "delete" || action === "delete") {
-      map.set(snapshotId, {
-        revid: "",
-        deleted: true,
-        user: item.user,
-        comment: item.comment,
-        timestamp: item.timestamp,
-      });
-    }
-    return;
-  }
-
-  map.set(snapshotId, {
-    revid: String(item.revid ?? ""),
-    user: item.user,
-    comment: item.comment,
-    timestamp: item.timestamp,
-  });
-}
 
 function toChangeRecord(
   item: RecentChangeItem,

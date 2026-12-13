@@ -15,12 +15,13 @@
 - **双站点登录** — 同时登录 GG 原站与 bwiki，登录失败自动重试（3 次，间隔 5 秒）
 - **透明重登录** — 请求过程中一旦发现登录态失效（`assert=user`），自动重新登录并**重放该请求**，调用方无感知
 - **页面同步** — 单个页面 / 全量页面（全量仅保留为手动命令，不再定时跑）
-- **模块同步（只检测 + 人工处理）** — `Module:` 命名空间页面（含 `Dev:` → `Module:Dev/` 路径映射）
-  **永不自动写镜像站**：
+- **模块 / 模板同步（只检测 + 人工处理）** — `Module:`（828）与 `Template:`（10）命名空间
+  **永不自动写镜像站**（模块含 `Dev:` → `Module:Dev/` 路径映射）：
   - 首次运行只把源站当前版本记进快照当作基线，**不提醒**
-  - 之后每小时跟着 `recentchanges`、每天兜底做全量比对，发现源站版本变化就生成**一张汇总工单**，
-    列出需要处理的模块（同一时间只保留一张未关闭工单，已列过的模块不重复提醒）
-  - 管理员用 `sync.module` 逐个同步，或直接关单；**关单即视为源站与镜像站已同步**，版本自动推进
+  - 之后每小时跟着 `recentchanges`、每天兜底做全量比对，发现源站版本变化就生成**一张汇总工单**
+    （模块与模板各一张），列出需要处理的条目（同一时间只保留一张未关闭工单，已列过的条目不重复提醒）
+  - 管理员用 `sync.module` / `sync.template` 逐个同步，或直接关单；
+    **关单即视为源站与镜像站已同步**，版本自动推进
 - **图片同步** — 下载原站图片并上传到 bwiki，支持 SHA1 比对跳过与旧版本清理；
   上传 / 覆盖都会清掉历史版本，每日对账还会按限额补清升级前遗留的旧版本
 - **贡献者同步** — 单页 / 全量同步贡献者与最后修改时间
@@ -185,11 +186,13 @@ yarn add koishi-plugin-oni-sync-bot
 | `sync.status`               | -          | 查看快照统计、待同步 / 熔断数量、下次定时 | 1 |
 | `sync.page <pageTitle>`     | `sync`     | **强制同步**指定页面（忽略快照，但仍尊重忽略名单） | 4 |
 | `sync.module <moduleTitle>` | -          | **强制同步**指定模块（模块只能手动同步） | 2 |
+| `sync.template <tplTitle>`  | `sync.tpl` | **强制同步**指定模板（模板只能手动同步） | 2 |
 | `sync.image <imgTitle>`     | `sync.img` | **强制同步**指定图片 | 4 |
-| `sync.reconcile [scope]`    | `对账`     | 全量对账并入队；`scope` 为 `all`（页面 + 图片）/ `page` / `image` / `module` | 4 |
+| `sync.reconcile [scope]`    | `对账`     | 全量对账并入队；`scope` 为 `all`（页面 + 图片 + 模块/模板检测）/ `page` / `image` / `module` / `template` | 4 |
 | `sync.allpages`             | -          | 全量对账页面 → 找出差异 → 入队 | 4 |
 | `sync.allimages`            | `sync.allimgs` | 全量对账图片 → 找出差异 → 入队 | 4 |
 | `sync.allmodules`           | -          | 全量检测模块变更并生成工单（不写镜像站） | 2 |
+| `sync.alltemplates`         | -          | 全量检测模板变更并生成工单（不写镜像站） | 2 |
 | `sync.retryAlerts`          | -          | 重试全部已熔断条目 | 4 |
 | `sync.contributor <title>`  | -          | 同步指定页面的贡献者 | 4    |
 | `sync.allcontributors`      | -          | 同步所有页面的贡献者 | 4    |
@@ -292,7 +295,7 @@ yarn add koishi-plugin-oni-sync-bot
    停机十几天也只会在这一轮里产生差异，随后按队列上限逐轮补齐。
 6. **执行队列**：`page → image` 串行，每成功一条随机停顿（页面 0.4~1.2s、图片 1.5~3.5s），
    失败累计 `retry_count`，达到 3 次转 `error` 熔断并在控制台告警。
-   **模块不在自动队列里**：只有 `sync.module` 命令或控制台「立即同步」才会写模块。
+   **模块 / 模板不在自动队列里**：只有 `sync.module` / `sync.template` 命令或控制台「立即同步」才会写。
    图片上传返回 `fileexists-no-change` / `duplicate`（目标站已存在完全相同的文件）时**不算失败**：
    直接写回 sha1、标记 `synced`、计入「跳过」，`retry_count` 不会增加。
    目标站**不接受的文件类型**（如 `.webp` / `.ico` 的 `filetype-banned`）同样按「跳过」收敛，
@@ -561,6 +564,7 @@ src/
 │   ├── SyncService.ts        # 同步编排：全量 + 增量、任务状态机、运行记录
 │   ├── sync/protocol.ts      # 对外类型 / 错误类 / RunToken
 │   ├── sync/notifications.ts # 推送子系统：队列 / 限流 / 日周月配额 / 退避
+│   ├── sync/namespace-watch.ts # 模块 / 模板检测：基线、版本比对、工单状态
 │   ├── DatabaseService.ts    # 通用 CRUD（页面 / 变更 / 快照 / 忽略 / 运行 / 统计）
 │   ├── db/models.ts          # 表结构注册
 │   └── db/feedback.ts        # 反馈工单仓储（工单 + 讨论区）

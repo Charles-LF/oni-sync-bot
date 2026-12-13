@@ -373,7 +373,7 @@ export class ConsolePlugin {
 
     // 关单 = 管理员确认源站与镜像站已同步：模块工单要推进已确认版本
     try {
-      await ctx.oniSync.acknowledgeModuleTicket(id);
+      await ctx.oniSync.acknowledgeClosedTicket(id);
     } catch (error) {
       logger.warn(`[反馈] 关单后推进模块版本失败：${getErrorMessage(error)}`);
     }

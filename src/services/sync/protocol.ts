@@ -25,7 +25,7 @@ export type SyncTaskState =
   | "stopped";
 
 export type SyncTaskId = "delta" | "fallback" | "full";
-export type SyncScope = "all" | "page" | "image" | "module";
+export type SyncScope = "all" | "page" | "image" | "module" | "template";
 export type SyncLogLevel = "info" | "warn" | "error";
 
 export interface SyncProgress {

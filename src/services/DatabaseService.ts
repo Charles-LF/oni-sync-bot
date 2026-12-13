@@ -66,7 +66,10 @@ export interface SyncConfigRow {
 }
 
 /** 本地快照：一行 = 一个页面 / 图片 / 模块的“已同步到哪个源站版本” */
-export type SnapshotType = "page" | "image" | "module";
+/**
+ * 快照类型：页面 / 图片自动同步；模块与模板只检测变更、由人工同步。
+ */
+export type SnapshotType = "page" | "image" | "module" | "template";
 export type SnapshotStatus = "synced" | "pending" | "error";
 
 export interface SyncSnapshotRow {
@@ -321,6 +324,12 @@ export const SYNC_CONFIG_KEYS = {
   moduleTicketId: "module_ticket_id",
   /** 模块检测：该工单已经列过的模块（JSON：标题 → 版本） */
   moduleReportedChanges: "module_reported_changes",
+  /** 模板检测：首次基线是否已完整入库（有值 = 可以开始检测） */
+  templateBaselineAt: "template_baseline_at",
+  /** 模板检测：当前未关闭的模板工单 id */
+  templateTicketId: "template_ticket_id",
+  /** 模板检测：该工单已经列过的模板（JSON：标题 → 版本） */
+  templateReportedChanges: "template_reported_changes",
 } as const;
 
 /** 一次批量的插入上限 */
