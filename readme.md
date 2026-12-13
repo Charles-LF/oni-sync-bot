@@ -229,7 +229,7 @@ yarn add koishi-plugin-oni-sync-bot
 | `feedback <内容>` | `反馈` | 提交工单，返回工单号 | 0 |
 | `feedback.reply <工单号> <回复内容>` | `回复反馈` | 回复工单并回推提交者所在群（工单保持打开） | 2 |
 | `feedback.comment <工单号> <内容>` | `补充反馈` | 围绕工单讨论：提交者补充、管理员继续回复 | 0（限提交者 / 管理员） |
-| `feedback.close <工单号> [理由]` | `关闭工单` | 关单，之后不再接受补充 | `feedbackCloseAuthority`（默认 3） |
+| `feedback.close <工单号> <理由>` | `关闭工单` | 关单（**理由必填**），之后不再接受补充 | `feedbackCloseAuthority`（默认 2） |
 | `feedback.list` | `反馈列表` | 最近 10 条未关闭工单，QQ 下带「详情」按钮 | 2 |
 | `feedback.view <工单号>` | `反馈详情` | 工单详情 + 完整讨论，QQ 下带「补充 / 关单」按钮 | 0（限提交者 / 管理员） |
 
@@ -440,7 +440,7 @@ yarn add koishi-plugin-oni-sync-bot
 - **讨论（补充反馈）** — `feedback.comment <工单号> <内容>`（别名 `补充反馈`）：
   提交者可以补充截图 / 复现步骤，管理员可以用它继续回复；每次发言都写入讨论区
   `feedback_comments`。提交者发言会提醒管理员群，管理员发言会回推提交者所在群
-- **关单（权限可配）** — `feedback.close <工单号> [理由]`（别名 `关闭工单`），
+- **关单（权限可配）** — `feedback.close <工单号> <理由>`（别名 `关闭工单`，**理由必填**），
   最小权限由 `feedbackCloseAuthority` 控制（默认 **3**，即高于普通管理员命令的 2）；
   关单后写一条系统记录并拒绝后续补充
 - **回复（权限 2）** — `feedback.reply <工单号> <回复内容>`；控制台页面点「回复」走同一条后端逻辑
@@ -524,7 +524,7 @@ yarn add koishi-plugin-oni-sync-bot
 | `feedback/list`（别名 `get-feedbacks`） | 0 | `{ status?, offset?, limit?, keyword? }` → `{ entries, total, pendingTotal, repliedTotal, closedTotal }` |
 | `feedback/reply`（别名 `reply-feedback`） | 4 | `{ id, replyContent, adminId? }` → `{ ok, message, entry }` |
 | `feedback/comments` | 0 | `{ id }` → `FeedbackCommentRow[]`（讨论区，按时间正序） |
-| `feedback/close` | 4 | `{ id, reason?, adminId? }` → `{ ok, message, entry }` |
+| `feedback/close` | 4 | `{ id, reason, adminId? }`（reason 必填）→ `{ ok, message, entry }` |
 
 ### 同步运维面板
 
@@ -760,7 +760,7 @@ commit message 只影响 Release notes 的可读性，不参与版本判断；�
 | 控制台里的待同步 / 熔断条目：重试、立即同步、忽略 | **2** |
 | 控制台的忽略规则增删、`sync.module` / `sync.ignore.*` 命令 | **2** |
 | 工单回复 / 列表 / 管理 | **2** |
-| 工单关单（`feedback.close`，可用 `feedbackCloseAuthority` 调整） | **3** |
+| 工单关单（`feedback.close`，可用 `feedbackCloseAuthority` 调整） | **2** |
 | 查看频道默认权限（`channel.authority`） | **1** |
 | 设置 / 清除频道默认权限（`channel.authority.set` / `clear`） | **4** |
 | 清空页面缓存（`update.delete`） | **4** |

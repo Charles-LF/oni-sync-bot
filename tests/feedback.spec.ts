@@ -199,6 +199,15 @@ describe("反馈工单：数据库层", () => {
     await assert.rejects(() => service.closeFeedback(999, "Charles"), /不存在/);
   });
 
+  it("关单理由必填：空理由会被拒绝且不改变工单状态", async () => {
+    const { service } = createService();
+    const row = await service.createFeedback({ userId: "u", channelId: "c", content: "问题" });
+
+    await assert.rejects(() => service.closeFeedback(row.id, "admin", "   "), /理由不能为空/);
+    const still = await service.getFeedback(row.id);
+    assert.equal(still?.status, "pending", "关单失败时不得落库");
+  });
+
   it("未关闭列表按提交时间正序，且排除已关闭工单", async () => {
     const { service, db } = createService();
     await service.createFeedback({ userId: "u1", channelId: "c", content: "A" });
@@ -208,7 +217,7 @@ describe("反馈工单：数据库层", () => {
     feedbackRows(db)[0].createdAt = 3000;
     feedbackRows(db)[1].createdAt = 1000;
     feedbackRows(db)[2].createdAt = 2000;
-    await service.closeFeedback(closedRow.id, "admin");
+    await service.closeFeedback(closedRow.id, "admin", "已处理");
 
     const list = await service.listOpenFeedbacks(10);
     assert.deepEqual(list.map((row) => row.content), ["B", "A"]);
@@ -222,7 +231,7 @@ describe("反馈工单：数据库层", () => {
     const replied = await service.createFeedback({ userId: "u3", channelId: "c", content: "已回" });
     const closed = await service.createFeedback({ userId: "u4", channelId: "c", content: "关掉" });
     await service.replyFeedback(replied.id, "收到", "admin");
-    await service.closeFeedback(closed.id, "admin");
+    await service.closeFeedback(closed.id, "admin", "已处理");
 
     const now = Date.now();
     feedbackRows(db).find((row) => row.id === old.id)!.createdAt = now - 48 * 3600_000;

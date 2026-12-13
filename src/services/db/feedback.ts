@@ -242,12 +242,18 @@ export class FeedbackRepository {
     if (!row) throw new Error(`工单 #${id} 不存在`);
     if (row.status === "closed") throw new Error(`工单 #${id} 已经关闭`);
 
+    // 关单理由必填：它是唯一的结单依据（关单视为双方已同步 / 问题已处理）
+    const reasonText = String(reason ?? "").trim();
+    if (!reasonText) {
+      throw new Error("关单理由不能为空（例如：已修复 / 重复反馈）");
+    }
+
     const at = Date.now();
     const patch = {
       status: "closed" as FeedbackStatus,
       closedBy: String(closedBy ?? ""),
       closedAt: at,
-      closeReason: String(reason ?? "").trim(),
+      closeReason: reasonText,
     };
     await this.ctx.database.set("feedbacks", { id }, patch);
     await this.ctx.database.create("feedback_comments", {

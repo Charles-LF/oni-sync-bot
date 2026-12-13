@@ -563,14 +563,14 @@ export class FeedbackPlugin {
     ctx
       .command(
         "feedback.close <id:number> [reason:text]",
-        "关闭工单（只有管理员及以上的权限可以关单）",
+        "关闭工单（理由必填；只有管理员及以上的权限可以关单）",
         { authority: this.closeAuthority },
       )
       .alias("关闭工单")
       .action(async ({ session }, id, reason = "") => {
         const feedbackId = Number(id);
         if (!Number.isInteger(feedbackId) || feedbackId <= 0) {
-          return "📖 用法：关闭工单 <工单号> [理由]";
+          return "📖 用法：关闭工单 <工单号> <理由>（理由必填）";
         }
 
         try {

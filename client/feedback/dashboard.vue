@@ -211,15 +211,18 @@
                 />
               </template>
 
-              <!-- 关单：只有关单理由框 -->
+              <!-- 关单：只有关单理由框（必填） -->
               <template v-else>
-                <label class="field-label">关单理由（可留空）</label>
+                <label class="field-label">关单理由（必填）</label>
                 <el-input
                   v-model="closeReason"
                   size="small"
+                  maxlength="200"
                   placeholder="如：已修复 / 重复反馈"
                 />
-                <p class="mode-hint">关闭后工单不再接受补充，并通知提交者。</p>
+                <p class="mode-hint">
+                  关闭后工单不再接受补充，并通知提交者。关单即视为问题已处理。
+                </p>
               </template>
 
               <label class="field-label">管理员标识（可选，记录到工单里）</label>
@@ -233,7 +236,7 @@
             <button
               v-if="isOpen && mode === 'close'"
               class="btn danger"
-              :disabled="busy"
+              :disabled="busy || !closeReason.trim()"
               @click="submitClose"
             >
               {{ busy ? "提交中…" : "确认关闭工单" }}
@@ -438,12 +441,13 @@ async function loadComments(id: number): Promise<void> {
 
 async function submitClose(): Promise<void> {
   const row = active.value;
-  if (!row || busy.value) return;
+  const reason = closeReason.value.trim();
+  if (!row || !reason || busy.value) return;
 
   busy.value = true;
   const result = await call<FeedbackReplyResult>("feedback/close", {
     id: row.id,
-    reason: closeReason.value.trim() || undefined,
+    reason,
     adminId: adminId.value.trim() || undefined,
   });
   busy.value = false;
