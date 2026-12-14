@@ -29,7 +29,6 @@ import {
 export * from "./sync/protocol";
 import {
   RunToken,
-  SyncAbortedError,
   SyncBusyError,
   type ControlResult,
   type NotificationSender,
@@ -46,16 +45,15 @@ import {
   type SyncPanelSnapshot,
   type SyncPanelStatus,
   type SyncPhaseSetter,
-  type SyncProgress,
   type SyncReporter,
   type SyncResult,
-  type SyncRunner,
   type SyncRunSummary,
   type SyncScope,
   type SyncTaskDetail,
   type SyncTaskId,
   type SyncTaskMeta,
-  type SyncTaskState,
+  type TaskRuntime,
+  emptyProgress,
 } from "./sync/protocol";
 import { NotificationService } from "./sync/notifications";
 import {
@@ -64,6 +62,14 @@ import {
   runReconcile,
 } from "./sync/reconcile";
 import { runDelta } from "./sync/delta";
+import {
+  control,
+  ensureReady,
+  startDelta,
+  startFallback,
+  startReconcile,
+  startTask,
+} from "./sync/control";
 import {
   cleanupImageVersions,
   drainQueue,
@@ -126,38 +132,12 @@ const TASK_META: SyncTaskMeta[] = [
   },
 ];
 
-interface TaskRuntime extends SyncTaskMeta {
-  state: SyncTaskState;
-  progress: SyncProgress;
-  startedAt?: number;
-  finishedAt?: number;
-  lastError?: string;
-  lastSummary?: string;
-  lastTrigger?: string;
-  token?: RunToken;
-  stopping: boolean;
-}
-
 interface ExecResult {
   success: boolean;
   reason?: string;
   detail?: string;
   /** 成功时源站的新版本（revid / sha1），写回快照 */
   version?: string;
-}
-
-function emptyProgress(): SyncProgress {
-  return {
-    phase: "空闲",
-    current: 0,
-    total: 0,
-    compared: 0,
-    diffs: 0,
-    synced: 0,
-    skipped: 0,
-    failed: 0,
-    message: "",
-  };
 }
 
 function randomDelay(type: SnapshotType): number {
@@ -211,11 +191,11 @@ class RunRecorder implements SyncReporter {
  * 不接收命令、不碰 session；推送只依赖插件注入的 `NotificationSender`。
  */
 export class SyncService {
-  private readonly runtimes = new Map<SyncTaskId, TaskRuntime>();
+  readonly runtimes = new Map<SyncTaskId, TaskRuntime>();
   private version = 0;
   private notifyTimer?: () => void;
   private statusListener?: (status: SyncPanelStatus) => void;
-  private logSink?: (event: SyncLogEvent) => void;
+  logSink?: (event: SyncLogEvent) => void;
   private statusCache: {
     logCount?: number;
     snapshotCount?: number;
@@ -223,7 +203,7 @@ export class SyncService {
     errorCount?: number;
     ignoreCount?: number;
   } = {};
-  private readonly latestRunIds = new Map<SyncTaskId, string>();
+  readonly latestRunIds = new Map<SyncTaskId, string>();
 
   private readonly deltaCron: string;
   private readonly fallbackCron: string;
@@ -411,7 +391,7 @@ export class SyncService {
     return status;
   }
 
-  private snapshot(): SyncPanelSnapshot {
+  snapshot(): SyncPanelSnapshot {
     return {
       tasks: [...this.runtimes.values()].map((runtime) => ({
         id: runtime.id,
@@ -431,7 +411,7 @@ export class SyncService {
     };
   }
 
-  private get activeId(): SyncTaskId | undefined {
+  get activeId(): SyncTaskId | undefined {
     for (const runtime of this.runtimes.values()) {
       if (
         runtime.state === "reconciling" ||
@@ -552,314 +532,45 @@ export class SyncService {
     return sleep(randomDelay(type));
   }
 
-  // ------------------------------------------------------------ 控制
+  // ------------------------------------------------------------ 控制（实现见 ./sync/control.ts）
 
-  async control(payload: SyncControlPayload): Promise<ControlResult> {
-    const { taskId, action } = payload;
-
-    if (action === "start") {
-      if (taskId !== "full") {
-        return {
-          ok: false,
-          message:
-            taskId === "delta"
-              ? "增量对账由代码自动调度，不支持手动启动"
-              : "兜底扫描由代码自动调度，不支持手动启动",
-          status: this.snapshot(),
-        };
-      }
-      return this.startReconcile("all", "console", true);
-    }
-
-    const result =
-      action === "pause"
-        ? this.pause(taskId)
-        : action === "resume"
-          ? this.resume(taskId)
-          : this.stop(taskId);
-    return { ...result, status: this.snapshot() };
+  control(payload: SyncControlPayload): Promise<ControlResult> {
+    return control(this, payload);
   }
 
-  /** 增量对账：cron 与 `sync.incrementalUpdate` 命令共用 */
-  async startDelta(trigger: string): Promise<ControlResult> {
-    return this.startTask("delta", trigger, (token, report, setPhase, recorder) =>
-      this.runDelta(token, report, setPhase, recorder),
-    );
+  startDelta(trigger: string): Promise<ControlResult> {
+    return startDelta(this, trigger);
   }
 
-  /** 每日兜底 / 首次基线：全量元数据比对 */
-  async startFallback(trigger: string): Promise<ControlResult> {
-    return this.startTask("fallback", trigger, (token, report, setPhase, recorder) =>
-      this.runReconcile("all", token, report, setPhase, trigger, recorder),
-    );
+  startFallback(trigger: string): Promise<ControlResult> {
+    return startFallback(this, trigger);
   }
 
-  /** 手动全量对账（命令与控制台共用） */
-  async startReconcile(
+  startReconcile(
     scope: SyncScope,
     trigger = "command",
     manual = false,
   ): Promise<ControlResult> {
-    return this.startTask(
-      "full",
-      trigger,
-      (token, report, setPhase, recorder) =>
-        this.runReconcile(scope, token, report, setPhase, trigger, recorder),
-      manual,
-    );
+    return startReconcile(this, scope, trigger, manual);
   }
 
-  private async startTask(
-    id: SyncTaskId,
+  startTask(
+    taskId: SyncTaskId,
     trigger: string,
-    runner: SyncRunner,
-    manual = false,
+    runner: Parameters<typeof startTask>[3],
+    manual = true,
   ): Promise<ControlResult> {
-    const runtime = this.runtimes.get(id);
-    if (!runtime) {
-      return { ok: false, message: `未知任务：${id}`, status: this.snapshot() };
-    }
-    if (manual && !runtime.controllable) {
-      return {
-        ok: false,
-        message: `${runtime.label}由代码自动调度，不支持手动启动`,
-        status: this.snapshot(),
-      };
-    }
-    if (this.isLocked) {
-      return {
-        ok: false,
-        message: `「${this.lockLabel}」正在运行，请稍后再试`,
-        status: this.snapshot(),
-      };
-    }
-    if (runtime.state === "paused") return this.resume(id);
-    if (
-      runtime.state === "reconciling" ||
-      runtime.state === "syncing"
-    ) {
-      return {
-        ok: false,
-        message: `${runtime.label}已在运行`,
-        status: this.snapshot(),
-      };
-    }
-
-    const active = this.activeId;
-    if (active && active !== id) {
-      const busy = this.runtimes.get(active)!;
-      if (!busy.controllable) {
-        return {
-          ok: false,
-          message: `「${busy.label}」正在运行，请稍后再试`,
-          status: this.snapshot(),
-        };
-      }
-      busy.token?.pause();
-      busy.state = "paused";
-      busy.progress.message = `因启动「${runtime.label}」而自动暂停，可稍后继续`;
-      this.log(busy.id, "info", `「${busy.label}」让路给「${runtime.label}」`);
-    }
-
-    const ready = await this.ensureReady();
-    if (!ready.ok) {
-      return { ok: false, message: ready.message, status: this.snapshot() };
-    }
-
-    const token = new RunToken();
-    runtime.token = token;
-    runtime.state = "reconciling";
-    runtime.stopping = false;
-    runtime.progress = { ...emptyProgress(), phase: "准备", message: "任务已启动" };
-    runtime.startedAt = Date.now();
-    runtime.finishedAt = undefined;
-    runtime.lastError = undefined;
-    runtime.lastTrigger = trigger;
-    this.publish(true);
-
-    this.log(runtime.id, "info", `已启动「${runtime.label}」（触发方式：${trigger}）`);
-    void this.executeTask(runtime, token, runner);
-    return {
-      ok: true,
-      message: `${runtime.label}已启动`,
-      status: this.snapshot(),
-    };
+    return startTask(this, taskId, trigger, runner, manual);
   }
 
-  private async executeTask(
-    runtime: TaskRuntime,
-    token: RunToken,
-    runner: SyncRunner,
-  ): Promise<void> {
-    const recorder = await this.createRecorder(runtime.id, runtime.lastTrigger ?? "");
-    try {
-      const summary = await this.withSyncLock(runtime.label, () =>
-        runner(
-          token,
-          (patch) => this.reportProgress(runtime, patch),
-          (phase) => {
-            runtime.state = phase;
-            this.publish(true);
-          },
-          recorder,
-        ),
-      );
-      runtime.lastSummary = summary.message;
-      runtime.progress = {
-        ...runtime.progress,
-        current: runtime.progress.total || runtime.progress.current,
-        message: summary.message,
-      };
-      runtime.state = "idle";
-      this.log(runtime.id, "info", `「${runtime.label}」完成：${summary.message}`);
-      await recorder.finish({
-        state: "completed",
-        message: summary.message,
-        total: runtime.progress.total,
-        synced: summary.synced,
-        skipped: summary.skipped,
-        failed: summary.failed,
-      });
-      await this.saveLastResult(runtime.id, summary.message);
-    } catch (error) {
-      if (error instanceof SyncAbortedError) {
-        runtime.state = "stopped";
-        const { current, total } = runtime.progress;
-        const detail =
-          runtime.progress.message &&
-          !runtime.progress.message.startsWith("正在停止")
-            ? ` · ${runtime.progress.message}`
-            : "";
-        runtime.progress.message = `已停止（已处理 ${current}/${total || "?"}）${detail}`;
-        this.log(
-          runtime.id,
-          "warn",
-          `「${runtime.label}」已停止（已处理 ${current}/${total || "?"}）`,
-        );
-        await recorder.finish({
-          state: "stopped",
-          message: runtime.progress.message,
-        });
-      } else {
-        runtime.state = "idle";
-        runtime.lastError = getErrorMessage(error);
-        this.log(runtime.id, "error", `「${runtime.label}」失败：${runtime.lastError}`);
-        await recorder.finish({
-          state: "failed",
-          message: runtime.lastError,
-        });
-      }
-    } finally {
-      runtime.stopping = false;
-      runtime.token = undefined;
-      runtime.finishedAt = Date.now();
-      await this.refreshStats();
-      this.publish(true);
-    }
+  ensureReady(): Promise<{ ok: boolean; message: string }> {
+    return ensureReady(this);
   }
 
-  private pause(id: SyncTaskId): ControlResult {
-    const runtime = this.checkControllable(id, "暂停");
-    if ("message" in runtime) return runtime;
-    if (runtime.state !== "reconciling" && runtime.state !== "syncing") {
-      return {
-        ok: false,
-        message:
-          runtime.state === "paused" ? "任务已处于暂停状态" : "当前没有运行中的任务",
-        status: this.snapshot(),
-      };
-    }
-    runtime.token?.pause();
-    runtime.state = "paused";
-    runtime.progress.message = "已暂停，点击「继续」恢复";
-    this.publish(true);
-    this.log(runtime.id, "info", `「${runtime.label}」已暂停`);
-    return { ok: true, message: "已暂停", status: this.snapshot() };
-  }
-
-  private resume(id: SyncTaskId): ControlResult {
-    const runtime = this.checkControllable(id, "继续");
-    if ("message" in runtime) return runtime;
-    if (runtime.state !== "paused") {
-      return {
-        ok: false,
-        message: "当前没有暂停中的任务",
-        status: this.snapshot(),
-      };
-    }
-    runtime.token?.resume();
-    runtime.state = "syncing";
-    runtime.progress.message = "已继续";
-    this.publish(true);
-    this.log(runtime.id, "info", `「${runtime.label}」已继续`);
-    return { ok: true, message: "已继续", status: this.snapshot() };
-  }
-
-  private stop(id: SyncTaskId): ControlResult {
-    const runtime = this.checkControllable(id, "停止");
-    if ("message" in runtime) return runtime;
-    if (runtime.state !== "reconciling" && runtime.state !== "syncing" && runtime.state !== "paused") {
-      return {
-        ok: false,
-        message: "当前没有运行中的任务",
-        status: this.snapshot(),
-      };
-    }
-    runtime.stopping = true;
-    runtime.token?.abort();
-    runtime.progress.message = "正在停止…（等待当前请求结束）";
-    this.publish(true);
-    this.log(runtime.id, "info", `「${runtime.label}」收到停止请求`);
-    return { ok: true, message: "正在停止", status: this.snapshot() };
-  }
-
-  private checkControllable(
-    id: SyncTaskId,
-    action: string,
-  ): TaskRuntime | ControlResult {
-    const runtime = this.runtimes.get(id);
-    if (!runtime) {
-      return { ok: false, message: `未知任务：${id}`, status: this.snapshot() };
-    }
-    if (!runtime.controllable) {
-      return {
-        ok: false,
-        message: `${runtime.label}由代码自动调度，不支持${action}`,
-        status: this.snapshot(),
-      };
-    }
-    return runtime;
-  }
-
-  private reportProgress(runtime: TaskRuntime, patch: Partial<SyncProgress>): void {
-    runtime.progress = { ...runtime.progress, ...patch };
-    this.publish(false);
-  }
-
-  private log(id: SyncTaskId, level: SyncLogLevel, message: string): void {
-    this.logSink?.({
-      runId: this.latestRunIds.get(id) ?? `task-${id}`,
-      taskId: id,
-      level,
-      message,
-      at: Date.now(),
-      seq: 0,
-    });
-    logger.debug(`[同步任务] ${message}`);
-  }
-
-  private async ensureReady(): Promise<{ ok: boolean; message: string }> {
-    const ready = await this.wiki.ensureReady();
-    if (ready.gg && ready.bwiki) return { ok: true, message: "" };
-    return {
-      ok: false,
-      message: `Wiki 机器人未就绪（WIKIGG ${ready.gg ? "✅" : "❌"} / bwiki ${ready.bwiki ? "✅" : "❌"}）`,
-    };
-  }
 
   // ------------------------------------------------------------ 运行记录
 
-  private async createRecorder(
+  async createRecorder(
     taskId: SyncTaskId,
     trigger: string,
   ): Promise<RunRecorder> {
@@ -932,7 +643,7 @@ export class SyncService {
     }
   }
 
-  private async saveLastResult(taskId: SyncTaskId, summary: string): Promise<void> {
+  async saveLastResult(taskId: SyncTaskId, summary: string): Promise<void> {
     try {
       await this.db.setConfig(
         `${SYNC_CONFIG_KEYS.lastResultPrefix}${taskId}`,
@@ -945,7 +656,7 @@ export class SyncService {
 
   // ------------------------------------------------------------ 增量对账（实现见 ./sync/delta.ts）
 
-  private runDelta(
+  runDelta(
     token: RunToken,
     report: ProgressReporter,
     setPhase: SyncPhaseSetter,
@@ -957,7 +668,7 @@ export class SyncService {
 
   // ------------------------------------------------------------ 全量对账（实现见 ./sync/reconcile.ts）
 
-  private runReconcile(
+  runReconcile(
     scope: SyncScope,
     token: RunToken,
     report: ProgressReporter,

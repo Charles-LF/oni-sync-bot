@@ -299,3 +299,30 @@ export class SyncAbortedError extends Error {
     this.name = "SyncAbortedError";
   }
 }
+
+/** 单个任务在内存中的运行态（由 SyncService 维护） */
+export interface TaskRuntime extends SyncTaskMeta {
+  state: SyncTaskState;
+  progress: SyncProgress;
+  startedAt?: number;
+  finishedAt?: number;
+  lastError?: string;
+  lastSummary?: string;
+  lastTrigger?: string;
+  token?: RunToken;
+  stopping: boolean;
+}
+
+export function emptyProgress(): SyncProgress {
+  return {
+    phase: "空闲",
+    current: 0,
+    total: 0,
+    compared: 0,
+    diffs: 0,
+    synced: 0,
+    skipped: 0,
+    failed: 0,
+    message: "",
+  };
+}

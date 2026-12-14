@@ -565,15 +565,30 @@ src/
 ├── index.ts                  # 极简组合根：创建服务 → ctx.set → ctx.plugin 各插件
 ├── config.ts                 # 配置的唯一声明处（账号 / 站点 / 通知 / 定时 / 同步）
 ├── services/                 # 核心服务层：只处理业务逻辑，绝对不包含 session.send
-│   ├── WikiService.ts        # 封装 Mwn：登录 / 页面读写 / Diff / 图片 / recentchanges
-│   ├── wiki/types.ts         # Wiki 数据结构（同步层只依赖类型，不拖入 mwn）
-│   ├── SyncService.ts        # 同步编排：全量 + 增量、任务状态机、运行记录
-│   ├── sync/protocol.ts      # 对外类型 / 错误类 / RunToken
-│   ├── sync/notifications.ts # 推送子系统：队列 / 限流 / 日周月配额 / 退避
-│   ├── sync/namespace-watch.ts # 模块 / 模板检测：基线、版本比对、工单状态
-│   ├── DatabaseService.ts    # 通用 CRUD（页面 / 变更 / 快照 / 忽略 / 运行 / 统计）
-│   ├── db/models.ts          # 表结构注册
-│   └── db/feedback.ts        # 反馈工单仓储（工单 + 讨论区）
+│   ├── WikiService.ts        # 登录 / 生命周期 / 页面读写入口（转发 wiki/*）
+│   ├── wiki/
+│   │   ├── types.ts          # Wiki 数据结构（同步层只依赖类型，不拖入 mwn）
+│   │   ├── content.ts        # 正文 / 元数据 / 图片上传与旧版本清理
+│   │   ├── helpers.ts        # 编辑摘要标记、标题归一化、重登录代理
+│   │   └── constants.ts      # User-Agent 等常量
+│   ├── SyncService.ts        # 同步编排与状态：锁 / 状态面板 / 运行记录 / 对外查询
+│   ├── sync/
+│   │   ├── protocol.ts       # 对外类型 / 错误类 / RunToken / TaskRuntime
+│   │   ├── control.ts        # 任务控制：启动 / 暂停 / 继续 / 停止
+│   │   ├── delta.ts          # 最近更改增量对账
+│   │   ├── reconcile.ts      # 全量对账（页面 / 图片）
+│   │   ├── executor.ts       # 同步队列执行与手动同步
+│   │   ├── notifications.ts  # 推送子系统：队列 / 限流 / 日周月配额 / 退避
+│   │   ├── namespace-watch.ts # 模块 / 模板检测：基线、版本比对、工单状态
+│   │   └── constants.ts      # 批次大小 / 熔断阈值等
+│   ├── DatabaseService.ts    # 数据访问入口（转发 db/* + 页面 / 变更 / 统计）
+│   └── db/
+│       ├── models.ts         # 表结构注册
+│       ├── feedback.ts       # 反馈工单仓储（工单 + 讨论区）
+│       ├── snapshots.ts      # 同步快照仓储
+│       ├── runs.ts           # 运行记录仓储
+│       ├── ignore.ts         # 忽略规则仓储
+│       └── shared.ts         # 写入分片常量 + 配置键
 ├── plugins/                  # 交互插件层：接命令、调服务、发消息
 │   ├── shared/
 │   │   ├── usage.ts            # 命令提示：缺参追问、可复制用法、正整数解析
@@ -608,6 +623,7 @@ tests/                        # 单元测试（纯函数 + 服务层）
 client/shared/                # 前端共用：rpc 薄封装、时间格式化、抽屉样式
 client/onisync/               # 同步运维前端
 ├── dashboard.vue             # 首页组合：快照概览 / 任务卡片 / 忽略规则 / 最近更改
+├── dashboard.scss            # 同步运维页样式（外置）
 ├── components/
 │   ├── TaskDetailDrawer.vue  # 任务详情抽屉（条目列表 + 实时日志）
 │   ├── ChangeDiffDrawer.vue  # 最近更改 diff 抽屉
@@ -619,6 +635,7 @@ client/wiki/                  # Wiki 数据看板（独立侧边栏入口）
 └── types.ts                  # RankResult 等接口类型
 client/feedback/              # 反馈工单（独立侧边栏入口）
 ├── dashboard.vue             # 待处理 / 已回复 Tab + 表格 + 回复 / 关单双模式弹窗
+├── dashboard.scss            # 反馈工单页样式（外置）
 └── types.ts                  # 工单接口类型
 ```
 
