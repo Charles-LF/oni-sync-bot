@@ -259,6 +259,7 @@ function mergeDetail(next: SyncTaskDetail, reset: boolean): void {
   const task = props.task;
   if (!task) return;
   adoptRun(next.run.id, reset);
+  const before = logKeys.size;
   for (const row of next.logs) {
     const seq = row.id
       ? Number(row.id.slice(row.id.lastIndexOf("#") + 1))
@@ -272,8 +273,11 @@ function mergeDetail(next: SyncTaskDetail, reset: boolean): void {
       seq: Number.isFinite(seq) ? seq : 0,
     });
   }
-  orderLogs();
-  if (tab.value === "logs") scrollLogs();
+  // 没有新日志时不动列表：避免每 3 秒轮询都重排 / 重绘 / 强制滚动到底部
+  if (logKeys.size !== before) {
+    orderLogs();
+    if (tab.value === "logs") scrollLogs();
+  }
 }
 
 async function refresh(reset: boolean): Promise<void> {
@@ -333,11 +337,17 @@ function close(): void {
   emit("close");
 }
 
+// 用原始值做 watch：运行中状态推送会不断替换 props.task 对象，
+// 若监听返回数组 / 对象引用，每次推送都会触发一次 start()，导致抽屉反复清空闪烁。
+// 关闭时统一返回空串，保证「关闭 → 再打开同一任务」也能触发切换。
 watch(
-  () => [props.open, props.task?.id] as const,
-  ([open]) => {
-    if (open) start();
-    else stopTimer();
+  () => (props.open ? (props.task?.id ?? "") : ""),
+  (key) => {
+    if (!props.open || !key) {
+      stopTimer();
+      return;
+    }
+    start();
   },
   { immediate: true },
 );
