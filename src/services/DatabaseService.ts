@@ -1,19 +1,10 @@
 import { Context } from "koishi";
 import { registerSyncModels } from "./db/models";
 import { FeedbackRepository } from "./db/feedback";
-import {
-  DEFAULT_IGNORE_RULES,
-  DuplicateIgnoreRuleError,
-  IgnoreRuleNotFoundError,
-  IgnoreRuleSet,
-  IGNORE_SEED_VERSION,
-  normalizeIgnoreName,
-  parseIgnoreType,
-  requireIgnoreName,
-  type IgnoreRule,
-  type IgnoreType,
-  type StoredIgnoreRule,
-} from "../utils/ignore";
+import { SnapshotRepository } from "./db/snapshots";
+import { RunRepository, createRunId as makeRunId } from "./db/runs";
+import { IgnoreRepository } from "./db/ignore";
+import { SYNC_CONFIG_KEYS, WRITE_CHUNK } from "./db/shared";
 import { getErrorMessage, logger, generatePinyinInfo } from "../utils/tools";
 import { formatWikiTime } from "../utils/format";
 import { withRetry } from "../utils/async";
@@ -305,37 +296,10 @@ declare module "koishi" {
 }
 
 /** `sync_config` 里用到的键集中在此 */
-export const SYNC_CONFIG_KEYS = {
-  /**
-   * recentchanges 的查询游标（只是省流量的起点，**不是正确性水位**）。
-   * 漏掉的变更由每日兜底对账与快照比对补齐。
-   */
-  recentChangesCursor: "recent_changes_cursor",
-  /** 上次完整对账完成时间 */
-  lastReconcileAt: "last_reconcile_at",
-  /** 页面内容校验的轮转位置（无 rev 标记的页面按批次分批校验） */
-  pageVerifySkip: "page_verify_skip",
-  /** v2 前缀：早期版本写下的结果文案不再展示 */
-  lastResultPrefix: "last_result:v2:",
-  ignoreSeedVersion: "ignore_seed_version",
-  /** 一次性迁移标记：模块改为「只手动同步」后清掉旧的模块快照 */
-  moduleManualOnly: "module_manual_only",
-  /** 模块检测：首次基线是否已完整入库（有值 = 可以开始检测） */
-  moduleBaselineAt: "module_baseline_at",
-  /** 模块检测：当前未关闭的模块工单 id */
-  moduleTicketId: "module_ticket_id",
-  /** 模块检测：该工单已经列过的模块（JSON：标题 → 版本） */
-  moduleReportedChanges: "module_reported_changes",
-  /** 模板检测：首次基线是否已完整入库（有值 = 可以开始检测） */
-  templateBaselineAt: "template_baseline_at",
-  /** 模板检测：当前未关闭的模板工单 id */
-  templateTicketId: "template_ticket_id",
-  /** 模板检测：该工单已经列过的模板（JSON：标题 → 版本） */
-  templateReportedChanges: "template_reported_changes",
-} as const;
+export { SYNC_CONFIG_KEYS } from "./db/shared";
+
 
 /** 一次批量的插入上限 */
-const WRITE_CHUNK = 200;
 /** 写满这么多条才做一次裁剪 */
 const TRIM_EVERY = 200;
 /** 查询日志保留上限 / 每写多少条检查一次裁剪 */
@@ -377,10 +341,19 @@ export class DatabaseService {
   private queryLogWrites = 0;
   /** 反馈工单领域（工单 + 讨论区），实现在 ./db/feedback.ts */
   private readonly feedbackRepo: FeedbackRepository;
+  /** 同步快照领域，实现在 ./db/snapshots.ts */
+  private readonly snapshotsRepo: SnapshotRepository;
+  /** 运行记录领域，实现在 ./db/runs.ts */
+  private readonly runsRepo: RunRepository;
+  /** 忽略规则领域，实现在 ./db/ignore.ts */
+  private readonly ignoreRepo: IgnoreRepository;
 
   constructor(private readonly ctx: Context) {
     registerSyncModels(ctx);
     this.feedbackRepo = new FeedbackRepository(ctx);
+    this.snapshotsRepo = new SnapshotRepository(ctx);
+    this.runsRepo = new RunRepository(ctx);
+    this.ignoreRepo = new IgnoreRepository(ctx);
   }
 
   // ------------------------------------------------------------ 页面索引
@@ -809,457 +782,143 @@ export class DatabaseService {
   }
 
   /** 快照是否为空：为空说明需要跑一次首次基线（Baseline） */
-  async isSnapshotEmpty(): Promise<boolean> {
-    const rows = await this.ctx.database.get("sync_snapshot", {}, {
-      fields: ["snapshotId"],
-      limit: 1,
-    });
-    return rows.length === 0;
+  isSnapshotEmpty(...args: Parameters<SnapshotRepository["isSnapshotEmpty"]>) {
+    return this.snapshotsRepo.isSnapshotEmpty(...args);
   }
 
-  async getSnapshot(snapshotId: string): Promise<SyncSnapshotRow | undefined> {
-    const rows = await this.ctx.database.get("sync_snapshot", { snapshotId });
-    return rows[0];
+  getSnapshot(...args: Parameters<SnapshotRepository["getSnapshot"]>) {
+    return this.snapshotsRepo.getSnapshot(...args);
   }
 
-  /** 批量取快照（最近更改列表关联状态用） */
-  async getSnapshots(snapshotIds: string[]): Promise<Map<string, SyncSnapshotRow>> {
-    const unique = [...new Set(snapshotIds.filter(Boolean))];
-    const result = new Map<string, SyncSnapshotRow>();
-    for (let i = 0; i < unique.length; i += WRITE_CHUNK) {
-      const chunk = unique.slice(i, i + WRITE_CHUNK);
-      const rows = await this.ctx.database.get("sync_snapshot", {
-        snapshotId: { $in: chunk },
-      });
-      for (const row of rows) result.set(row.snapshotId, row);
-    }
-    return result;
+  getSnapshots(...args: Parameters<SnapshotRepository["getSnapshots"]>) {
+    return this.snapshotsRepo.getSnapshots(...args);
   }
 
-  /** 按类型列出全部快照（模块检测用：需要和源站全量做差集） */
-  async listSnapshotsByType(type: SnapshotType): Promise<SyncSnapshotRow[]> {
-    return this.ctx.database.get("sync_snapshot", { type });
+  listSnapshotsByType(...args: Parameters<SnapshotRepository["listSnapshotsByType"]>) {
+    return this.snapshotsRepo.listSnapshotsByType(...args);
   }
 
-  async snapshotStats(): Promise<{
-    total: number;
-    synced: number;
-    pending: number;
-    error: number;
-  }> {
-    const rows = await this.ctx.database.get("sync_snapshot", {}, [
-      "snapshotId",
-      "sync_status",
-    ]);
-    const stats = { total: rows.length, synced: 0, pending: 0, error: 0 };
-    for (const row of rows) {
-      if (row.sync_status === "pending") stats.pending++;
-      else if (row.sync_status === "error") stats.error++;
-      else stats.synced++;
-    }
-    return stats;
+  snapshotStats(...args: Parameters<SnapshotRepository["snapshotStats"]>) {
+    return this.snapshotsRepo.snapshotStats(...args);
   }
 
-  async upsertSnapshots(rows: SyncSnapshotRow[]): Promise<void> {
-    if (rows.length === 0) return;
-    for (let i = 0; i < rows.length; i += WRITE_CHUNK) {
-      await this.ctx.database.upsert(
-        "sync_snapshot",
-        rows.slice(i, i + WRITE_CHUNK),
-      );
-    }
+  upsertSnapshots(...args: Parameters<SnapshotRepository["upsertSnapshots"]>) {
+    return this.snapshotsRepo.upsertSnapshots(...args);
   }
 
-  async patchSnapshot(
-    snapshotId: string,
-    patch: Partial<Omit<SyncSnapshotRow, "snapshotId">>,
-  ): Promise<void> {
-    await this.ctx.database.set(
-      "sync_snapshot",
-      { snapshotId },
-      { ...patch, updatedAt: patch.updatedAt ?? Date.now() },
-    );
+  patchSnapshot(...args: Parameters<SnapshotRepository["patchSnapshot"]>) {
+    return this.snapshotsRepo.patchSnapshot(...args);
   }
 
-  /** 页面改名 / 删除时按标题清理（type 缺省表示三种类型都清） */
-  async deleteSnapshotsByTitle(
-    type: SnapshotType | undefined,
-    title: string,
-  ): Promise<number> {
-    const result = await this.ctx.database.remove(
-      "sync_snapshot",
-      type ? { type, title } : { title },
-    );
-    return result?.removed ?? 0;
+  deleteSnapshotsByTitle(...args: Parameters<SnapshotRepository["deleteSnapshotsByTitle"]>) {
+    return this.snapshotsRepo.deleteSnapshotsByTitle(...args);
   }
 
-  /**
-   * 待同步队列：按 `page → image` 的顺序各取上限。
-   *
-   * 模块（命名空间 828）**不参与自动同步**，只能手动同步，
-   * 因此这里不返回 `module`，避免自动向 BWiki 灌模块。
-   */
-  async listPendingSnapshots(limits: {
-    page: number;
-    image: number;
-  }): Promise<SyncSnapshotRow[]> {
-    const order: Array<keyof typeof limits> = ["page", "image"];
-    const result: SyncSnapshotRow[] = [];
-    for (const type of order) {
-      const limit = Math.max(0, limits[type] ?? 0);
-      if (limit === 0) continue;
-      const rows = await this.ctx.database.get(
-        "sync_snapshot",
-        { type, sync_status: "pending" },
-        { limit },
-      );
-      result.push(...rows);
-    }
-    return result;
+  listPendingSnapshots(...args: Parameters<SnapshotRepository["listPendingSnapshots"]>) {
+    return this.snapshotsRepo.listPendingSnapshots(...args);
   }
 
-  /** 模块改为「只手动」后，清掉自动对账年代留下的模块快照 */
-  async purgeModuleSnapshots(): Promise<number> {
-    const result = await this.ctx.database.remove("sync_snapshot", {
-      type: "module",
-    });
-    return result?.removed ?? 0;
+  purgeModuleSnapshots(...args: Parameters<SnapshotRepository["purgeModuleSnapshots"]>) {
+    return this.snapshotsRepo.purgeModuleSnapshots(...args);
   }
 
-  /**
-   * 控制台明细抽屉：按状态 / 类型 / 关键词分页查询。
-   *
-   * 关键词走内存过滤（条数上限是整站页面量级，一次取回几百 KB 可接受），
-   * 不依赖具体驱动的正则 / LIKE 语法。
-   */
-  async listSnapshots(query: SnapshotListQuery = {}): Promise<SnapshotListPage> {
-    const limit = Math.max(1, Math.min(query.limit ?? 50, 200));
-    const offset = Math.max(0, query.offset ?? 0);
-    const filter: Record<string, unknown> = {};
-    if (query.status) filter.sync_status = query.status;
-    if (query.type) filter.type = query.type;
-
-    const ids = await this.ctx.database.get("sync_snapshot", filter, ["snapshotId"]);
-    const total = ids.length;
-    const keyword = (query.keyword ?? "").trim().toLowerCase();
-
-    if (keyword) {
-      const rows = await this.ctx.database.get("sync_snapshot", filter);
-      const matched = rows
-        .filter((row) => row.title.toLowerCase().includes(keyword))
-        .sort((a, b) => b.updatedAt - a.updatedAt);
-      return { entries: matched.slice(offset, offset + limit), total: matched.length };
-    }
-
-    const entries = await this.ctx.database.get("sync_snapshot", filter, {
-      sort: { updatedAt: "desc" },
-      limit,
-      offset,
-    });
-    return { entries, total };
+  listSnapshots(...args: Parameters<SnapshotRepository["listSnapshots"]>) {
+    return this.snapshotsRepo.listSnapshots(...args);
   }
 
-  /** 控制台点击「重试」：重置熔断标记，重新排队 */
-  async retrySnapshot(snapshotId: string): Promise<boolean> {
-    const row = await this.getSnapshot(snapshotId);
-    if (!row) return false;
-    await this.patchSnapshot(snapshotId, {
-      retry_count: 0,
-      sync_status: "pending",
-    });
-    return true;
+  retrySnapshot(...args: Parameters<SnapshotRepository["retrySnapshot"]>) {
+    return this.snapshotsRepo.retrySnapshot(...args);
   }
 
-  async resetAllErrorSnapshots(): Promise<number> {
-    const rows = await this.ctx.database.get("sync_snapshot", {
-      sync_status: "error",
-    });
-    for (const row of rows) {
-      await this.patchSnapshot(row.snapshotId, {
-        retry_count: 0,
-        sync_status: "pending",
-      });
-    }
-    return rows.length;
+  resetAllErrorSnapshots(...args: Parameters<SnapshotRepository["resetAllErrorSnapshots"]>) {
+    return this.snapshotsRepo.resetAllErrorSnapshots(...args);
   }
 
   // ------------------------------------------------------------ 忽略规则
 
-  async listIgnoreRules(type?: IgnoreType): Promise<StoredIgnoreRule[]> {
-    const rows = await this.ctx.database.get(
-      "sync_ignore",
-      type ? { type } : {},
-      { sort: { createdAt: "desc" } },
-    );
-    return rows.map(toStoredRule);
+  listIgnoreRules(...args: Parameters<IgnoreRepository["listIgnoreRules"]>) {
+    return this.ignoreRepo.listIgnoreRules(...args);
   }
 
-  async findIgnoreRule(
-    type: IgnoreType,
-    name: string,
-  ): Promise<StoredIgnoreRule | undefined> {
-    const normalized = normalizeIgnoreName(type, name);
-    if (!normalized) return undefined;
-    const rows = await this.ctx.database.get("sync_ignore", { type, normalized });
-    return rows[0] ? toStoredRule(rows[0]) : undefined;
+  findIgnoreRule(...args: Parameters<IgnoreRepository["findIgnoreRule"]>) {
+    return this.ignoreRepo.findIgnoreRule(...args);
   }
 
-  async insertIgnoreRule(rule: IgnoreRule): Promise<StoredIgnoreRule> {
-    const name = rule.name.trim();
-    const normalized = normalizeIgnoreName(rule.type, name);
-    const createdAt = Date.now();
-    const created = await this.ctx.database.create("sync_ignore", {
-      type: rule.type,
-      name,
-      normalized,
-      reason: (rule.reason ?? "").trim(),
-      createdAt,
-    });
-
-    if (created?.id) return toStoredRule(created);
-
-    const stored = await this.findIgnoreRule(rule.type, name);
-    if (!stored) throw new Error(`忽略规则写入后读取失败：${rule.type}/${name}`);
-    return stored;
+  insertIgnoreRule(...args: Parameters<IgnoreRepository["insertIgnoreRule"]>) {
+    return this.ignoreRepo.insertIgnoreRule(...args);
   }
 
-  async deleteIgnoreRule(type: IgnoreType, name: string): Promise<number> {
-    const normalized = normalizeIgnoreName(type, name);
-    if (!normalized) return 0;
-    const result = await this.ctx.database.remove("sync_ignore", {
-      type,
-      normalized,
-    });
-    return result?.removed ?? 0;
+  deleteIgnoreRule(...args: Parameters<IgnoreRepository["deleteIgnoreRule"]>) {
+    return this.ignoreRepo.deleteIgnoreRule(...args);
   }
 
-  async addIgnoreRule(input: {
-    type: string;
-    name: string;
-    reason?: string;
-  }): Promise<StoredIgnoreRule> {
-    const type = parseIgnoreType(input.type);
-    const name = requireIgnoreName(type, input.name);
-    const existing = await this.findIgnoreRule(type, name);
-    if (existing) throw new DuplicateIgnoreRuleError(existing);
-
-    return this.insertIgnoreRule({
-      type,
-      name,
-      reason: (input.reason ?? "").trim(),
-    });
+  addIgnoreRule(...args: Parameters<IgnoreRepository["addIgnoreRule"]>) {
+    return this.ignoreRepo.addIgnoreRule(...args);
   }
 
-  async removeIgnoreRule(input: {
-    type: string;
-    name: string;
-  }): Promise<string> {
-    const type = parseIgnoreType(input.type);
-    const name = requireIgnoreName(type, input.name);
-    const removed = await this.deleteIgnoreRule(type, name);
-    if (removed === 0) throw new IgnoreRuleNotFoundError(type, name);
-    return `已移除忽略规则 ${type}/${name}`;
+  removeIgnoreRule(...args: Parameters<IgnoreRepository["removeIgnoreRule"]>) {
+    return this.ignoreRepo.removeIgnoreRule(...args);
   }
 
-  /** 内置规则只在版本变化时补种一次 */
-  async seedIgnoreDefaults(
-    version: string = IGNORE_SEED_VERSION,
-    rules: readonly IgnoreRule[] = DEFAULT_IGNORE_RULES,
-  ): Promise<number> {
-    const rows = await this.ctx.database.get("sync_config", {
-      key: SYNC_CONFIG_KEYS.ignoreSeedVersion,
-    });
-    if (rows[0]?.value === version) return 0;
-
-    let inserted = 0;
-    for (const rule of rules) {
-      if (await this.findIgnoreRule(rule.type, rule.name)) continue;
-      await this.insertIgnoreRule(rule);
-      inserted += 1;
-    }
-
-    await this.ctx.database.upsert("sync_config", [
-      { key: SYNC_CONFIG_KEYS.ignoreSeedVersion, value: version },
-    ]);
-    return inserted;
+  seedIgnoreDefaults(...args: Parameters<IgnoreRepository["seedIgnoreDefaults"]>) {
+    return this.ignoreRepo.seedIgnoreDefaults(...args);
   }
 
-  async loadIgnoreRuleSet(): Promise<IgnoreRuleSet> {
-    try {
-      return new IgnoreRuleSet(await this.listIgnoreRules());
-    } catch (error) {
-      logger.warn(
-        `读取忽略规则失败，本轮不应用动态规则：${getErrorMessage(error)}`,
-      );
-      return new IgnoreRuleSet();
-    }
+  loadIgnoreRuleSet(...args: Parameters<IgnoreRepository["loadIgnoreRuleSet"]>) {
+    return this.ignoreRepo.loadIgnoreRuleSet(...args);
   }
 
   // ------------------------------------------------------------ 运行记录
 
   static createRunId(taskId: string, at = Date.now()): string {
-    return `${taskId}-${at.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    return makeRunId(taskId, at);
   }
 
-  async beginRun(taskId: string, trigger: string): Promise<string> {
-    const id = DatabaseService.createRunId(taskId);
-    await this.ctx.database.create("sync_runs", {
-      id,
-      taskId,
-      trigger,
-      state: "running",
-      startedAt: Date.now(),
-      finishedAt: 0,
-      message: "",
-      total: 0,
-      synced: 0,
-      skipped: 0,
-      failed: 0,
-    });
-    return id;
+  beginRun(...args: Parameters<RunRepository["beginRun"]>) {
+    return this.runsRepo.beginRun(...args);
   }
 
-  async finishRun(runId: string, patch: SyncRunFinish): Promise<void> {
-    await this.ctx.database.set(
-      "sync_runs",
-      { id: runId },
-      {
-        state: patch.state,
-        message: patch.message,
-        finishedAt: Date.now(),
-        total: patch.total ?? 0,
-        synced: patch.synced ?? 0,
-        skipped: patch.skipped ?? 0,
-        failed: patch.failed ?? 0,
-      },
-    );
+  finishRun(...args: Parameters<RunRepository["finishRun"]>) {
+    return this.runsRepo.finishRun(...args);
   }
 
-  async appendRunLogs(runId: string, logs: SyncRunLogDraft[]): Promise<void> {
-    if (logs.length === 0) return;
-    const rows = logs.map((log) => ({
-      id: `${runId}#${pad(log.seq)}`,
-      runId,
-      level: log.level,
-      message: log.message,
-      at: log.at,
-    }));
-    for (let i = 0; i < rows.length; i += 100) {
-      await this.ctx.database.upsert("sync_run_logs", rows.slice(i, i + 100));
-    }
+  appendRunLogs(...args: Parameters<RunRepository["appendRunLogs"]>) {
+    return this.runsRepo.appendRunLogs(...args);
   }
 
-  async appendRunItems(runId: string, items: SyncRunItemDraft[]): Promise<void> {
-    if (items.length === 0) return;
-    const rows = items.map((item) => ({
-      id: `${runId}#${pad(item.seq)}`,
-      runId,
-      title: item.title,
-      action: item.action,
-      reason: item.reason,
-      at: item.at,
-    }));
-    for (let i = 0; i < rows.length; i += 100) {
-      await this.ctx.database.upsert("sync_run_items", rows.slice(i, i + 100));
-    }
+  appendRunItems(...args: Parameters<RunRepository["appendRunItems"]>) {
+    return this.runsRepo.appendRunItems(...args);
   }
 
-  async latestRun(taskId?: string): Promise<SyncRunRow | undefined> {
-    const rows = await this.ctx.database.get(
-      "sync_runs",
-      taskId ? { taskId } : {},
-      { sort: { startedAt: "desc" }, limit: 1 },
-    );
-    return rows[0];
+  latestRun(...args: Parameters<RunRepository["latestRun"]>) {
+    return this.runsRepo.latestRun(...args);
   }
 
-  async getRun(runId: string): Promise<SyncRunRow | undefined> {
-    const rows = await this.ctx.database.get("sync_runs", { id: runId });
-    return rows[0];
+  getRun(...args: Parameters<RunRepository["getRun"]>) {
+    return this.runsRepo.getRun(...args);
   }
 
-  async listRunItems(runId: string, limit = 2000): Promise<SyncRunItemRow[]> {
-    return this.ctx.database.get(
-      "sync_run_items",
-      { runId },
-      { sort: { id: "asc" }, limit },
-    );
+  listRunItems(...args: Parameters<RunRepository["listRunItems"]>) {
+    return this.runsRepo.listRunItems(...args);
   }
 
-  async listRunLogs(runId: string, limit = 2000): Promise<SyncRunLogRow[]> {
-    return this.ctx.database.get(
-      "sync_run_logs",
-      { runId },
-      { sort: { id: "asc" }, limit },
-    );
+  listRunLogs(...args: Parameters<RunRepository["listRunLogs"]>) {
+    return this.runsRepo.listRunLogs(...args);
   }
 
-  async trimRunLogs(runId: string, keep: number): Promise<number> {
-    const limit = Math.max(1, Math.floor(keep));
-    const rows = await this.ctx.database.get("sync_run_logs", { runId }, ["id"]);
-    const overflow = rows.length - limit;
-    if (overflow <= 0) return 0;
-
-    const ids = rows.map((row) => row.id).sort().slice(0, overflow);
-    for (let i = 0; i < ids.length; i += 100) {
-      await this.ctx.database.remove("sync_run_logs", {
-        id: { $in: ids.slice(i, i + 100) },
-      });
-    }
-    return ids.length;
+  trimRunLogs(...args: Parameters<RunRepository["trimRunLogs"]>) {
+    return this.runsRepo.trimRunLogs(...args);
   }
 
-  async trimRuns(keep: number): Promise<number> {
-    const limit = Math.max(1, Math.floor(keep));
-    const runs = await this.ctx.database.get("sync_runs", {}, ["id", "startedAt"]);
-    const overflow = runs.length - limit;
-    if (overflow <= 0) return 0;
-
-    const stale = runs
-      .sort((a, b) => b.startedAt - a.startedAt)
-      .slice(limit)
-      .map((run) => run.id);
-
-    for (const runId of stale) {
-      await this.ctx.database.remove("sync_run_logs", { runId });
-      await this.ctx.database.remove("sync_run_items", { runId });
-      await this.ctx.database.remove("sync_runs", { id: runId });
-    }
-    return stale.length;
+  trimRuns(...args: Parameters<RunRepository["trimRuns"]>) {
+    return this.runsRepo.trimRuns(...args);
   }
 
-  /** 进程重启后，上次遗留的 running 记录不可能再结束，标记为 stopped */
-  async closeDanglingRuns(): Promise<void> {
-    try {
-      const result = await this.ctx.database.set(
-        "sync_runs",
-        { state: "running" },
-        {
-          state: "stopped",
-          message: "进程重启，任务已中断",
-          finishedAt: Date.now(),
-        },
-      );
-      const affected = (result as { matched?: number } | undefined)?.matched;
-      if (affected) {
-        logger.info(`[同步任务] 已把 ${affected} 条中断的运行记录标记为 stopped`);
-      }
-    } catch (error) {
-      logger.debug(`清理中断运行记录失败：${getErrorMessage(error)}`);
-    }
+  closeDanglingRuns(...args: Parameters<RunRepository["closeDanglingRuns"]>) {
+    return this.runsRepo.closeDanglingRuns(...args);
   }
+
+
 }
 
-function toStoredRule(row: SyncIgnoreRow): StoredIgnoreRule {
-  return {
-    id: row.id,
-    type: row.type as IgnoreType,
-    name: row.name,
-    reason: row.reason ?? "",
-    createdAt: row.createdAt,
-  };
-}
 
-function pad(seq: number): string {
-  return String(seq).padStart(7, "0");
-}
