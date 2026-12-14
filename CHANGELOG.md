@@ -22,7 +22,7 @@
 - `MessageRenderer` 从 `chat.plugin.ts` 移到 `chat/renderer.ts`（并 re-export 保持兼容）
 - 工单通知类方法从 `feedback.plugin.ts` 移到 `feedback/notify.ts`
 - `services/SyncService.ts`（2503 行）拆出 `sync/{control,delta,reconcile,executor,constants}.ts`
-- `services/DatabaseService.ts` 拆出 `db/{snapshots,runs,ignore,shared}.ts`
+- `services/DatabaseService.ts` 拆出 `db/{snapshots,runs,ignore,stats,changes,shared}.ts`
 - `services/WikiService.ts` 拆出 `wiki/{content,helpers,constants}.ts`
 - `sync.plugin.ts` / `feedback.plugin.ts` 分别拆出 `sync/commands.ts` 与 `feedback/commands.ts`
 - 三个大 `.vue` 的样式外置为同名 `.scss/.css`，组件只保留模板与逻辑

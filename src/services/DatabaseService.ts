@@ -4,6 +4,8 @@ import { FeedbackRepository } from "./db/feedback";
 import { SnapshotRepository } from "./db/snapshots";
 import { RunRepository, createRunId as makeRunId } from "./db/runs";
 import { IgnoreRepository } from "./db/ignore";
+import { StatsRepository } from "./db/stats";
+import { ChangesRepository } from "./db/changes";
 import { SYNC_CONFIG_KEYS, WRITE_CHUNK } from "./db/shared";
 import { getErrorMessage, logger, generatePinyinInfo } from "../utils/tools";
 import { formatWikiTime } from "../utils/format";
@@ -299,34 +301,6 @@ declare module "koishi" {
 export { SYNC_CONFIG_KEYS } from "./db/shared";
 
 
-/** 一次批量的插入上限 */
-/** 写满这么多条才做一次裁剪 */
-const TRIM_EVERY = 200;
-/** 查询日志保留上限 / 每写多少条检查一次裁剪 */
-const QUERY_LOG_KEEP = 50_000;
-const QUERY_LOG_TRIM_EVERY = 500;
-
-/** 排行榜参数的安全边界：防止前端传 0 / 负数 / 巨大值把库拖垮 */
-function clampRankDays(days: number | undefined): number {
-  const value = Number(days);
-  if (!Number.isFinite(value) || value <= 0) return 30;
-  return Math.min(Math.floor(value), 365);
-}
-
-function clampRankLimit(limit: number | undefined): number {
-  const value = Number(limit);
-  if (!Number.isFinite(value) || value <= 0) return 50;
-  return Math.min(Math.floor(value), 200);
-}
-const LIST_FIELDS = [
-  "id",
-  "title",
-  "user",
-  "timestamp",
-  "comment",
-  "sizeDiff",
-  "ns",
-] as const;
 
 /**
  * 数据访问层：表结构 + 所有 CRUD。
@@ -336,9 +310,6 @@ const LIST_FIELDS = [
  */
 export class DatabaseService {
   private configCache = new Map<string, string>();
-  private writtenSinceTrim = 0;
-  /** 距离上次查询日志裁剪已写入多少条 */
-  private queryLogWrites = 0;
   /** 反馈工单领域（工单 + 讨论区），实现在 ./db/feedback.ts */
   private readonly feedbackRepo: FeedbackRepository;
   /** 同步快照领域，实现在 ./db/snapshots.ts */
@@ -347,6 +318,10 @@ export class DatabaseService {
   private readonly runsRepo: RunRepository;
   /** 忽略规则领域，实现在 ./db/ignore.ts */
   private readonly ignoreRepo: IgnoreRepository;
+  /** 查询日志 / 排行榜领域，实现在 ./db/stats.ts */
+  private readonly statsRepo: StatsRepository;
+  /** 最近更改记录领域，实现在 ./db/changes.ts */
+  private readonly changesRepo: ChangesRepository;
 
   constructor(private readonly ctx: Context) {
     registerSyncModels(ctx);
@@ -354,6 +329,8 @@ export class DatabaseService {
     this.snapshotsRepo = new SnapshotRepository(ctx);
     this.runsRepo = new RunRepository(ctx);
     this.ignoreRepo = new IgnoreRepository(ctx);
+    this.statsRepo = new StatsRepository(ctx);
+    this.changesRepo = new ChangesRepository(ctx);
   }
 
   // ------------------------------------------------------------ 页面索引
@@ -394,125 +371,24 @@ export class DatabaseService {
    *
    * 写库失败只记 debug：统计不能影响正常查词。
    */
-  async logQuery(entry: QueryLogDraft): Promise<void> {
-    const keyword = (entry.keyword ?? "").trim().slice(0, 64);
-    if (!keyword) return;
-
-    try {
-      await this.ctx.database.create("query_logs", {
-        keyword,
-        normalized: keyword.toLowerCase(),
-        userId: String(entry.userId ?? ""),
-        platform: String(entry.platform ?? ""),
-        createdAt: Date.now(),
-      });
-      if (++this.queryLogWrites >= QUERY_LOG_TRIM_EVERY) {
-        this.queryLogWrites = 0;
-        await this.trimQueryLogs(QUERY_LOG_KEEP);
-      }
-    } catch (error) {
-      logger.debug(`记录查询关键字失败：${getErrorMessage(error)}`);
-    }
+  logQuery(...args: Parameters<StatsRepository["logQuery"]>) {
+    return this.statsRepo.logQuery(...args);
   }
 
-  /** 查询日志超过保留量时裁掉最旧的，避免低配机器库越来越大 */
-  async trimQueryLogs(keep = QUERY_LOG_KEEP): Promise<number> {
-    const ids = await this.ctx.database.get("query_logs", {}, [
-      "id",
-      "createdAt",
-    ]);
-    if (ids.length <= keep) return 0;
-
-    const stale = ids
-      .sort((a, b) => a.createdAt - b.createdAt)
-      .slice(0, ids.length - keep)
-      .map((row) => row.id);
-    if (stale.length === 0) return 0;
-
-    const result = await this.ctx.database.remove("query_logs", {
-      id: { $in: stale },
-    });
-    return result?.removed ?? 0;
+  trimQueryLogs(...args: Parameters<StatsRepository["trimQueryLogs"]>) {
+    return this.statsRepo.trimQueryLogs(...args);
   }
 
-  /**
-   * 关键字排行榜：只取最近 `days` 天的记录，在内存里聚合。
-   *
-   * Koishi 的数据库 API 没有 group by，因此拉回**精简字段**（keyword/normalized）
-   * 后聚合；有天数窗口 + 保留上限，单次成本可控，再叠加 5 分钟缓存足够用。
-   */
-  async keywordRank(
-    query: RankQuery = {},
-  ): Promise<KeywordRankRow[]> {
-    const days = clampRankDays(query.days);
-    const limit = clampRankLimit(query.limit);
-    const since = Date.now() - days * 24 * 3600_000;
-
-    const rows = await this.ctx.database.get(
-      "query_logs",
-      { createdAt: { $gt: since } },
-      ["keyword", "normalized"],
-    );
-
-    const counter = new Map<string, { keyword: string; count: number }>();
-    for (const row of rows) {
-      const keyword = row.keyword ?? "";
-      const key = (row.normalized || keyword.toLowerCase()).trim();
-      if (!key) continue;
-      const current = counter.get(key);
-      if (current) current.count++;
-      else counter.set(key, { keyword, count: 1 });
-    }
-
-    return [...counter.values()]
-      .sort((a, b) => b.count - a.count || a.keyword.localeCompare(b.keyword))
-      .slice(0, limit);
+  keywordRank(...args: Parameters<StatsRepository["keywordRank"]>) {
+    return this.statsRepo.keywordRank(...args);
   }
 
-  /**
-   * 编辑排行榜：按 `sync_logs.user` 统计最近 N 天的编辑次数与累计字节变化。
-   *
-   * `timestamp` 是 ISO 字符串，这里在内存里 `Date.parse` 过滤，
-   * 避免依赖各数据库驱动的字符串比较/日期函数差异。
-   */
-  async editorRank(query: RankQuery = {}): Promise<EditorRankRow[]> {
-    const days = clampRankDays(query.days);
-    const limit = clampRankLimit(query.limit);
-    const since = Date.now() - days * 24 * 3600_000;
-
-    const rows = await this.ctx.database.get("sync_logs", {}, [
-      "user",
-      "sizeDiff",
-      "timestamp",
-      "revid",
-    ]);
-
-    const counter = new Map<string, EditorRankRow>();
-    for (const row of rows) {
-      const time = Date.parse(row.timestamp);
-      // 时间不可解析的行无法判断是否在窗口内，保守跳过而不是算进榜单
-      if (!Number.isFinite(time) || time < since) continue;
-      // log 事件（删除 / 移动）没有 revid，不算人肉编辑
-      if (!row.revid) continue;
-
-      const user = (row.user ?? "").trim() || "未知";
-      const current = counter.get(user);
-      if (current) {
-        current.edits++;
-        current.bytes += row.sizeDiff || 0;
-      } else {
-        counter.set(user, { user, edits: 1, bytes: row.sizeDiff || 0 });
-      }
-    }
-
-    return [...counter.values()]
-      .sort((a, b) => b.edits - a.edits || b.bytes - a.bytes)
-      .slice(0, limit);
+  editorRank(...args: Parameters<StatsRepository["editorRank"]>) {
+    return this.statsRepo.editorRank(...args);
   }
 
-  async countQueryLogs(): Promise<number> {
-    const rows = await this.ctx.database.get("query_logs", {}, ["id"]);
-    return rows.length;
+  countQueryLogs(...args: Parameters<StatsRepository["countQueryLogs"]>) {
+    return this.statsRepo.countQueryLogs(...args);
   }
 
   // ------------------------------------------------------------ 反馈工单（转发给 FeedbackRepository）
@@ -668,111 +544,24 @@ export class DatabaseService {
   // ------------------------------------------------------------ 最近更改
 
   /** 批量写入变更记录，按 id（rcid）去重，返回真正新插入的记录 */
-  async saveChanges(records: ChangeItem[]): Promise<ChangeItem[]> {
-    if (records.length === 0) return [];
-
-    const unique = new Map<string, ChangeItem>();
-    for (const record of records) {
-      if (!record.id || unique.has(record.id)) continue;
-      unique.set(record.id, record);
-    }
-
-    const fresh: ChangeItem[] = [];
-    const ids = [...unique.keys()];
-    for (let i = 0; i < ids.length; i += WRITE_CHUNK) {
-      const chunk = ids.slice(i, i + WRITE_CHUNK);
-      const existing = await this.ctx.database.get(
-        "sync_logs",
-        { id: { $in: chunk } },
-        ["id"],
-      );
-      const seen = new Set(existing.map((row) => row.id));
-      const freshIds = chunk.filter((id) => !seen.has(id));
-      if (freshIds.length === 0) continue;
-
-      const rows = freshIds.map((id) => {
-        const record = unique.get(id)!;
-        return {
-          id,
-          title: record.title,
-          user: record.user || "未知",
-          timestamp: record.timestamp,
-          comment: record.comment || "",
-          sizeDiff: record.sizeDiff || 0,
-          diffHtml: "",
-          revid: record.revid || "",
-          parentid: record.parentid || "",
-          ns: record.ns ?? 0,
-        };
-      });
-      await this.ctx.database.upsert("sync_logs", rows);
-      fresh.push(...freshIds.map((id) => unique.get(id)!));
-    }
-
-    this.writtenSinceTrim += fresh.length;
-    return fresh;
+  saveChanges(...args: Parameters<ChangesRepository["saveChanges"]>) {
+    return this.changesRepo.saveChanges(...args);
   }
 
-  async listChanges(query: SyncLogQuery = {}): Promise<SyncLogPage> {
-    const limit = Math.max(1, Math.min(query.limit ?? 50, 200));
-    const offset = Math.max(0, query.offset ?? 0);
-    const keyword = (query.keyword ?? "").trim().toLowerCase();
-
-    const totalAll = (await this.ctx.database.get("sync_logs", {}, ["id"])).length;
-
-    if (keyword) {
-      const rows = await this.ctx.database.get("sync_logs", {}, [...LIST_FIELDS]);
-      const matched = rows
-        .filter(
-          (row) =>
-            row.title.toLowerCase().includes(keyword) ||
-            row.user.toLowerCase().includes(keyword) ||
-            row.comment.toLowerCase().includes(keyword),
-        )
-        .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
-      return {
-        entries: matched.slice(offset, offset + limit),
-        total: matched.length,
-        totalAll,
-      };
-    }
-
-    const entries = await this.ctx.database.get("sync_logs", {}, {
-      fields: [...LIST_FIELDS],
-      sort: { timestamp: "desc" },
-      limit,
-      offset,
-    });
-    return { entries, total: totalAll, totalAll };
+  listChanges(...args: Parameters<ChangesRepository["listChanges"]>) {
+    return this.changesRepo.listChanges(...args);
   }
 
-  async getChange(id: string): Promise<SyncLogRow | undefined> {
-    const rows = await this.ctx.database.get("sync_logs", { id });
-    return rows[0];
+  getChange(...args: Parameters<ChangesRepository["getChange"]>) {
+    return this.changesRepo.getChange(...args);
   }
 
-  async saveDiffHtml(id: string, html: string): Promise<void> {
-    await this.ctx.database.set("sync_logs", { id }, { diffHtml: html });
+  saveDiffHtml(...args: Parameters<ChangesRepository["saveDiffHtml"]>) {
+    return this.changesRepo.saveDiffHtml(...args);
   }
 
-  async trimChanges(max: number): Promise<number> {
-    if (this.writtenSinceTrim < TRIM_EVERY) return 0;
-    this.writtenSinceTrim = 0;
-
-    const limit = Number.isFinite(max) ? Math.max(200, Math.floor(max)) : 5000;
-    const rows = await this.ctx.database.get("sync_logs", {}, ["id", "timestamp"]);
-    const overflow = rows.length - limit;
-    if (overflow <= 0) return 0;
-
-    rows.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
-    const ids = rows.slice(0, overflow).map((row) => row.id);
-    for (let i = 0; i < ids.length; i += WRITE_CHUNK) {
-      await this.ctx.database.remove("sync_logs", {
-        id: { $in: ids.slice(i, i + WRITE_CHUNK) },
-      });
-    }
-    logger.debug(`[数据库] 已清理 ${ids.length} 条过期更改记录`);
-    return ids.length;
+  trimChanges(...args: Parameters<ChangesRepository["trimChanges"]>) {
+    return this.changesRepo.trimChanges(...args);
   }
 
   // ------------------------------------------------------------ 本地快照

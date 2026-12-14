@@ -588,6 +588,8 @@ src/
 │       ├── snapshots.ts      # 同步快照仓储
 │       ├── runs.ts           # 运行记录仓储
 │       ├── ignore.ts         # 忽略规则仓储
+│       ├── stats.ts          # 查询日志与排行榜
+│       ├── changes.ts        # 最近更改记录
 │       └── shared.ts         # 写入分片常量 + 配置键
 ├── plugins/                  # 交互插件层：接命令、调服务、发消息
 │   ├── shared/
