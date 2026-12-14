@@ -150,6 +150,8 @@ class RunRecorder implements SyncReporter {
   private logSeq = 0;
   private itemSeq = 0;
   private readonly pending = new Set<Promise<void>>();
+  /** 串行化日志落库 / 广播，保证实时日志与落库顺序一致 */
+  private logChain: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly service: SyncService,
@@ -159,9 +161,12 @@ class RunRecorder implements SyncReporter {
 
   log(level: SyncLogLevel, message: string): void {
     const seq = ++this.logSeq;
-    this.track(
+    const previous = this.logChain;
+    const task = previous.then(() =>
       this.service.appendRunLog(this.runId, this.taskId, level, message, seq),
     );
+    this.logChain = task.catch(() => {});
+    this.track(task);
   }
 
   item(event: SyncItemEvent): void {
@@ -204,6 +209,8 @@ export class SyncService {
     ignoreCount?: number;
   } = {};
   readonly latestRunIds = new Map<SyncTaskId, string>();
+  /** 当前仍在执行的任务记录器：控制类日志也要落进本次运行并实时广播 */
+  private readonly activeRecorders = new Map<SyncTaskId, RunRecorder>();
 
   private readonly deltaCron: string;
   private readonly fallbackCron: string;
@@ -263,6 +270,7 @@ export class SyncService {
     }
     this.statusListener = undefined;
     this.logSink = undefined;
+    this.activeRecorders.clear();
     this.notifications.dispose();
   }
 
@@ -582,7 +590,38 @@ export class SyncService {
       runId = DatabaseService.createRunId(taskId);
     }
     this.latestRunIds.set(taskId, runId);
-    return new RunRecorder(this, runId, taskId);
+    const recorder = new RunRecorder(this, runId, taskId);
+    this.activeRecorders.set(taskId, recorder);
+    return recorder;
+  }
+
+  /** @internal 任务结束后解除当前记录器 */
+  releaseRecorder(taskId: SyncTaskId, recorder: RunRecorder): void {
+    if (this.activeRecorders.get(taskId) === recorder) {
+      this.activeRecorders.delete(taskId);
+    }
+  }
+
+  /**
+   * 写入任务级日志：有进行中的运行记录时走记录器（落库 + 广播），
+   * 否则只做实时广播兜底。供控制流程调用，保证「已启动 / 完成 / 暂停」等
+   * 也能在详情抽屉的日志流里看到。
+   */
+  logTask(taskId: SyncTaskId, level: SyncLogLevel, message: string): void {
+    logger.debug(`[同步任务] ${message}`);
+    const recorder = this.activeRecorders.get(taskId);
+    if (recorder) {
+      recorder.log(level, message);
+      return;
+    }
+    this.logSink?.({
+      runId: this.latestRunIds.get(taskId) ?? `task-${taskId}`,
+      taskId,
+      level,
+      message,
+      at: Date.now(),
+      seq: 0,
+    });
   }
 
   /** @internal 供 RunRecorder 调用 */
@@ -594,12 +633,13 @@ export class SyncService {
     seq: number,
   ): Promise<void> {
     const at = Date.now();
-    this.logSink?.({ runId, taskId, level, message, at, seq });
     try {
       await this.db.appendRunLogs(runId, [{ seq, level, message, at }]);
     } catch (error) {
       logger.debug(`写入运行日志失败：${getErrorMessage(error)}`);
     }
+    // 落库后再广播：避免前端刷新抽屉时读到「尚未写入」的旧快照而丢掉这一条
+    this.logSink?.({ runId, taskId, level, message, at, seq });
   }
 
   /** @internal 供 RunRecorder 调用 */
@@ -622,14 +662,7 @@ export class SyncService {
     } catch (error) {
       logger.debug(`写入运行条目失败：${getErrorMessage(error)}`);
     }
-    this.logSink?.({
-      runId,
-      taskId,
-      level: "info",
-      message: `${event.title}：${event.message || event.reason}`,
-      at: event.at,
-      seq,
-    });
+    // 条目文案已经由 reportItem 通过 recorder.log 写入日志流，这里不再重复广播
   }
 
   /** @internal 供 RunRecorder 调用 */
@@ -684,15 +717,17 @@ export class SyncService {
     namespace: number,
     token: RunToken,
     onProgress: (stats: { compared: number; diffs: number }) => void,
+    recorder?: SyncReporter,
   ): Promise<void> {
-    return reconcilePages(this, type, namespace, token, onProgress);
+    return reconcilePages(this, type, namespace, token, onProgress, recorder);
   }
 
   reconcileImages(
     token: RunToken,
     onProgress: (stats: { compared: number; diffs: number }) => void,
+    recorder?: SyncReporter,
   ): Promise<void> {
-    return reconcileImages(this, token, onProgress);
+    return reconcileImages(this, token, onProgress, recorder);
   }
 
 

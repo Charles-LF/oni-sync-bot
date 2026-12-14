@@ -266,9 +266,14 @@ const toast = ref<{ type: "success" | "warning" | "error"; message: string } | n
 const diffOpen = ref(false);
 const selectedChange = ref<ChangeItem | null>(null);
 
-/** 任务详情抽屉 */
+/** 任务详情抽屉：按任务 id 关联实时状态，抽屉里的进度 / 计数器也会跟着刷新 */
 const taskOpen = ref(false);
-const openedTask = ref<TaskSnapshot | null>(null);
+const openedTaskId = ref<TaskId | null>(null);
+const openedTask = computed<TaskSnapshot | null>(() =>
+  openedTaskId.value
+    ? status.value.tasks.find((task) => task.id === openedTaskId.value) ?? null
+    : null,
+);
 
 /** 待同步 / 已熔断明细抽屉 */
 const snapshotOpen = ref(false);
@@ -447,7 +452,7 @@ function openDetail(item: ChangeItem): void {
 }
 
 function openTaskDetail(task: TaskSnapshot): void {
-  openedTask.value = task;
+  openedTaskId.value = task.id;
   taskOpen.value = true;
 }
 

@@ -590,6 +590,7 @@ src/
 │   │   ├── index.ts          # SyncService：锁 / 状态面板 / 运行记录 / 对外查询
 │   │   ├── protocol.ts       # 对外类型 / 错误类 / RunToken / TaskRuntime
 │   │   ├── control.ts        # 任务控制：启动 / 暂停 / 继续 / 停止
+│   │   ├── progress-log.ts  # 扫描阶段进度日志节流
 │   │   ├── delta.ts          # 最近更改增量对账
 │   │   ├── reconcile.ts      # 全量对账（页面 / 图片）
 │   │   ├── executor.ts       # 同步队列执行与手动同步

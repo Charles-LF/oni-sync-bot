@@ -5,6 +5,7 @@ import {
   type SyncSnapshotRow,
 } from "../database";
 import { normalizeImageTitle, getErrorMessage, logger } from "../../utils/tools";
+import { createProgressLogger } from "./progress-log";
 import type { BatchImageInfo, RecentChangeItem } from "../wiki";
 import {
   collectWatchedCandidate,
@@ -106,6 +107,8 @@ export async function runDelta(
     };
     let changes = 0;
     let eventSeq = 0;
+    let lastTitle = "";
+    const logProgress = createProgressLogger(recorder, "增量");
 
     for await (const batch of host.wiki.iterateRecentChanges(
       new Date(since).toISOString(),
@@ -125,6 +128,7 @@ export async function runDelta(
         }
 
         const snapshotId = DatabaseService.snapshotIdOf(type, title);
+        lastTitle = title;
         const seq = ++eventSeq;
 
         if (item.type === "log") {
@@ -178,6 +182,11 @@ export async function runDelta(
         compared: candidates.size,
         message: `已拉取 ${changes} 条编辑/上传 / ${logEvents.length} 条日志`,
       });
+      logProgress(
+        `已拉取 ${changes} 条编辑/上传、${logEvents.length} 条日志，最近：${
+          lastTitle || "-"
+        }`,
+      );
     }
 
     // 删除 / 移动：立即在 BWiki 上处理（串行 + 抖动）；上传只更新候选
@@ -284,6 +293,11 @@ export async function runDelta(
       host.trackSnapshotTransition(snapshots.get(row.snapshotId), row);
     }
     await host.db.setRecentChangesCursor(now.getTime());
+    recorder.log?.(
+      "info",
+      `[增量] 候选 ${candidates.size} 条，待同步 ${pending.length} 条` +
+        (skippedByCircuit > 0 ? `，熔断跳过 ${skippedByCircuit} 条` : ""),
+    );
 
     // 模块 / 模板变更只报警不写站：失败也不该影响页面 / 图片的增量结果
     for (const kind of ["module", "template"] as const) {

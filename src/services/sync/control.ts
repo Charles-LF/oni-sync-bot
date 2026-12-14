@@ -1,11 +1,10 @@
-import { getErrorMessage, logger } from "../../utils/tools";
+import { getErrorMessage } from "../../utils/tools";
 import {
   emptyProgress,
   RunToken,
   SyncAbortedError,
   type ControlResult,
   type SyncControlPayload,
-  type SyncLogLevel,
   type SyncProgress,
   type SyncRunner,
   type SyncScope,
@@ -131,7 +130,11 @@ export async function startTask(
       busy.token?.pause();
       busy.state = "paused";
       busy.progress.message = `因启动「${runtime.label}」而自动暂停，可稍后继续`;
-      log(host, busy.id, "info", `「${busy.label}」让路给「${runtime.label}」`);
+      host.logTask(
+        busy.id,
+        "info",
+        `「${busy.label}」让路给「${runtime.label}」`,
+      );
     }
 
     const ready = await host.ensureReady();
@@ -148,10 +151,16 @@ export async function startTask(
     runtime.finishedAt = undefined;
     runtime.lastError = undefined;
     runtime.lastTrigger = trigger;
+    // 先建运行记录再发布运行态：抽屉打开时一定能查到本次 run，
+    // 启动日志也直接写进本次运行（落库 + 广播）
+    const recorder = await host.createRecorder(runtime.id, trigger);
     host.publish(true);
-
-    log(host, runtime.id, "info", `已启动「${runtime.label}」（触发方式：${trigger}）`);
-    void executeTask(host, runtime, token, runner);
+    host.logTask(
+      runtime.id,
+      "info",
+      `已启动「${runtime.label}」（触发方式：${trigger}）`,
+    );
+    void executeTask(host, runtime, token, runner, recorder);
     return {
       ok: true,
       message: `${runtime.label}已启动`,
@@ -164,8 +173,11 @@ export async function executeTask(
     runtime: TaskRuntime,
     token: RunToken,
     runner: SyncRunner,
+    existingRecorder?: Awaited<ReturnType<SyncService["createRecorder"]>>,
   ): Promise<void> {
-    const recorder = await host.createRecorder(runtime.id, runtime.lastTrigger ?? "");
+    const recorder =
+      existingRecorder ??
+      (await host.createRecorder(runtime.id, runtime.lastTrigger ?? ""));
     try {
       const summary = await host.withSyncLock(runtime.label, () =>
         runner(
@@ -185,7 +197,11 @@ export async function executeTask(
         message: summary.message,
       };
       runtime.state = "idle";
-      log(host, runtime.id, "info", `「${runtime.label}」完成：${summary.message}`);
+      host.logTask(
+        runtime.id,
+        "info",
+        `「${runtime.label}」完成：${summary.message}`,
+      );
       await recorder.finish({
         state: "completed",
         message: summary.message,
@@ -205,7 +221,7 @@ export async function executeTask(
             ? ` · ${runtime.progress.message}`
             : "";
         runtime.progress.message = `已停止（已处理 ${current}/${total || "?"}）${detail}`;
-        log(host, 
+        host.logTask(
           runtime.id,
           "warn",
           `「${runtime.label}」已停止（已处理 ${current}/${total || "?"}）`,
@@ -217,7 +233,11 @@ export async function executeTask(
       } else {
         runtime.state = "idle";
         runtime.lastError = getErrorMessage(error);
-        log(host, runtime.id, "error", `「${runtime.label}」失败：${runtime.lastError}`);
+        host.logTask(
+          runtime.id,
+          "error",
+          `「${runtime.label}」失败：${runtime.lastError}`,
+        );
         await recorder.finish({
           state: "failed",
           message: runtime.lastError,
@@ -227,6 +247,7 @@ export async function executeTask(
       runtime.stopping = false;
       runtime.token = undefined;
       runtime.finishedAt = Date.now();
+      host.releaseRecorder(runtime.id, recorder);
       await host.refreshStats();
       host.publish(true);
     }
@@ -248,7 +269,7 @@ export function pause(
     runtime.state = "paused";
     runtime.progress.message = "已暂停，点击「继续」恢复";
     host.publish(true);
-    log(host, runtime.id, "info", `「${runtime.label}」已暂停`);
+    host.logTask(runtime.id, "info", `「${runtime.label}」已暂停`);
     return { ok: true, message: "已暂停", status: host.snapshot() };
   }
 
@@ -267,7 +288,7 @@ export function resume(
     runtime.state = "syncing";
     runtime.progress.message = "已继续";
     host.publish(true);
-    log(host, runtime.id, "info", `「${runtime.label}」已继续`);
+    host.logTask(runtime.id, "info", `「${runtime.label}」已继续`);
     return { ok: true, message: "已继续", status: host.snapshot() };
   }
 
@@ -286,7 +307,7 @@ export function stop(
     runtime.token?.abort();
     runtime.progress.message = "正在停止…（等待当前请求结束）";
     host.publish(true);
-    log(host, runtime.id, "info", `「${runtime.label}」收到停止请求`);
+    host.logTask(runtime.id, "info", `「${runtime.label}」收到停止请求`);
     return { ok: true, message: "正在停止", status: host.snapshot() };
   }
 
@@ -313,19 +334,6 @@ export function reportProgress(
   host: SyncService,runtime: TaskRuntime, patch: Partial<SyncProgress>): void {
     runtime.progress = { ...runtime.progress, ...patch };
     host.publish(false);
-  }
-
-export function log(
-  host: SyncService,id: SyncTaskId, level: SyncLogLevel, message: string): void {
-    host.logSink?.({
-      runId: host.latestRunIds.get(id) ?? `task-${id}`,
-      taskId: id,
-      level,
-      message,
-      at: Date.now(),
-      seq: 0,
-    });
-    logger.debug(`[同步任务] ${message}`);
   }
 
 export async function ensureReady(

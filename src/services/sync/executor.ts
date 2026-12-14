@@ -108,6 +108,12 @@ export async function drainQueue(
       total: rows.length,
       message: rows.length ? `准备同步 ${rows.length} 条` : "队列为空",
     });
+    recorder.log?.(
+      "info",
+      rows.length
+        ? `[同步队列] 待处理 ${rows.length} 条（页面上限 ${limits.page} / 图片上限 ${limits.image}）`
+        : "[同步队列] 待同步队列为空",
+    );
 
     let synced = 0;
     let skipped = 0;
@@ -155,6 +161,12 @@ export async function drainQueue(
       await host.pauseBetweenWrites(row.type);
     }
 
+    if (rows.length > 0) {
+      recorder.log?.(
+        "info",
+        `[同步队列] 完成：成功 ${synced}、跳过 ${skipped}、失败 ${failed}`,
+      );
+    }
     return { synced, skipped, failed };
   }
 

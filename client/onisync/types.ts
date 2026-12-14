@@ -126,7 +126,7 @@ export interface SyncRunItemRow {
 }
 
 export interface SyncRunLogRow {
-  id: string;
+  id?: string;
   level: "info" | "warn" | "error";
   message: string;
   at: number;

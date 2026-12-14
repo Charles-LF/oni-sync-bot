@@ -27,16 +27,14 @@
           </button>
         </header>
 
-        <p v-if="detail?.run.message" class="drawer-comment">
-          {{ detail.run.message }}
-        </p>
+        <p v-if="liveMessage" class="drawer-comment">{{ liveMessage }}</p>
 
         <div class="run-counters">
-          <span class="ok">成功 {{ detail?.run.synced ?? 0 }}</span>
-          <span class="skip">跳过 {{ detail?.run.skipped ?? 0 }}</span>
-          <span class="bad">失败 {{ detail?.run.failed ?? 0 }}</span>
+          <span class="ok">成功 {{ counters.synced }}</span>
+          <span class="skip">跳过 {{ counters.skipped }}</span>
+          <span class="bad">失败 {{ counters.failed }}</span>
           <span class="muted">
-            总计 {{ detail?.run.total ?? 0 }} · 日志 {{ logs.length }} 条
+            总计 {{ counters.total }} · 日志 {{ logs.length }} 条
           </span>
         </div>
 
@@ -98,6 +96,7 @@ import type {
   SyncLogEvent,
   SyncRunItemRow,
   SyncTaskDetail,
+  TaskId,
   TaskSnapshot,
 } from "../types";
 
@@ -106,11 +105,16 @@ import type {
  *
  * 日志双通道：
  * - 打开时先拉 `sync/taskDetail`（库里已落盘的部分）；
- * - 之后订阅 `sync/log` 广播实时追加，用时间水位去重；
- * - 运行中的任务每 3 秒刷新一次条目列表（日志不重拉）。
+ * - 之后订阅 `sync/log` 广播实时追加；
+ * - 运行中的任务每 3 秒轮询一次：条目与「已落库的日志」一起合并进来。
+ *   这样即使偶发漏掉广播（切页 / 断线 / 初始加载竞态），最迟 3 秒内也能补齐，
+ *   不会出现「跑完了才看得见日志」。
  */
 const props = defineProps<{ open: boolean; task: TaskSnapshot | null }>();
 const emit = defineEmits<{ close: [] }>();
+
+const MAX_LOGS = 600;
+const POLL_MS = 3000;
 
 const detail = ref<SyncTaskDetail | null>(null);
 const loading = ref(false);
@@ -118,12 +122,41 @@ const tab = ref<RunTab>("logs");
 const logs = ref<SyncLogEvent[]>([]);
 const logBox = ref<HTMLElement | null>(null);
 
-/** 已展示日志的时间水位，避免「落库的」与「广播的」重复 */
-let cursor = 0;
+/** 当前展示的运行 id：用于过滤其它 run 的广播、识别新一轮运行 */
+let currentRunId: string | undefined;
+/** 已收录日志的去重键（广播与轮询落库后的同一条日志会重复到达） */
+const logKeys = new Set<string>();
 let refreshTimer: number | undefined;
+let requestSeq = 0;
 
 const taskTitle = computed(() => props.task?.label ?? "任务详情");
 const isLive = computed(() => detail.value?.run.state === "running");
+const taskIsActive = computed(() => {
+  const state = props.task?.state;
+  return state === "reconciling" || state === "syncing" || state === "paused";
+});
+
+/** 运行中的任务优先显示实时进度计数，结束后显示落库结果 */
+const counters = computed(() => {
+  if (isLive.value && props.task) {
+    const { synced, skipped, failed, total } = props.task.progress;
+    return { synced, skipped, failed, total };
+  }
+  const run = detail.value?.run;
+  return {
+    synced: run?.synced ?? 0,
+    skipped: run?.skipped ?? 0,
+    failed: run?.failed ?? 0,
+    total: run?.total ?? 0,
+  };
+});
+
+const liveMessage = computed(() => {
+  if (isLive.value && props.task?.progress.message) {
+    return props.task.progress.message;
+  }
+  return detail.value?.run.message ?? "";
+});
 
 const tabs = computed(() => [
   {
@@ -176,49 +209,119 @@ function scrollLogs(): void {
   });
 }
 
+function logKey(event: SyncLogEvent): string {
+  return event.seq > 0
+    ? `s:${event.seq}`
+    : `t:${event.at}|${event.level}|${event.message}`;
+}
+
+function resetLogs(): void {
+  logs.value = [];
+  logKeys.clear();
+}
+
+function pushLog(event: SyncLogEvent): void {
+  if (currentRunId && event.runId !== currentRunId) return;
+  const key = logKey(event);
+  if (logKeys.has(key)) return;
+  logKeys.add(key);
+  logs.value.push(event);
+  if (logs.value.length > MAX_LOGS) {
+    logs.value.splice(0, logs.value.length - MAX_LOGS);
+  }
+}
+
+function orderLogs(): void {
+  logs.value.sort((a, b) => a.at - b.at || a.seq - b.seq);
+  if (logs.value.length > MAX_LOGS) {
+    logs.value.splice(0, logs.value.length - MAX_LOGS);
+  }
+}
+
+/** 切换到指定 run：首次拿到 run 时过滤掉加载前收到的其它 run 事件；换轮次则清空 */
+function adoptRun(runId: string, resetIfChanged: boolean): void {
+  if (currentRunId === runId) return;
+  const changed = currentRunId !== undefined;
+  currentRunId = runId;
+  if (changed && resetIfChanged) {
+    resetLogs();
+    return;
+  }
+  const kept = logs.value.filter((event) => event.runId === runId);
+  if (kept.length !== logs.value.length) {
+    logs.value = kept;
+    logKeys.clear();
+    for (const event of kept) logKeys.add(logKey(event));
+  }
+}
+
+function mergeDetail(next: SyncTaskDetail, reset: boolean): void {
+  const task = props.task;
+  if (!task) return;
+  adoptRun(next.run.id, reset);
+  for (const row of next.logs) {
+    const seq = row.id
+      ? Number(row.id.slice(row.id.lastIndexOf("#") + 1))
+      : NaN;
+    pushLog({
+      runId: next.run.id,
+      taskId: task.id as TaskId,
+      level: row.level,
+      message: row.message,
+      at: row.at,
+      seq: Number.isFinite(seq) ? seq : 0,
+    });
+  }
+  orderLogs();
+  if (tab.value === "logs") scrollLogs();
+}
+
 async function refresh(reset: boolean): Promise<void> {
   const task = props.task;
   if (!task) return;
-
-  loading.value = reset;
-  const next = await call<SyncTaskDetail | null>("sync/taskDetail", {
-    taskId: task.id,
-    runId: reset ? undefined : detail.value?.run.id,
-  });
-  loading.value = false;
-  if (!next) {
-    if (reset) detail.value = null;
-    return;
+  const seq = ++requestSeq;
+  const showLoading = reset && !detail.value;
+  if (showLoading) loading.value = true;
+  let next: SyncTaskDetail | null | undefined;
+  try {
+    next = await call<SyncTaskDetail | null>("sync/taskDetail", {
+      taskId: task.id,
+      runId: reset ? undefined : (currentRunId ?? detail.value?.run.id),
+    });
+  } finally {
+    if (seq === requestSeq && reset) loading.value = false;
   }
+  if (!props.open || seq !== requestSeq || props.task?.id !== task.id) return;
+  if (!next) return;
 
   detail.value = next;
-  if (!reset) return;
-
-  logs.value = next.logs.map((line) => ({
-    runId: next.run.id,
-    taskId: task.id,
-    level: line.level,
-    message: line.message,
-    at: line.at,
-    seq: 0,
-  }));
-  const last = logs.value[logs.value.length - 1];
-  cursor = last?.at ?? 0;
-  scrollLogs();
+  mergeDetail(next, reset);
 }
 
 function start(): void {
   detail.value = null;
-  logs.value = [];
-  cursor = 0;
+  resetLogs();
+  currentRunId = undefined;
+  requestSeq++;
   tab.value = "logs";
   void refresh(true);
   stopTimer();
-  refreshTimer = window.setInterval(() => {
-    if (!props.open) return;
-    if (detail.value?.run.state !== "running") return;
+  refreshTimer = window.setInterval(tick, POLL_MS);
+}
+
+function tick(): void {
+  if (!props.open) return;
+  const current = detail.value;
+  if (current?.run.state === "running") {
     void refresh(false);
-  }, 3000);
+    return;
+  }
+  // 还没有运行记录，或任务卡已开始新一轮：重新取最新 run
+  if (!current || taskIsActive.value) {
+    void refresh(true);
+    return;
+  }
+  stopTimer();
 }
 
 function stopTimer(): void {
@@ -246,14 +349,10 @@ const clientContext = useContext();
 (clientContext as any).on("sync/log", (event: SyncLogEvent) => {
   if (!props.open) return;
   if (event.taskId !== props.task?.id) return;
-  if (cursor && event.at < cursor) return;
-
-  cursor = Math.max(cursor, event.at);
-  logs.value.push(event);
-  if (logs.value.length > 600) {
-    logs.value.splice(0, logs.value.length - 600);
-  }
-  if (tab.value === "logs") scrollLogs();
+  if (currentRunId && event.runId !== currentRunId) return;
+  const before = logs.value.length;
+  pushLog(event);
+  if (logs.value.length !== before && tab.value === "logs") scrollLogs();
 });
 </script>
 

@@ -14,6 +14,7 @@ import {
   PAGE_VERIFY_PER_RUN,
   parseVerifyCursor,
 } from "./constants";
+import { createProgressLogger } from "./progress-log";
 import type {
   ProgressReporter,
   RunToken,
@@ -53,12 +54,22 @@ export async function runReconcile(
     };
 
     if (scope === "all" || scope === "page") {
-      await reconcilePages(host, "page", 0, token, (next) =>
-        bump(next, "对账：页面"),
+      await reconcilePages(
+        host,
+        "page",
+        0,
+        token,
+        (next) => bump(next, "对账：页面"),
+        recorder,
       );
     }
     if (scope === "all" || scope === "image") {
-      await reconcileImages(host, token, (next) => bump(next, "对账：图片"));
+      await reconcileImages(
+        host,
+        token,
+        (next) => bump(next, "对账：图片"),
+        recorder,
+      );
     }
     // 模块 / 模板：只检测源站版本变化并报工单，永远不写目标站。
     // - `all`（每日兜底 / 首次基线）里顺带比对一次，补增量漏掉的变更
@@ -74,6 +85,10 @@ export async function runReconcile(
           );
         }
       }
+      recorder.log?.(
+        "info",
+        `[检测] 模块 / 模板检测完成：发现 ${watchedFound} 个变更（只提醒，不自动同步）`,
+      );
     }
     // 手动 `sync.reconcile module|template`：立即做一次全量检测
     if (scope === "module" || scope === "template") {
@@ -85,6 +100,10 @@ export async function runReconcile(
         diffs: watchedFound,
         message: `发现 ${watchedFound} 个${watch.label}变更（只提醒，不自动同步）`,
       });
+      recorder.log?.(
+        "info",
+        `[检测] ${watch.label}检测完成：发现 ${watchedFound} 个变更（只提醒，不自动同步）`,
+      );
     }
 
     // 只有全量对账跑完才算“基线完成”；单类型手动对账不改变这个标记
@@ -129,9 +148,12 @@ export async function reconcilePages(
     namespace: number,
     token: RunToken,
     onProgress: (stats: { compared: number; diffs: number }) => void,
+    recorder?: SyncReporter,
   ): Promise<void> {
     let compared = 0;
     let diffs = 0;
+    const logProgress = createProgressLogger(recorder, "对账");
+    logProgress("开始扫描页面元数据", true);
     // 无 rev 标记页面的正文校验预算与轮转位置
     let verifyBudget = PAGE_VERIFY_PER_RUN;
     const verifySkip = parseVerifyCursor(
@@ -261,6 +283,11 @@ export async function reconcilePages(
       }
       onProgress({ compared, diffs });
       host.publish(false);
+      logProgress(
+        `页面已比对 ${compared} 条，发现差异 ${diffs} 条，最近：${
+          batch[batch.length - 1]?.title ?? "-"
+        }`,
+      );
     }
 
     // 预算没用完说明已经扫到结尾，下一轮从头的未校验页面开始；
@@ -273,6 +300,7 @@ export async function reconcilePages(
     );
 
     onProgress({ compared, diffs });
+    logProgress(`页面扫描完成：比对 ${compared} 条，差异 ${diffs} 条`, true);
   }
 
   /**
@@ -291,9 +319,12 @@ export async function reconcileImages(
   host: SyncService,
     token: RunToken,
     onProgress: (stats: { compared: number; diffs: number }) => void,
+    recorder?: SyncReporter,
   ): Promise<void> {
     let compared = 0;
     let diffs = 0;
+    const logProgress = createProgressLogger(recorder, "对账");
+    logProgress("开始扫描图片元数据", true);
 
     // 上传后的清理只能覆盖“本轮新上传”的图片，升级前已经留下的旧版本
     // 需要在对账时补清。每次按配置限额清理，避免一次删太多触发目标站风控。
@@ -400,6 +431,11 @@ export async function reconcileImages(
 
       onProgress({ compared, diffs });
       host.publish(false);
+      logProgress(
+        `图片已比对 ${compared} 条，发现差异 ${diffs} 条，最近：${
+          batch[batch.length - 1]?.title ?? "-"
+        }`,
+      );
     }
 
     if (cleanupCandidates > 0) {
@@ -417,4 +453,5 @@ export async function reconcileImages(
     }
 
     onProgress({ compared, diffs });
+    logProgress(`图片扫描完成：比对 ${compared} 条，差异 ${diffs} 条`, true);
   }

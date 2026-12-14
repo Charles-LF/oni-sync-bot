@@ -199,9 +199,14 @@ export class ConsolePlugin {
     });
     ctx.oniSync.setLogSink((event) => {
       try {
-        void ctx.get("console")?.broadcast("sync/log", event, { authority: 0 });
+        const pending = ctx.console?.broadcast("sync/log", event, {
+          authority: 0,
+        });
+        void pending?.catch((error) => {
+          logger.debug(`广播同步日志失败：${getErrorMessage(error)}`);
+        });
       } catch (error) {
-        this.ctx.logger("oni-sync-bot").debug("广播同步日志失败", error);
+        logger.debug(`广播同步日志失败：${getErrorMessage(error)}`);
       }
     });
 
