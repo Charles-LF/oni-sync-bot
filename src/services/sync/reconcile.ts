@@ -1,12 +1,12 @@
 import {
   DatabaseService,
   SYNC_CONFIG_KEYS,
-} from "../DatabaseService";
+} from "../database";
 import type {
   SnapshotStatus,
   SyncSnapshotRow,
-} from "../DatabaseService";
-import { parseRevisionMarker } from "../WikiService";
+} from "../database";
+import { parseRevisionMarker } from "../wiki";
 import { getErrorMessage, logger } from "../../utils/tools";
 import {
   MAX_RETRY,
@@ -22,7 +22,7 @@ import type {
   SyncRunSummary,
   SyncScope,
 } from "./protocol";
-import type { SyncService } from "../SyncService";
+import type { SyncService } from "./index";
 
   // ------------------------------------------------------------ 全量对账
 

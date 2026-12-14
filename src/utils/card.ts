@@ -1,5 +1,5 @@
 import { h } from "koishi";
-import type { OutboundButton } from "../../services/SyncService";
+import type { OutboundButton } from "../services/sync";
 
 /**
  * QQ 卡片 + 底部按钮。

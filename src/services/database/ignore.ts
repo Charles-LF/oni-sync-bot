@@ -13,7 +13,7 @@ import {
   type StoredIgnoreRule,
 } from "../../utils/ignore";
 import { getErrorMessage, logger } from "../../utils/tools";
-import type { SyncIgnoreRow } from "../DatabaseService";
+import type { SyncIgnoreRow } from "./index";
 import { SYNC_CONFIG_KEYS } from "./shared";
 
 function toStoredRule(row: SyncIgnoreRow): StoredIgnoreRule {

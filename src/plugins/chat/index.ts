@@ -1,19 +1,19 @@
 import { Context, Session } from "koishi";
-import type { Config } from "../config";
-import { generatePinyinInfo, logger } from "../utils/tools";
-import { askOnce, textOf, usageNotice } from "./shared/usage";
-import { findFuzzyMatches, type MatchResult } from "../utils/matcher";
-import type { WikiPages } from "../services/DatabaseService";
+import type { Config } from "../../config";
+import { generatePinyinInfo, logger } from "../../utils/tools";
+import { askOnce, textOf, usageNotice } from "../../utils/usage";
+import { findFuzzyMatches, type MatchResult } from "../../utils/matcher";
+import type { WikiPages } from "../../services/database";
 
-import { MessageRenderer } from "./chat/renderer";
+import { MessageRenderer } from "./renderer";
 
 // 保持既有 import 路径可用（测试与外部调用从 chat.plugin 取渲染器）
-export { MessageRenderer } from "./chat/renderer";
+export { MessageRenderer } from "./renderer";
 export type {
   Keyboard,
   LinkButton,
   RenderablePage,
-} from "./chat/renderer";
+} from "./renderer";
 const SPECIAL_CASES = new Map<string, (domain: string) => string>([
   [
     "火箭计算器",

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { WikiService } from "../src/services/WikiService";
+import { WikiService } from "../src/services/wiki";
 
 /**
  * BWiki 会把 `File:xxx.png` 规范化成 `文件:xxx.png` 再返回。

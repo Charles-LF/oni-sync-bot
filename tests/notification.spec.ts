@@ -5,11 +5,11 @@ import {
   formatPageChangeCard,
   padDiffGutter,
 } from "../src/utils/format";
-import { SyncService } from "../src/services/SyncService";
-import { extractUnifiedDiff } from "../src/services/WikiService";
+import { SyncService } from "../src/services/sync";
+import { extractUnifiedDiff } from "../src/services/wiki";
 import { simpleLineDiff } from "../src/utils/diff";
 import { classifySyncResult, IgnoreRuleSet } from "../src/utils/ignore";
-import type { ChangeItem } from "../src/services/DatabaseService";
+import type { ChangeItem } from "../src/services/database";
 
 const ctx = {
   setTimeout: (_fn: () => void, _ms: number) => () => {},

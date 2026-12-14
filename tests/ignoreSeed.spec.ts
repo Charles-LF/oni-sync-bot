@@ -3,7 +3,7 @@ import {
   DEFAULT_IGNORE_RULES,
   IGNORE_SEED_VERSION,
 } from "../src/utils/ignore";
-import { DatabaseService } from "../src/services/DatabaseService";
+import { DatabaseService } from "../src/services/database";
 
 /** 只实现补种用到的能力：等值查询、create、upsert、remove */
 class FakeSeedDb {

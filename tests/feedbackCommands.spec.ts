@@ -1,5 +1,5 @@
 ﻿import assert from "node:assert/strict";
-import { FeedbackPlugin } from "../src/plugins/feedback.plugin";
+import { FeedbackPlugin } from "../src/plugins/feedback";
 
 interface SessionLike {
   userId: string;

@@ -1,14 +1,14 @@
 import { Context, Session } from "koishi";
-import type { Config } from "../config";
-import type { FeedbackRow } from "../services/DatabaseService";
-import { getErrorMessage, logger } from "../utils/tools";
-import { TtlCache } from "../utils/cache";
-import { registerCommands } from "./feedback/commands";
+import type { Config } from "../../config";
+import type { FeedbackRow } from "../../services/database";
+import { getErrorMessage, logger } from "../../utils/tools";
+import { TtlCache } from "../../utils/cache";
+import { registerCommands } from "./commands";
 import {
   pushDailyReport,
   reportWatchedChanges,
-} from "./feedback/notify";
-import { formatFeedbackReply } from "../utils/format";
+} from "./notify";
+import { formatFeedbackReply } from "../../utils/format";
 
 /**
  * 反馈工单插件：接命令 → 调库 → 走 `ctx.oniSync.enqueueDirectMessage`

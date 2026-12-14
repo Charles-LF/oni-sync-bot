@@ -24,7 +24,7 @@
 - `services/SyncService.ts`（2503 行）拆出 `sync/{control,delta,reconcile,executor,constants}.ts`
 - `services/DatabaseService.ts` 拆出 `db/{snapshots,runs,ignore,stats,changes,shared}.ts`
 - `services/WikiService.ts` 拆出 `wiki/{content,helpers,constants}.ts`
-- `sync.plugin.ts` / `feedback.plugin.ts` 分别拆出 `sync/commands.ts` 与 `feedback/commands.ts`
+- 插件 / 服务按目录重组：`plugins/<name>/index.ts`、`services/<name>/index.ts`，共用小工具移到 `utils/`
 - 三个大 `.vue` 的样式外置为同名 `.scss/.css`，组件只保留模板与逻辑
 
 - 新增 `src/plugins/shared/`：`usage.ts`（命令提示与追问）、`card.ts`（QQ 卡片）、

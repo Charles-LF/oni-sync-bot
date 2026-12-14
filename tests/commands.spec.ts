@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { App } from "koishi";
-import * as plugin from "../src/index";
+import * as plugin from "../src";
 
 /**
  * 回归：`sync.page` 这类名字会让 Koishi 自动创建同名父命令 `sync`，

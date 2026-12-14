@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { DatabaseService } from "../src/services/DatabaseService";
-import { SyncService } from "../src/services/SyncService";
+import { DatabaseService } from "../src/services/database";
+import { SyncService } from "../src/services/sync";
 import { TtlCache } from "../src/utils/cache";
 import {
   formatFeedbackClosed,

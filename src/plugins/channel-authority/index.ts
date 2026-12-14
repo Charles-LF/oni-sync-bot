@@ -1,7 +1,7 @@
 import { Context, Session } from "koishi";
-import { TtlCache } from "../utils/cache";
-import { askOnce, textOf, usageNotice } from "./shared/usage";
-import { getErrorMessage, logger } from "../utils/tools";
+import { TtlCache } from "../../utils/cache";
+import { askOnce, textOf, usageNotice } from "../../utils/usage";
+import { getErrorMessage, logger } from "../../utils/tools";
 
 /**
  * 频道默认权限：给指定频道配置一个默认权限等级，频道内所有成员发言时

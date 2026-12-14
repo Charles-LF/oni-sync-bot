@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { ChatPlugin, MessageRenderer } from "../src/plugins/chat.plugin";
+import { ChatPlugin, MessageRenderer } from "../src/plugins/chat";
 
 /** 假 wiki 页（结构兼容 WikiPages） */
 interface Page {

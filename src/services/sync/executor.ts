@@ -3,8 +3,8 @@ import {
   type SnapshotStatus,
   type SnapshotType,
   type SyncSnapshotRow,
-} from "../DatabaseService";
-import { buildSyncSummary } from "../WikiService";
+} from "../database";
+import { buildSyncSummary } from "../wiki";
 import {
   classifySyncResult,
   decideIgnore,
@@ -26,7 +26,7 @@ import type {
   SyncReporter,
   SyncResult,
 } from "./protocol";
-import type { SyncService } from "../SyncService";
+import type { SyncService } from "./index";
 
 /** 一次同步执行的结果 */
 export interface ExecResult {

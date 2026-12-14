@@ -4,7 +4,7 @@ import type {
   SnapshotListQuery,
   SnapshotType,
   SyncSnapshotRow,
-} from "../DatabaseService";
+} from "./index";
 import { WRITE_CHUNK } from "./shared";
 
 /**

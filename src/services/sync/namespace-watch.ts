@@ -4,8 +4,8 @@ import {
   DatabaseService,
   SYNC_CONFIG_KEYS,
   type SyncSnapshotRow,
-} from "../DatabaseService";
-import type { WikiService } from "../WikiService";
+} from "../database";
+import type { WikiService } from "../wiki";
 
 /** 需要「只检测、人工同步」的两类内容 */
 export type WatchKind = "module" | "template";

@@ -1,7 +1,7 @@
 import { Logger } from "koishi";
 import { pinyin } from "pinyin-pro";
 
-// 时间 / 频道 ID / 摘要截断属于纯格式化，统一放在 format.ts；
+// 时间 / 频道 ID / 摘要截断属于纯格式化，统一放在 utils/format/；
 // 这里重新导出，保持既有调用方（含测试）的 import 路径不变。
 export {
   formatWikiTime,

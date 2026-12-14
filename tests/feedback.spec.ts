@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { DatabaseService } from "../src/services/DatabaseService";
+import { DatabaseService } from "../src/services/database";
 
 /** 只实现工单用到的能力：create / get / set / 排序分页（支持 feedbacks 与 discussion） */
 class FakeFeedbackDb {

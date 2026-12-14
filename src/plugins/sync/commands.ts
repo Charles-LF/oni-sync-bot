@@ -1,7 +1,7 @@
 import type { Context } from "koishi";
-import type { SyncPlugin } from "../sync.plugin";
+import type { SyncPlugin } from "./index";
 import { getErrorMessage } from "../../utils/tools";
-import { askOnce, textOf, usageNotice } from "../shared/usage";
+import { askOnce, textOf, usageNotice } from "../../utils/usage";
 
 /**
  * `sync.*` / 忽略规则命令的注册逻辑。

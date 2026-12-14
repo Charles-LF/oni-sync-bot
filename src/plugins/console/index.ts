@@ -2,7 +2,7 @@ import { Context } from "koishi";
 import { DataService } from "@koishijs/plugin-console";
 import {} from "@koishijs/plugin-console";
 import {} from "@koishijs/plugin-server";
-import type { Config } from "../config";
+import type { Config } from "../../config";
 import type {
   ControlResult,
   SnapshotActionResult,
@@ -16,8 +16,8 @@ import type {
   SyncService,
   SyncTaskDetail,
   SyncTaskId,
-} from "../services/SyncService";
-import type { StoredIgnoreRule } from "../utils/ignore";
+} from "../../services/sync";
+import type { StoredIgnoreRule } from "../../utils/ignore";
 import type {
   EditorRankRow,
   FeedbackCommentRow,
@@ -29,10 +29,10 @@ import type {
   SyncLogPage,
   SyncLogQuery,
   SyncLogRow,
-} from "../services/DatabaseService";
-import { TtlCache } from "../utils/cache";
-import { formatFeedbackReply, siteUrl } from "../utils/format";
-import { getErrorMessage, logger } from "../utils/tools";
+} from "../../services/database";
+import { TtlCache } from "../../utils/cache";
+import { formatFeedbackReply, siteUrl } from "../../utils/format";
+import { getErrorMessage, logger } from "../../utils/tools";
 
 /** 排行榜接口返回体：附带查询窗口，前端可直接展示「最近 N 天」 */
 export interface RankResult<T> {

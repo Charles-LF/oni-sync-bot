@@ -5,7 +5,7 @@ import {
   TEMPLATE_WATCH,
   collectWatchedCandidate,
 } from "../src/services/sync/namespace-watch";
-import { DatabaseService, SYNC_CONFIG_KEYS } from "../src/services/DatabaseService";
+import { DatabaseService, SYNC_CONFIG_KEYS } from "../src/services/database";
 import { formatWatchedChangeTicket } from "../src/utils/format";
 import { IgnoreRuleSet } from "../src/utils/ignore";
 

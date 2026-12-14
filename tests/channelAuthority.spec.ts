@@ -3,7 +3,7 @@ import {
   ChannelAuthorityPlugin,
   createElevatedUser,
   resolveChannelAuthority,
-} from "../src/plugins/channel-authority.plugin";
+} from "../src/plugins/channel-authority";
 
 interface HarnessOptions {
   rows?: Array<{ platform: string; id: string; defaultAuthority?: number; assignee?: string }>;

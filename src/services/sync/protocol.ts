@@ -4,13 +4,13 @@ import type {
   SyncRunItemRow,
   SyncRunLogRow,
   SyncRunRow,
-} from "../DatabaseService";
+} from "../database";
 import type { StoredIgnoreRule, SyncResultLike } from "../../utils/ignore";
 
 /**
  * 同步服务的对外协议：控制台 / 插件层用到的全部类型、错误类与运行令牌。
  *
- * 抽成独立模块只是为了让 `SyncService.ts` 专注在同步流程本身；
+ * 抽成独立模块只是为了让 `SyncService` 专注在同步流程本身；
  * `SyncService` 仍会 `export *` 转发这里的一切，外部 import 路径不需要改。
  */
 

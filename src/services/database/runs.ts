@@ -6,7 +6,7 @@ import type {
   SyncRunLogDraft,
   SyncRunLogRow,
   SyncRunRow,
-} from "../DatabaseService";
+} from "./index";
 import { getErrorMessage, logger } from "../../utils/tools";
 
 /**

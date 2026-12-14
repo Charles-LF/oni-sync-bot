@@ -6,7 +6,7 @@ import type {
   FeedbackListQuery,
   FeedbackRow,
   FeedbackStatus,
-} from "../DatabaseService";
+} from "./index";
 
 /**
  * 反馈工单的数据访问：工单本体 + 讨论区。

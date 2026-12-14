@@ -4,7 +4,7 @@ import type {
   KeywordRankRow,
   QueryLogDraft,
   RankQuery,
-} from "../DatabaseService";
+} from "./index";
 import { getErrorMessage, logger } from "../../utils/tools";
 
 /** 查询日志保留上限 / 每写多少条检查一次裁剪 */

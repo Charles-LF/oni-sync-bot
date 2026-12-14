@@ -8,7 +8,7 @@ import {
   IgnoreRuleSet,
   InvalidIgnoreTypeError,
 } from "../src/utils/ignore";
-import { DatabaseService } from "../src/services/DatabaseService";
+import { DatabaseService } from "../src/services/database";
 
 /** 只实现忽略规则用到的能力：等值查询、create、remove */
 class FakeIgnoreDb {

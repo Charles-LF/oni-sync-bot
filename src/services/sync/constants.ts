@@ -1,4 +1,4 @@
-import type { SnapshotType } from "../DatabaseService";
+import type { SnapshotType } from "../database";
 
 /** MediaWiki 命名空间号 */
 export const MODULE_NAMESPACE = 828;

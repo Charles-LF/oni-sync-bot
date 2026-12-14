@@ -1,5 +1,5 @@
 import { Context } from "koishi";
-import type { Config } from "../config";
+import type { Config } from "../../config";
 import {
   DatabaseService,
   SYNC_CONFIG_KEYS,
@@ -9,24 +9,24 @@ import {
   type SyncLogQuery,
   type SyncRunFinish,
   type SyncSnapshotRow,
-} from "./DatabaseService";
+} from "../database";
 import {
   WikiService,
   type RecentChangeItem,
-} from "./WikiService";
-import { sleep } from "../utils/async";
+} from "../wiki";
+import { sleep } from "../../utils/async";
 import {
   classifySyncResult,
   type SyncItemOutcome,
   type SyncResultLike,
-} from "../utils/ignore";
+} from "../../utils/ignore";
 import {
   getErrorMessage,
   logger,
   generatePinyinInfo,
-} from "../utils/tools";
+} from "../../utils/tools";
 
-export * from "./sync/protocol";
+export * from "./protocol";
 import {
   RunToken,
   SyncBusyError,
@@ -54,14 +54,14 @@ import {
   type SyncTaskMeta,
   type TaskRuntime,
   emptyProgress,
-} from "./sync/protocol";
-import { NotificationService } from "./sync/notifications";
+} from "./protocol";
+import { NotificationService } from "./notifications";
 import {
   reconcileImages,
   reconcilePages,
   runReconcile,
-} from "./sync/reconcile";
-import { runDelta } from "./sync/delta";
+} from "./reconcile";
+import { runDelta } from "./delta";
 import {
   control,
   ensureReady,
@@ -69,7 +69,7 @@ import {
   startFallback,
   startReconcile,
   startTask,
-} from "./sync/control";
+} from "./control";
 import {
   cleanupImageVersions,
   drainQueue,
@@ -85,8 +85,8 @@ import {
   syncSinglePage,
   syncSingleTemplate,
   syncTemplate,
-} from "./sync/executor";
-import { typeOfNamespace } from "./sync/constants";
+} from "./executor";
+import { typeOfNamespace } from "./constants";
 import {
   NamespaceWatch,
   MODULE_WATCH,
@@ -94,7 +94,7 @@ import {
   type WatchedChangeReporter,
   type WatchedTicketState,
   type WatchKind,
-} from "./sync/namespace-watch";
+} from "./namespace-watch";
 
 // ------------------------------------------------------------ 常量
 
@@ -532,7 +532,7 @@ export class SyncService {
     return sleep(randomDelay(type));
   }
 
-  // ------------------------------------------------------------ 控制（实现见 ./sync/control.ts）
+  // ------------------------------------------------------------ 控制（实现见 ./control.ts）
 
   control(payload: SyncControlPayload): Promise<ControlResult> {
     return control(this, payload);
@@ -654,7 +654,7 @@ export class SyncService {
     }
   }
 
-  // ------------------------------------------------------------ 增量对账（实现见 ./sync/delta.ts）
+  // ------------------------------------------------------------ 增量对账（实现见 ./delta.ts）
 
   runDelta(
     token: RunToken,
@@ -666,7 +666,7 @@ export class SyncService {
   }
 
 
-  // ------------------------------------------------------------ 全量对账（实现见 ./sync/reconcile.ts）
+  // ------------------------------------------------------------ 全量对账（实现见 ./reconcile.ts）
 
   runReconcile(
     scope: SyncScope,
@@ -696,7 +696,7 @@ export class SyncService {
   }
 
 
-  // ------------------------------------------------------------ 队列执行 / 强制同步（实现见 ./sync/executor.ts）
+  // ------------------------------------------------------------ 队列执行 / 强制同步（实现见 ./executor.ts）
 
   async drainQueue(
     token: RunToken,
@@ -840,7 +840,7 @@ export class SyncService {
 
   async getChangeDetail(
     id: string,
-  ): Promise<import("./DatabaseService").SyncLogRow | null> {
+  ): Promise<import("../database").SyncLogRow | null> {
     // `database.get({id: undefined})` 会退化成“取第一条”，必须挡住空参数
     if (!id) return null;
     const row = await this.db.getChange(id);
@@ -886,7 +886,7 @@ export class SyncService {
   async listIgnoreRules(type?: string) {
     return this.db.listIgnoreRules(
       type
-        ? (type.trim().toLowerCase() as import("../utils/ignore").IgnoreType)
+        ? (type.trim().toLowerCase() as import("../../utils/ignore").IgnoreType)
         : undefined,
     );
   }

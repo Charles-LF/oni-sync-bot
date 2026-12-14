@@ -113,7 +113,7 @@ yarn add koishi-plugin-oni-sync-bot
 - 任意适配器（可选；QQ 适配器才能看到 markdown 按钮效果）
 
 > **定时任务不依赖 `koishi-plugin-cron`**：插件内置了 `ctx.oniCron` 调度器
-> （`src/utils/cron.ts` + `src/plugins/sync.plugin.ts`），随插件一起加载。
+> （`src/utils/cron.ts` + `src/plugins/sync/index.ts`），随插件一起加载。
 > 从旧版本升级时可以把 `koishi.yml` 里的 `cron:xxxxxxxx: {}` 删掉。
 
 ## ⚙️ 配置项
@@ -344,7 +344,7 @@ yarn add koishi-plugin-oni-sync-bot
 
 ## ⏰ 定时任务
 
-调度由插件内置的 `ctx.oniCron`（`src/plugins/sync.plugin.ts`）负责，**不再依赖 `koishi-plugin-cron`**。
+调度由插件内置的 `ctx.oniCron`（`src/plugins/sync/index.ts`）负责，**不再依赖 `koishi-plugin-cron`**。
 表达式支持 5 段（分 时 日 月 周）与 6 段（秒 分 时 日 月 周，兼容旧写法），
 本地时区，`ctx.setTimeout` 排期（插件卸载时自动清理）。
 
@@ -386,7 +386,7 @@ yarn add koishi-plugin-oni-sync-bot
 | `feedbacks` | `id`（自增主键＝工单号）、`userId`、`userName`（群昵称 / 用户名）、`channelId`（回推目标）、`platform`、`content`、`status`（pending/replied/closed）、`replyContent`（最新管理员回复）、`repliedBy`、`createdAt`、`repliedAt`、`closedBy`、`closedAt`、`closeReason` |
 | `feedback_comments` | `id`（自增主键）、`feedbackId`（关联工单号）、`userId`、`userName`、`role`（user/admin/system）、`content`、`createdAt` —— 工单讨论区 |
 
-`wikipages` / `sync_*` 通过 `Tables` 接口增强声明（见 `src/services/DatabaseService.ts`）。
+`wikipages` / `sync_*` 通过 `Tables` 接口增强声明（见 `src/services/database/index.ts`）。
 `sync_snapshot` 是对账引擎的唯一事实来源：即使停机十几天，只要快照还在，
 每日兜底扫描就能把差异全部找回来。`sync_runs` / `sync_run_items` / `sync_run_logs` 是任务详情抽屉的数据源。
 
@@ -531,7 +531,7 @@ yarn add koishi-plugin-oni-sync-bot
 
 ### 同步运维面板
 
-页面对应后端 `src/plugins/console.plugin.ts`，控制台事件：
+页面对应后端 `src/plugins/console/index.ts`，控制台事件：
 
 | 事件           | 权限 | 说明                                              |
 | -------------- | ---- | ------------------------------------------------- |
@@ -564,15 +564,30 @@ yarn add koishi-plugin-oni-sync-bot
 src/
 ├── index.ts                  # 极简组合根：创建服务 → ctx.set → ctx.plugin 各插件
 ├── config.ts                 # 配置的唯一声明处（账号 / 站点 / 通知 / 定时 / 同步）
+├── plugins/                  # 交互插件层：一个插件一个目录（入口均为 index.ts）
+│   ├── channel-authority/
+│   │   └── index.ts          # 频道默认权限（中间件 + 管理命令）
+│   ├── chat/
+│   │   ├── index.ts          # x / 查wiki、update.*、redirect、relogin
+│   │   └── renderer.ts       # MessageRenderer：QQ 卡片 / 键盘 / 分页渲染
+│   ├── sync/
+│   │   ├── index.ts          # 通知发送器装配、定时任务、插件装配
+│   │   └── commands.ts       # sync.* 与忽略规则命令
+│   ├── feedback/
+│   │   ├── index.ts          # 权限判断 / 主动消息检测 / 生命周期
+│   │   ├── commands.ts       # feedback 命令：提交 / 回复 / 补充 / 关单 / 列表 / 详情
+│   │   └── notify.ts         # 新工单 / 补充 / 每日汇总 / 模块工单的推送
+│   └── console/
+│       └── index.ts          # 控制台 DataService / RPC 事件 / 短链路由
 ├── services/                 # 核心服务层：只处理业务逻辑，绝对不包含 session.send
-│   ├── WikiService.ts        # 登录 / 生命周期 / 页面读写入口（转发 wiki/*）
 │   ├── wiki/
+│   │   ├── index.ts          # WikiService：登录 / 生命周期 / 页面读写入口
 │   │   ├── types.ts          # Wiki 数据结构（同步层只依赖类型，不拖入 mwn）
 │   │   ├── content.ts        # 正文 / 元数据 / 图片上传与旧版本清理
 │   │   ├── helpers.ts        # 编辑摘要标记、标题归一化、重登录代理
 │   │   └── constants.ts      # User-Agent 等常量
-│   ├── SyncService.ts        # 同步编排与状态：锁 / 状态面板 / 运行记录 / 对外查询
 │   ├── sync/
+│   │   ├── index.ts          # SyncService：锁 / 状态面板 / 运行记录 / 对外查询
 │   │   ├── protocol.ts       # 对外类型 / 错误类 / RunToken / TaskRuntime
 │   │   ├── control.ts        # 任务控制：启动 / 暂停 / 继续 / 停止
 │   │   ├── delta.ts          # 最近更改增量对账
@@ -581,8 +596,8 @@ src/
 │   │   ├── notifications.ts  # 推送子系统：队列 / 限流 / 日周月配额 / 退避
 │   │   ├── namespace-watch.ts # 模块 / 模板检测：基线、版本比对、工单状态
 │   │   └── constants.ts      # 批次大小 / 熔断阈值等
-│   ├── DatabaseService.ts    # 数据访问入口（转发 db/* + 页面 / 变更 / 统计）
-│   └── db/
+│   └── database/
+│       ├── index.ts          # DatabaseService：数据访问入口 + 表类型定义
 │       ├── models.ts         # 表结构注册
 │       ├── feedback.ts       # 反馈工单仓储（工单 + 讨论区）
 │       ├── snapshots.ts      # 同步快照仓储
@@ -591,22 +606,12 @@ src/
 │       ├── stats.ts          # 查询日志与排行榜
 │       ├── changes.ts        # 最近更改记录
 │       └── shared.ts         # 写入分片常量 + 配置键
-├── plugins/                  # 交互插件层：接命令、调服务、发消息
-│   ├── shared/
-│   │   ├── usage.ts            # 命令提示：缺参追问、可复制用法、正整数解析
-│   │   ├── card.ts             # QQ 卡片 + 底部按钮（qq:markdown + button-group）
-│   │   └── cron-scheduler.ts   # 内置 cron 调度器（不依赖 koishi-plugin-cron）
-│   ├── channel-authority.plugin.ts # 频道默认权限（中间件 + 管理命令）
-│   ├── chat/
-│   │   └── renderer.ts       # MessageRenderer：QQ 卡片 / 键盘 / 分页渲染
-│   ├── chat.plugin.ts        # x / 查wiki、update.*、redirect、relogin
-│   ├── sync.plugin.ts        # sync.* 命令、忽略规则命令、通知发送器装配
-│   ├── feedback/
-│   │   └── notify.ts         # 新工单 / 补充 / 每日汇总 / 模块工单的推送
-│   ├── feedback.plugin.ts    # feedback 命令：提交 / 回复回推 / 列表 / 模块工单
-│   └── console.plugin.ts     # 控制台 DataService / RPC 事件 / 短链路由
-└── utils/                    # 纯函数工具
-    ├── format/               # 文案格式化（format.ts 为 barrel，import 路径不变）
+└── utils/                    # 工具层：纯函数 + 插件通用小工具
+    ├── usage.ts              # 命令提示：缺参追问、可复制用法、正整数解析
+    ├── card.ts               # QQ 卡片 + 底部按钮（qq:markdown + button-group）
+    ├── cron-scheduler.ts     # 内置 cron 调度器（不依赖 koishi-plugin-cron）
+    ├── format/               # 文案格式化（index.ts 为 barrel，import 路径不变）
+    │   ├── index.ts
     │   ├── common.ts         # 时间 / 字节数 / diff 截断 / 站点链接
     │   ├── page.ts           # 页面变动卡片 / 爆发汇总
     │   ├── feedback.ts       # 工单相关全部文案
@@ -620,25 +625,6 @@ src/
     ├── renderText.ts         # HTML → 纯文本
     ├── async.ts              # sleep + withRetry
     └── matcher.ts            # 查询打分与模糊匹配
-
-tests/                        # 单元测试（纯函数 + 服务层）
-client/shared/                # 前端共用：rpc 薄封装、时间格式化、抽屉样式
-client/onisync/               # 同步运维前端
-├── dashboard.vue             # 首页组合：快照概览 / 任务卡片 / 忽略规则 / 最近更改
-├── dashboard.scss            # 同步运维页样式（外置）
-├── components/
-│   ├── TaskDetailDrawer.vue  # 任务详情抽屉（条目列表 + 实时日志）
-│   ├── ChangeDiffDrawer.vue  # 最近更改 diff 抽屉
-│   ├── SnapshotDrawer.vue    # 待同步 / 已熔断明细（重试 / 立即同步 / 忽略）
-│   └── IgnoreDrawer.vue      # 忽略规则抽屉（增删，权限 2）
-└── format.ts / types.ts
-client/wiki/                  # Wiki 数据看板（独立侧边栏入口）
-├── dashboard.vue             # 关键字 Top 50（柱状图 + 表格）/ 编辑排行榜 Top 50
-└── types.ts                  # RankResult 等接口类型
-client/feedback/              # 反馈工单（独立侧边栏入口）
-├── dashboard.vue             # 待处理 / 已回复 Tab + 表格 + 回复 / 关单双模式弹窗
-├── dashboard.scss            # 反馈工单页样式（外置）
-└── types.ts                  # 工单接口类型
 ```
 
 ## 🧩 架构与扩展
@@ -655,7 +641,7 @@ utils/（纯函数）
 
 - **服务层**不认识 `Session`，代码里没有 `session.send`。同步成功与否、该不该跳过、队列怎么执行都在这里。
 - **插件层**只做参数解析、权限控制、发消息；需要同步能力时调用 `ctx.oniSync`，需要数据时调用 `ctx.oniDb`。
-- **推送**是唯一例外：`SyncService` 持有有界队列与限流，但真正发送由 `sync.plugin.ts` 注入的
+- **推送**是唯一例外：`SyncService` 持有有界队列与限流，但真正发送由 `plugins/sync/index.ts` 注入的
   `(channelId, payload) => bot.sendMessage(...)` 完成（QQ 平台组装 `qq:markdown` + `button-group`），
   所以服务层仍然不直接依赖 QQ 适配器。
 
@@ -678,7 +664,7 @@ utils/（纯函数）
 4. 需要配置就在 `src/config.ts` 的对应分组里补字段。
 
 ```ts
-// src/plugins/my.plugin.ts
+// src/plugins/my/index.ts
 import { Context } from "koishi";
 import type { Config } from "../config";
 

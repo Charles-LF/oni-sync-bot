@@ -4,7 +4,7 @@ import type {
   SyncLogPage,
   SyncLogQuery,
   SyncLogRow,
-} from "../DatabaseService";
+} from "./index";
 import { logger } from "../../utils/tools";
 import { WRITE_CHUNK } from "./shared";
 

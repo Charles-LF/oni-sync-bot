@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { DatabaseService } from "../src/services/DatabaseService";
+import { DatabaseService } from "../src/services/database";
 
 /** 主键，供假数据库做 upsert 去重 */
 const PRIMARY_KEYS: Record<string, string> = {

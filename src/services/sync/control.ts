@@ -12,7 +12,7 @@ import {
   type SyncTaskId,
   type TaskRuntime,
 } from "./protocol";
-import type { SyncService } from "../SyncService";
+import type { SyncService } from "./index";
 
 /**
  * 任务控制与调度：手动开始/暂停/继续/停止、定时/手动触发入口、任务执行循环。

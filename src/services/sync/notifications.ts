@@ -1,6 +1,6 @@
 import type { Config } from "../../config";
-import type { ChangeItem } from "../DatabaseService";
-import type { WikiService } from "../WikiService";
+import type { ChangeItem } from "../database";
+import type { WikiService } from "../wiki";
 import { sleep } from "../../utils/async";
 import {
   getErrorMessage,

@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { DatabaseService } from "../src/services/DatabaseService";
-import type { SyncSnapshotRow } from "../src/services/DatabaseService";
-import { WikiService } from "../src/services/WikiService";
-import { SyncService } from "../src/services/SyncService";
+import { DatabaseService } from "../src/services/database";
+import type { SyncSnapshotRow } from "../src/services/database";
+import { WikiService } from "../src/services/wiki";
+import { SyncService } from "../src/services/sync";
 import {
   buildSyncSummary,
   parseRevisionMarker,
-} from "../src/services/WikiService";
+} from "../src/services/wiki";
 import { IgnoreRuleSet } from "../src/utils/ignore";
 
 /** 只实现快照相关能力的假数据库 */

@@ -3,7 +3,7 @@ import type { Config } from "../../config";
 import type {
   FeedbackCommentRow,
   FeedbackRow,
-} from "../../services/DatabaseService";
+} from "../../services/database";
 import type {
   WatchedChange,
   WatchKind,

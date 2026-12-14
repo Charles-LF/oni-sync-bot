@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { SyncService } from "../src/services/SyncService";
-import { DatabaseService } from "../src/services/DatabaseService";
+import { SyncService } from "../src/services/sync";
+import { DatabaseService } from "../src/services/database";
 import { IgnoreRuleSet } from "../src/utils/ignore";
 import { describeFullSync } from "../src/utils/format";
 

@@ -1,10 +1,10 @@
 import type { Context, Session } from "koishi";
-import type { FeedbackPlugin } from "../feedback.plugin";
+import type { FeedbackPlugin } from "./index";
 import { getErrorMessage, logger } from "../../utils/tools";
-import type { OutboundButton } from "../../services/SyncService";
+import type { OutboundButton } from "../../services/sync";
 import { notifyAdmins, notifyComment } from "./notify";
-import { cardElements } from "../shared/card";
-import { askOnce, parsePositiveInt as parseTicketId, usageNotice } from "../shared/usage";
+import { cardElements } from "../../utils/card";
+import { askOnce, parsePositiveInt as parseTicketId, usageNotice } from "../../utils/usage";
 import { formatFeedbackAccepted, formatFeedbackListCard, formatFeedbackThread } from "../../utils/format";
 
 /**

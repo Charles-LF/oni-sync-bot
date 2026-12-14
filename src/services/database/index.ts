@@ -1,15 +1,15 @@
 import { Context } from "koishi";
-import { registerSyncModels } from "./db/models";
-import { FeedbackRepository } from "./db/feedback";
-import { SnapshotRepository } from "./db/snapshots";
-import { RunRepository, createRunId as makeRunId } from "./db/runs";
-import { IgnoreRepository } from "./db/ignore";
-import { StatsRepository } from "./db/stats";
-import { ChangesRepository } from "./db/changes";
-import { SYNC_CONFIG_KEYS, WRITE_CHUNK } from "./db/shared";
-import { getErrorMessage, logger, generatePinyinInfo } from "../utils/tools";
-import { formatWikiTime } from "../utils/format";
-import { withRetry } from "../utils/async";
+import { registerSyncModels } from "./models";
+import { FeedbackRepository } from "./feedback";
+import { SnapshotRepository } from "./snapshots";
+import { RunRepository, createRunId as makeRunId } from "./runs";
+import { IgnoreRepository } from "./ignore";
+import { StatsRepository } from "./stats";
+import { ChangesRepository } from "./changes";
+import { SYNC_CONFIG_KEYS, WRITE_CHUNK } from "./shared";
+import { getErrorMessage, logger, generatePinyinInfo } from "../../utils/tools";
+import { formatWikiTime } from "../../utils/format";
+import { withRetry } from "../../utils/async";
 
 export interface WikiPages {
   id: number;
@@ -298,7 +298,7 @@ declare module "koishi" {
 }
 
 /** `sync_config` 里用到的键集中在此 */
-export { SYNC_CONFIG_KEYS } from "./db/shared";
+export { SYNC_CONFIG_KEYS } from "./shared";
 
 
 
@@ -310,17 +310,17 @@ export { SYNC_CONFIG_KEYS } from "./db/shared";
  */
 export class DatabaseService {
   private configCache = new Map<string, string>();
-  /** 反馈工单领域（工单 + 讨论区），实现在 ./db/feedback.ts */
+  /** 反馈工单领域（工单 + 讨论区），实现在 ./feedback.ts */
   private readonly feedbackRepo: FeedbackRepository;
-  /** 同步快照领域，实现在 ./db/snapshots.ts */
+  /** 同步快照领域，实现在 ./snapshots.ts */
   private readonly snapshotsRepo: SnapshotRepository;
-  /** 运行记录领域，实现在 ./db/runs.ts */
+  /** 运行记录领域，实现在 ./runs.ts */
   private readonly runsRepo: RunRepository;
-  /** 忽略规则领域，实现在 ./db/ignore.ts */
+  /** 忽略规则领域，实现在 ./ignore.ts */
   private readonly ignoreRepo: IgnoreRepository;
-  /** 查询日志 / 排行榜领域，实现在 ./db/stats.ts */
+  /** 查询日志 / 排行榜领域，实现在 ./stats.ts */
   private readonly statsRepo: StatsRepository;
-  /** 最近更改记录领域，实现在 ./db/changes.ts */
+  /** 最近更改记录领域，实现在 ./changes.ts */
   private readonly changesRepo: ChangesRepository;
 
   constructor(private readonly ctx: Context) {

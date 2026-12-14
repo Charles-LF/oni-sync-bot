@@ -1,6 +1,6 @@
 import fetch from "node-fetch";
 import FormData from "form-data";
-import type { WikiService } from "../WikiService";
+import type { WikiService } from "./index";
 import type {
   ImageMeta,
   PageMeta,

@@ -3,9 +3,9 @@ import {
   type ChangeItem,
   type SnapshotType,
   type SyncSnapshotRow,
-} from "../DatabaseService";
+} from "../database";
 import { normalizeImageTitle, getErrorMessage, logger } from "../../utils/tools";
-import type { BatchImageInfo, RecentChangeItem } from "../WikiService";
+import type { BatchImageInfo, RecentChangeItem } from "../wiki";
 import {
   collectWatchedCandidate,
   type WatchedCandidate,
@@ -19,7 +19,7 @@ import type {
   SyncReporter,
   SyncRunSummary,
 } from "./protocol";
-import type { SyncService } from "../SyncService";
+import type { SyncService } from "./index";
 
   // ------------------------------------------------------------ 增量对账
 

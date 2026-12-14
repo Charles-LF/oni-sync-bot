@@ -1,26 +1,26 @@
 import { Mwn } from "mwn";
-import type { Config } from "../config";
+import type { Config } from "../../config";
 import {
   cleanPageText,
   getErrorMessage,
   logger,
   normalizeImageTitle,
-} from "../utils/tools";
-import { extractPlainText } from "../utils/renderText";
+} from "../../utils/tools";
+import { extractPlainText } from "../../utils/renderText";
 import {
   buildMediaWikiDiffUrl,
   formatWikiTime,
   siteUrl,
-} from "../utils/format";
-import { withRetry } from "../utils/async";
-import { USER_AGENT } from "./wiki/constants";
+} from "../../utils/format";
+import { withRetry } from "../../utils/async";
+import { USER_AGENT } from "./constants";
 import {
   aliasTitle,
   buildTitleAliases,
   createReloginAwareProxy,
   extractPageText,
   extractUnifiedDiff,
-} from "./wiki/helpers";
+} from "./helpers";
 import {
   deleteOldImageVersions,
   deletePage,
@@ -34,10 +34,10 @@ import {
   iterateImagesWithSha1,
   iteratePagesWithInfo,
   uploadImage,
-} from "./wiki/content";
-import { simpleLineDiff } from "../utils/diff";
+} from "./content";
+import { simpleLineDiff } from "../../utils/diff";
 
-export * from "./wiki/types";
+export * from "./types";
 import type {
   BatchImageInfo,
   ImageInfo,
@@ -47,7 +47,7 @@ import type {
   SiteConfig,
   WikiSide,
   WikiSite,
-} from "./wiki/types";
+} from "./types";
 
 const MAX_LOGIN_RETRIES = 3;
 const LOGIN_RETRY_DELAY = 5000;
@@ -477,7 +477,7 @@ export class WikiService {
     return result;
   }
 
-  // ------------------------------------------------------------ 元数据（实现见 ./wiki/content.ts）
+  // ------------------------------------------------------------ 元数据（实现见 ./content.ts）
 
   iteratePagesWithInfo(
     side: WikiSide,
@@ -582,4 +582,4 @@ export class WikiService {
   }
 }
 
-export * from "./wiki/helpers";
+export * from "./helpers";

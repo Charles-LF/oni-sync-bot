@@ -1,14 +1,14 @@
 import { Context } from "koishi";
 import { resolve } from "path";
 import { Config } from "./config";
-import { DatabaseService } from "./services/DatabaseService";
-import { WikiService } from "./services/WikiService";
-import { SyncService } from "./services/SyncService";
-import { ChatPlugin } from "./plugins/chat.plugin";
-import { SyncPlugin } from "./plugins/sync.plugin";
-import { FeedbackPlugin } from "./plugins/feedback.plugin";
-import { ChannelAuthorityPlugin } from "./plugins/channel-authority.plugin";
-import { ConsolePlugin } from "./plugins/console.plugin";
+import { DatabaseService } from "./services/database";
+import { WikiService } from "./services/wiki";
+import { SyncService } from "./services/sync";
+import { ChatPlugin } from "./plugins/chat";
+import { SyncPlugin } from "./plugins/sync";
+import { FeedbackPlugin } from "./plugins/feedback";
+import { ChannelAuthorityPlugin } from "./plugins/channel-authority";
+import { ConsolePlugin } from "./plugins/console";
 
 export { Config };
 

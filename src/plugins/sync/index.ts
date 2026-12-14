@@ -1,17 +1,17 @@
 import { Context, h } from "koishi";
-import type { Config } from "../config";
+import type { Config } from "../../config";
 import {
   NotificationUnavailableError,
   type OutboundButton,
-} from "../services/SyncService";
-import { logger } from "../utils/tools";
-import { registerCommands } from "./sync/commands";
+} from "../../services/sync";
+import { logger } from "../../utils/tools";
+import { registerCommands } from "./commands";
 import {
   createCronScheduler,
   type CronJobInfo,
   type CronScheduler,
   type CronTask,
-} from "./shared/cron-scheduler";
+} from "../../utils/cron-scheduler";
 
 export type { CronJobInfo, CronScheduler, CronTask };
 
