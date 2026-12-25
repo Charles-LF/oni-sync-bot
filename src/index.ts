@@ -5,6 +5,7 @@ import { DatabaseService } from "./services/database";
 import { WikiService } from "./services/wiki";
 import { SyncService } from "./services/sync";
 import { ChatPlugin } from "./plugins/chat";
+import { TutorialPlugin } from "./plugins/tutorial";
 import { SyncPlugin } from "./plugins/sync";
 import { FeedbackPlugin } from "./plugins/feedback";
 import { ChannelAuthorityPlugin } from "./plugins/channel-authority";
@@ -44,6 +45,7 @@ export function apply(ctx: Context, config: Config) {
   // 频道默认权限要在命令插件之前注册，保证中间件先于命令解析生效
   ctx.plugin(ChannelAuthorityPlugin);
   ctx.plugin(ChatPlugin, config);
+  ctx.plugin(TutorialPlugin, config);
   ctx.plugin(SyncPlugin, config);
   ctx.plugin(FeedbackPlugin, config);
 

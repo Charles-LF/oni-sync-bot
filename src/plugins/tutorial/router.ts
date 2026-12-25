@@ -1,0 +1,1068 @@
+import type { Context } from "koishi";
+import MarkdownIt from "markdown-it";
+import { createReadStream } from "node:fs";
+import { rm } from "node:fs/promises";
+import { gzipSync } from "node:zlib";
+import type { Config } from "../../config";
+import { logger } from "../../utils/tools";
+import { siteUrl } from "../../utils/format";
+import {
+  buildLoginBrowserCookie,
+  buildSessionCookie,
+  LOGIN_BROWSER_COOKIE,
+  parseCookie,
+  SESSION_COOKIE,
+  SESSION_TTL_MS,
+  type SessionRecord,
+  type TutorialAuth,
+} from "./auth";
+import { renderEditorPage } from "./editor";
+import {
+  renderArticlePage,
+  renderDeviceLoginPage,
+  renderListPage,
+  renderLoginGuidePage,
+  renderMessagePage,
+  renderProfilePage,
+  renderTrashPage,
+  type TocItem,
+} from "./render";
+import { TutorialCatalog } from "./search";
+import {
+  buildAvatarUrl,
+  isValidAssetName,
+  isValidSlug,
+  toMeta,
+  TRASH_RETENTION_DAYS,
+  TutorialError,
+  type TutorialStorage,
+} from "./storage";
+
+/** 与 Koa Router 实际上下文结构兼容的最小类型（便于单测注入假对象） */
+export interface RouteContext {
+  params?: Record<string, string>;
+  query?: Record<string, unknown>;
+  headers?: Record<string, string | string[] | undefined>;
+  request?: {
+    body?: unknown;
+    files?: Record<string, unknown>;
+  };
+  method?: string;
+  protocol?: string;
+  secure?: boolean;
+  status?: number;
+  body?: unknown;
+  set(name: string, value: string): void;
+  redirect(url: string): void;
+}
+
+export interface RouterLike {
+  get(path: string, handler: (ctx: RouteContext) => unknown): unknown;
+  post(path: string, handler: (ctx: RouteContext) => unknown): unknown;
+  use?(handler: (ctx: any, next: () => Promise<unknown>) => unknown): unknown;
+}
+
+export interface TutorialRouterDeps {
+  storage: TutorialStorage;
+  auth: TutorialAuth;
+  catalog: TutorialCatalog;
+}
+
+interface UploadedFileLike {
+  filepath?: string;
+  path?: string;
+  originalFilename?: string;
+  name?: string;
+  mimetype?: string;
+  type?: string;
+  size?: number;
+}
+
+/**
+ * 取路由实例。
+ *
+ * Koishi 的 `server` 服务本身就是 KoaRouter，并通过 `ctx.alias('server', ['router'])`
+ * 暴露了 `ctx.router` 别名；这里优先读已声明的 `server`（避免 cordis 对未 inject
+ * 属性告警），同时兼容测试 / 旧环境里直接挂 `ctx.router` 的情况。
+ */
+export function getRouter(ctx: Context): RouterLike | undefined {
+  const anyCtx = ctx as any;
+  const candidate =
+    anyCtx.server ??
+    (typeof anyCtx.get === "function" ? anyCtx.get("server") : undefined) ??
+    anyCtx.router;
+  if (!candidate || typeof candidate.get !== "function") return undefined;
+  return candidate as RouterLike;
+}
+
+/** 教程系统对外 baseUrl：配置优先，其次沿用短链域名，最后退回 server.selfUrl */
+export function resolveTutorialBaseUrl(ctx: Context, config: Config): string {
+  const configured = String(config.tutorialBaseUrl ?? "").trim();
+  if (configured) return siteUrl(configured);
+
+  const domain = String(config.domain ?? "")
+    .trim()
+    .replace(/^https?:\/\//i, "")
+    .replace(/\/+$/, "");
+  if (domain) return `https://${domain}`;
+
+  const anyCtx = ctx as any;
+  const server =
+    anyCtx.server ??
+    (typeof anyCtx.get === "function" ? anyCtx.get("server") : undefined) ??
+    anyCtx.router;
+  if (server?.selfUrl) return String(server.selfUrl).replace(/\/+$/, "");
+  return "http://127.0.0.1:5140";
+}
+
+function headerValue(
+  headers: RouteContext["headers"],
+  name: string,
+): string | undefined {
+  if (!headers) return undefined;
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() !== lower) continue;
+    const value = headers[key];
+    return Array.isArray(value) ? value.join("; ") : value;
+  }
+  return undefined;
+}
+
+function queryString(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value) && typeof value[0] === "string") return value[0];
+  return "";
+}
+
+/**
+ * 1Mbps 小带宽下对 HTML / JSON 做 gzip 压缩（页面内联 CSS/JS 较多，压缩后约 1/4）。
+ * 仅在客户端声明支持 gzip 且正文超过 1KB 时压缩；图片流走独立路由不受影响。
+ */
+function compressText(
+  c: RouteContext,
+  text: string,
+): { payload: string | Buffer; compressed: boolean } {
+  if (text.length < 1024) return { payload: text, compressed: false };
+  const accept = headerValue(c.headers, "accept-encoding") || "";
+  if (!/\bgzip\b/i.test(accept)) return { payload: text, compressed: false };
+  try {
+    const buffer = gzipSync(Buffer.from(text, "utf8"), { level: 6 });
+    if (buffer.length >= Buffer.byteLength(text, "utf8")) {
+      return { payload: text, compressed: false };
+    }
+    return { payload: buffer, compressed: true };
+  } catch {
+    return { payload: text, compressed: false };
+  }
+}
+
+function sendTextResponse(
+  c: RouteContext,
+  status: number,
+  payload: string,
+  contentType: string,
+  cacheControl: string,
+): void {
+  const { payload: body, compressed } = compressText(c, payload);
+  c.status = status;
+  c.set("X-Content-Type-Options", "nosniff");
+  c.set("Cache-Control", cacheControl);
+  c.set("Vary", "Accept-Encoding");
+  if (compressed) c.set("Content-Encoding", "gzip");
+  c.body = body;
+  c.set("Content-Type", contentType);
+  c.set(
+    "Content-Length",
+    String(
+      Buffer.isBuffer(body) ? body.length : Buffer.byteLength(body, "utf8"),
+    ),
+  );
+}
+
+function sendHtml(
+  c: RouteContext,
+  status: number,
+  html: string,
+  cacheControl = "no-cache",
+): void {
+  sendTextResponse(
+    c,
+    status,
+    html,
+    "text/html; charset=utf-8",
+    cacheControl,
+  );
+}
+
+function sendJson(c: RouteContext, status: number, payload: unknown): void {
+  sendTextResponse(
+    c,
+    status,
+    JSON.stringify(payload),
+    "application/json; charset=utf-8",
+    "no-store",
+  );
+}
+
+function sendAssetNotFound(c: RouteContext): void {
+  c.status = 404;
+  c.set("Content-Type", "text/plain; charset=utf-8");
+  c.set("Cache-Control", "no-store");
+  c.set("X-Content-Type-Options", "nosniff");
+  c.body = "Not Found";
+}
+
+function errorStatus(error: TutorialError): number {
+  switch (error.code) {
+    case "invalid-slug":
+    case "invalid-input":
+      return 400;
+    case "forbidden":
+      return 403;
+    case "not-found":
+      return 404;
+    case "too-large":
+      return 413;
+    default:
+      return 400;
+  }
+}
+
+function parseBody(
+  c: RouteContext,
+  allowEmpty = false,
+): Record<string, unknown> | null {
+  let body = c.request?.body;
+  if (typeof body === "string") {
+    if (!body.trim() && allowEmpty) return {};
+    try {
+      body = JSON.parse(body);
+    } catch {
+      return null;
+    }
+  }
+  if (body === undefined || body === null) return allowEmpty ? {} : null;
+  if (typeof body !== "object" || Array.isArray(body)) return null;
+  return body as Record<string, unknown>;
+}
+
+function pickUploadedFile(c: RouteContext): UploadedFileLike | null {
+  const files = c.request?.files;
+  if (!files || typeof files !== "object") return null;
+  const record = files as Record<string, unknown>;
+  const candidates: unknown[] = [
+    record.file,
+    record["file[]"],
+    ...Object.values(record),
+  ];
+  for (const candidate of candidates) {
+    const value = Array.isArray(candidate) ? candidate[0] : candidate;
+    if (value && typeof value === "object") {
+      return value as UploadedFileLike;
+    }
+  }
+  return null;
+}
+
+interface MarkdownLike {
+  parse(source: string, env: Record<string, unknown>): any[];
+  renderer: {
+    render(
+      tokens: any[],
+      options: unknown,
+      env: Record<string, unknown>,
+    ): string;
+  };
+  options: unknown;
+}
+
+function headingText(token: any): string {
+  const inline = token?.children;
+  if (!Array.isArray(inline)) return String(token?.content ?? "");
+  let text = "";
+  for (const child of inline) {
+    if (child.type === "text" || child.type === "code_inline") {
+      text += child.content;
+    } else if (child.type === "softbreak" || child.type === "hardbreak") {
+      text += " ";
+    }
+  }
+  return text.trim();
+}
+
+/** markdown-it 渲染 + 收集 h2-h4 目录（给标题加稳定 id） */
+function renderMarkdownWithToc(
+  md: MarkdownLike,
+  source: string,
+): { html: string; toc: TocItem[] } {
+  const env: Record<string, unknown> = {};
+  const tokens = md.parse(source ?? "", env);
+  const toc: TocItem[] = [];
+  let index = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token.type !== "heading_open") continue;
+    const level = Number(token.tag.slice(1)) || 1;
+    if (level < 2 || level > 4) continue;
+    const inline = tokens[i + 1];
+    const rawText =
+      inline && inline.type === "inline"
+        ? headingText(inline)
+        : token.content || "";
+    const text = rawText.trim() || `章节 ${index + 1}`;
+    index++;
+    const id = `sec-${index}`;
+    token.attrSet("id", id);
+    toc.push({ level, id, text });
+  }
+  const html = md.renderer.render(tokens, md.options, env);
+  return { html, toc };
+}
+
+export function registerTutorialRoutes(
+  ctx: Context,
+  config: Config,
+  deps: TutorialRouterDeps,
+): void {
+  const { storage, auth, catalog } = deps;
+  const router = getRouter(ctx);
+  if (!router) {
+    logger.warn("[教程] 未找到 server/router 服务，教程页面路由未注册");
+    return;
+  }
+
+  // html: false —— 默认关闭原始 HTML，避免正文注入脚本（XSS）
+  const markdown = new MarkdownIt({
+    html: false,
+    linkify: true,
+    breaks: false,
+  });
+
+  // 上传接口前置拦截超大请求（Content-Length 明显超出图片上限时直接 413，
+  // 不让 koa-body / formidable 先把超大文件落临时盘）。
+  // noParseBody 标记让 Koishi server 跳过给这个中间件挂 body 解析器。
+  if (typeof router.use === "function") {
+    const maxPayload = storage.maxImageBytes + 512 * 1024;
+    const guard: any = async (c: any, next: () => Promise<unknown>) => {
+      const path = String(c.path ?? "");
+      if (path === "/api/tutorial/assets" || path === "/api/tutorial/avatar") {
+        const header =
+          c.headers?.["content-length"] ?? c.headers?.["Content-Length"];
+        const length = Number(Array.isArray(header) ? header[0] : header);
+        if (Number.isFinite(length) && length > maxPayload) {
+          c.status = 413;
+          c.set("Content-Type", "application/json; charset=utf-8");
+          c.set("Cache-Control", "no-store");
+          c.body = JSON.stringify({
+            ok: false,
+            error: "图片超过大小限制",
+          });
+          return;
+        }
+      }
+      return next();
+    };
+    guard[Symbol.for("noParseBody")] = true;
+    router.use(guard);
+  }
+
+  const isSecureRequest = (c: RouteContext): boolean => {
+    if (c.secure === true || c.protocol === "https") return true;
+    const proto = headerValue(c.headers, "x-forwarded-proto");
+    if (proto && proto.split(",")[0].trim().toLowerCase() === "https") {
+      return true;
+    }
+    return /^https:\/\//i.test(resolveTutorialBaseUrl(ctx, config));
+  };
+
+  const currentSession = (c: RouteContext): SessionRecord | null => {
+    const token = parseCookie(headerValue(c.headers, "cookie"), SESSION_COOKIE);
+    return auth.getSession(token);
+  };
+
+  const requireApiSession = (c: RouteContext): SessionRecord | null => {
+    const session = currentSession(c);
+    if (!session) {
+      sendJson(c, 401, {
+        ok: false,
+        error: "未登录或登录已过期，请在 QQ 发送「教程编辑」重新获取链接",
+      });
+      return null;
+    }
+    return session;
+  };
+
+  /** 建立登录 session 并写 cookie（登录成功 / 群聊确认成功后共用） */
+  const establishSession = (
+    c: RouteContext,
+    record: { userId: string; displayName?: string },
+  ): void => {
+    const oldCookie = parseCookie(
+      headerValue(c.headers, "cookie"),
+      SESSION_COOKIE,
+    );
+    if (oldCookie) auth.destroySession(oldCookie);
+    const session = auth.createSession(record.userId, record.displayName);
+    c.set(
+      "Set-Cookie",
+      buildSessionCookie(session.token, {
+        secure: isSecureRequest(c),
+        maxAgeMs: SESSION_TTL_MS,
+      }),
+    );
+  };
+
+  const wrapApi =
+    (handler: (c: RouteContext) => Promise<void>) =>
+    async (c: RouteContext): Promise<void> => {
+      try {
+        await handler(c);
+      } catch (error) {
+        if (error instanceof TutorialError) {
+          sendJson(c, errorStatus(error), {
+            ok: false,
+            error: error.message,
+            code: error.code,
+          });
+          return;
+        }
+        logger.error(
+          `[教程] API 处理失败：${(error as Error)?.message ?? String(error)}`,
+        );
+        sendJson(c, 500, { ok: false, error: "服务器内部错误，请稍后重试" });
+      }
+    };
+
+  const wrapHtml =
+    (handler: (c: RouteContext) => Promise<void>) =>
+    async (c: RouteContext): Promise<void> => {
+      try {
+        await handler(c);
+      } catch (error) {
+        logger.error(
+          `[教程] 页面渲染失败：${(error as Error)?.message ?? String(error)}`,
+        );
+        sendHtml(
+          c,
+          500,
+          renderMessagePage("服务器错误", "页面加载失败，请稍后重试。"),
+        );
+      }
+    };
+
+  // ------------------------------------------------------------ 公开博客
+
+  router.get(
+    "/tutorials",
+    wrapHtml(async (c) => {
+      const q = queryString(c.query?.q);
+      const sort = queryString(c.query?.sort);
+      const order = queryString(c.query?.order);
+      const tag = queryString(c.query?.tag);
+      const author = queryString(c.query?.author);
+      const pageRaw = Number(queryString(c.query?.page));
+      const page = Number.isFinite(pageRaw) && pageRaw > 0 ? pageRaw : 1;
+      const pageSizeRaw = Number(config.tutorialPageSize);
+      const pageSize =
+        Number.isFinite(pageSizeRaw) && pageSizeRaw > 0
+          ? Math.min(Math.floor(pageSizeRaw), 50)
+          : 8;
+      const result = await catalog.list({
+        q,
+        sort,
+        order,
+        tag,
+        author,
+        page,
+        pageSize,
+      });
+      sendHtml(c, 200, renderListPage(result));
+    }),
+  );
+
+  // 图片/资源：已发布公开可读；草稿仅作者本人（cookie）可预览
+  router.get("/tutorials/:slug/assets/:filename", async (c) => {
+    try {
+      const slug = String(c.params?.slug ?? "");
+      const filename = String(c.params?.filename ?? "");
+      if (!isValidSlug(slug) || !isValidAssetName(filename)) {
+        sendAssetNotFound(c);
+        return;
+      }
+      const publishedCard = (await catalog.all()).find(
+        (card) => card.slug === slug,
+      );
+      let published = Boolean(publishedCard);
+      if (!published) {
+        // 草稿：只有作者本人登录后可预览图片
+        const tutorial = await storage.readBySlug(slug);
+        if (!tutorial) {
+          sendAssetNotFound(c);
+          return;
+        }
+        const session = currentSession(c);
+        if (!session || session.userId !== tutorial.author) {
+          sendAssetNotFound(c);
+          return;
+        }
+      }
+      const asset = await storage.getAsset(slug, filename);
+      if (!asset) {
+        sendAssetNotFound(c);
+        return;
+      }
+      c.status = 200;
+      c.set("Content-Type", asset.contentType);
+      c.set("Content-Length", String(asset.size));
+      c.set("X-Content-Type-Options", "nosniff");
+      c.set(
+        "Cache-Control",
+        published
+          ? "public, max-age=31536000, immutable"
+          : "private, no-store",
+      );
+      c.body = createReadStream(asset.path);
+    } catch (error) {
+      logger.error(
+        `[教程] 读取图片失败：${(error as Error)?.message ?? String(error)}`,
+      );
+      sendAssetNotFound(c);
+    }
+  });
+
+  router.get(
+    "/tutorials/:slug",
+    wrapHtml(async (c) => {
+      const slug = String(c.params?.slug ?? "");
+      if (!isValidSlug(slug)) {
+        sendHtml(
+          c,
+          404,
+          renderMessagePage("教程不存在", "这篇教程不存在，或者链接有误。"),
+        );
+        return;
+      }
+      const tutorial = await storage.getPublishedBySlug(slug);
+      if (!tutorial) {
+        sendHtml(
+          c,
+          404,
+          renderMessagePage("教程不存在", "这篇教程不存在或尚未发布。"),
+        );
+        return;
+      }
+      const { html, toc } = renderMarkdownWithToc(
+        markdown,
+        tutorial.body ?? "",
+      );
+      const cards = await catalog.all();
+      const currentCard = cards.find((card) => card.slug === slug);
+      const index = cards.findIndex((card) => card.slug === slug);
+      const prev = index > 0 ? cards[index - 1] : null;
+      const next =
+        index >= 0 && index < cards.length - 1 ? cards[index + 1] : null;
+      const tagSet = new Set(tutorial.tags.map((tag) => tag.toLowerCase()));
+      const related = cards
+        .filter((card) => card.slug !== slug)
+        .map((card) => ({
+          card,
+          shared: card.tags.filter((tag) => tagSet.has(tag.toLowerCase()))
+            .length,
+        }))
+        .filter((item) => item.shared > 0)
+        .sort(
+          (a, b) =>
+            b.shared - a.shared ||
+            (Date.parse(b.card.updated) || 0) -
+              (Date.parse(a.card.updated) || 0),
+        )
+        .slice(0, 3)
+        .map((item) => item.card);
+      sendHtml(
+        c,
+        200,
+        renderArticlePage(tutorial, html, {
+          toc,
+          prev,
+          next,
+          related,
+          avatarUrl: currentCard?.avatarUrl || "",
+        }),
+      );
+    }),
+  );
+
+  // ------------------------------------------------------------ 登录与编辑页
+
+  router.get(
+    "/tutorial/login",
+    wrapHtml(async (c) => {
+      const existingBrowser = parseCookie(
+        headerValue(c.headers, "cookie"),
+        LOGIN_BROWSER_COOKIE,
+      );
+      const created = auth.createLoginCode(existingBrowser);
+      c.set(
+        "Set-Cookie",
+        buildLoginBrowserCookie(created.browserId, {
+          secure: isSecureRequest(c),
+        }),
+      );
+      sendHtml(
+        c,
+        200,
+        renderDeviceLoginPage({ code: created.code }),
+        "no-store",
+      );
+    }),
+  );
+
+  // 设备码页面轮询：确认成功后在这里签发 session（必须是生成登录码的同一浏览器）
+  router.get(
+    "/tutorial/login/status",
+    wrapApi(async (c) => {
+      const code = queryString(c.query?.code);
+      if (!code) {
+        sendJson(c, 400, { ok: false, error: "缺少登录码" });
+        return;
+      }
+      const browserId =
+        parseCookie(
+          headerValue(c.headers, "cookie"),
+          LOGIN_BROWSER_COOKIE,
+        ) || "";
+      const result = auth.claimLoginCode(code, browserId);
+      if (result.status === "pending") {
+        sendJson(c, 200, { ok: true, pending: true, confirmed: false });
+        return;
+      }
+      if (result.status === "wrong-browser") {
+        sendJson(c, 403, {
+          ok: false,
+          error: "请在生成登录码的浏览器中继续确认",
+        });
+        return;
+      }
+      if (result.status === "expired" || result.status === "not-found") {
+        sendJson(c, 200, { ok: false, expired: true });
+        return;
+      }
+      establishSession(c, {
+        userId: result.record.userId!,
+        displayName: result.record.displayName,
+      });
+      sendJson(c, 200, {
+        ok: true,
+        confirmed: true,
+        redirect: "/tutorial/edit",
+      });
+    }),
+  );
+
+  router.get(
+    "/tutorial/edit",
+    wrapHtml(async (c) => {
+      const session = currentSession(c);
+      if (!session) {
+        sendHtml(
+          c,
+          401,
+          renderLoginGuidePage({ message: "需要先登录教程编辑器" }),
+          "no-store",
+        );
+        return;
+      }
+      const profile = await storage.getProfileByUser(session.userId);
+      sendHtml(
+        c,
+        200,
+        renderEditorPage({
+          userId: session.userId,
+          displayName:
+            profile?.authorName || session.displayName || session.userId,
+          avatarUrl: buildAvatarUrl(profile),
+          maxImageSize: storage.maxImageBytes,
+        }),
+        "no-store",
+      );
+    }),
+  );
+
+  router.get(
+    "/tutorial/me",
+    wrapHtml(async (c) => {
+      const session = currentSession(c);
+      if (!session) {
+        sendHtml(
+          c,
+          401,
+          renderLoginGuidePage({ message: "需要先登录后查看个人中心" }),
+          "no-store",
+        );
+        return;
+      }
+      const profile = await storage.getProfileByUser(session.userId);
+      sendHtml(
+        c,
+        200,
+        renderProfilePage({
+          userId: session.userId,
+          displayName:
+            profile?.authorName || session.displayName || session.userId,
+          avatarUrl: buildAvatarUrl(profile),
+          maxImageSize: storage.maxImageBytes,
+        }),
+        "no-store",
+      );
+    }),
+  );
+
+  router.get(
+    "/tutorial/trash",
+    wrapHtml(async (c) => {
+      const session = currentSession(c);
+      if (!session) {
+        sendHtml(
+          c,
+          401,
+          renderLoginGuidePage({ message: "需要先登录后查看个人回收站" }),
+          "no-store",
+        );
+        return;
+      }
+      const profile = await storage.getProfileByUser(session.userId);
+      const items = await storage.listTrash(session.userId);
+      sendHtml(
+        c,
+        200,
+        renderTrashPage({
+          userId: session.userId,
+          displayName:
+            profile?.authorName || session.displayName || session.userId,
+          avatarUrl: buildAvatarUrl(profile),
+          items,
+          retentionDays: TRASH_RETENTION_DAYS,
+        }),
+        "no-store",
+      );
+    }),
+  );
+
+  router.get("/tutorial/avatar/:file", async (c) => {
+    try {
+      const file = String(c.params?.file ?? "");
+      const info = await storage.getAvatarFile(file);
+      if (!info) {
+        sendAssetNotFound(c);
+        return;
+      }
+      c.status = 200;
+      c.set("Content-Type", info.contentType);
+      c.set("Content-Length", String(info.size));
+      c.set("X-Content-Type-Options", "nosniff");
+      c.set("Cache-Control", "public, max-age=31536000, immutable");
+      c.body = createReadStream(info.path);
+    } catch (error) {
+      logger.error(
+        `[教程] 读取头像失败：${(error as Error)?.message ?? String(error)}`,
+      );
+      sendAssetNotFound(c);
+    }
+  });
+
+  // ------------------------------------------------------------ 编辑 API
+
+  router.post(
+    "/api/tutorial/create",
+    wrapApi(async (c) => {
+      const session = requireApiSession(c);
+      if (!session) return;
+      const body = parseBody(c, true);
+      if (!body) {
+        sendJson(c, 400, { ok: false, error: "请求体必须是 JSON 对象" });
+        return;
+      }
+      const tutorial = await storage.create({
+        author: session.userId,
+        authorName: session.displayName,
+        title: body.title as string | undefined,
+        tags: body.tags,
+        body: body.body as string | undefined,
+      });
+      sendJson(c, 200, { ok: true, tutorial: toMeta(tutorial) });
+    }),
+  );
+
+  router.get(
+    "/api/tutorial/list",
+    wrapApi(async (c) => {
+      const session = requireApiSession(c);
+      if (!session) return;
+      const tutorials = await storage.listByAuthor(session.userId);
+      sendJson(c, 200, { ok: true, tutorials: tutorials.map(toMeta) });
+    }),
+  );
+
+  router.get(
+    "/api/tutorial/get",
+    wrapApi(async (c) => {
+      const session = requireApiSession(c);
+      if (!session) return;
+      const slug = queryString(c.query?.slug);
+      if (!isValidSlug(slug)) {
+        sendJson(c, 400, { ok: false, error: "无效的文章标识" });
+        return;
+      }
+      const tutorial = await storage.readBySlug(slug);
+      if (!tutorial) {
+        sendJson(c, 404, { ok: false, error: "教程不存在" });
+        return;
+      }
+      if (tutorial.author !== session.userId) {
+        sendJson(c, 403, { ok: false, error: "无权访问他人的教程" });
+        return;
+      }
+      sendJson(c, 200, { ok: true, tutorial });
+    }),
+  );
+
+  router.post(
+    "/api/tutorial/save",
+    wrapApi(async (c) => {
+      const session = requireApiSession(c);
+      if (!session) return;
+      const body = parseBody(c);
+      if (!body) {
+        sendJson(c, 400, { ok: false, error: "请求体必须是 JSON 对象" });
+        return;
+      }
+      const slug = typeof body.slug === "string" ? body.slug.trim() : "";
+      if (!isValidSlug(slug)) {
+        sendJson(c, 400, {
+          ok: false,
+          error: "无效的文章标识：仅允许小写字母、数字和连字符",
+        });
+        return;
+      }
+      const result = await storage.save({
+        slug,
+        author: session.userId,
+        authorName: session.displayName,
+        title: body.title as string | undefined,
+        tags: body.tags,
+        body: body.body as string | undefined,
+      });
+      sendJson(c, 200, {
+        ok: true,
+        created: result.created,
+        tutorial: toMeta(result.tutorial),
+      });
+    }),
+  );
+
+  router.post(
+    "/api/tutorial/publish",
+    wrapApi(async (c) => {
+      const session = requireApiSession(c);
+      if (!session) return;
+      const body = parseBody(c);
+      if (!body) {
+        sendJson(c, 400, { ok: false, error: "请求体必须是 JSON 对象" });
+        return;
+      }
+      const slug = typeof body.slug === "string" ? body.slug.trim() : "";
+      if (!isValidSlug(slug)) {
+        sendJson(c, 400, {
+          ok: false,
+          error: "无效的文章标识：仅允许小写字母、数字和连字符",
+        });
+        return;
+      }
+      if (
+        body.published !== undefined &&
+        typeof body.published !== "boolean"
+      ) {
+        sendJson(c, 400, { ok: false, error: "published 必须是布尔值" });
+        return;
+      }
+      const published =
+        typeof body.published === "boolean" ? body.published : undefined;
+      const tutorial = await storage.setPublished(
+        slug,
+        session.userId,
+        published,
+      );
+      sendJson(c, 200, { ok: true, tutorial: toMeta(tutorial) });
+    }),
+  );
+
+  // 删除（软删除到个人回收站，保留 5 天）
+  router.post(
+    "/api/tutorial/delete",
+    wrapApi(async (c) => {
+      const session = requireApiSession(c);
+      if (!session) return;
+      const body = parseBody(c);
+      if (!body) {
+        sendJson(c, 400, { ok: false, error: "请求体必须是 JSON 对象" });
+        return;
+      }
+      const slug = typeof body.slug === "string" ? body.slug.trim() : "";
+      if (!isValidSlug(slug)) {
+        sendJson(c, 400, {
+          ok: false,
+          error: "无效的文章标识：仅允许小写字母、数字和连字符",
+        });
+        return;
+      }
+      const deleted = await storage.deleteTutorial(slug, session.userId);
+      sendJson(c, 200, {
+        ok: true,
+        slug,
+        deletedAt: deleted.deletedAt,
+        expiresAt: deleted.expiresAt,
+        retentionDays: TRASH_RETENTION_DAYS,
+      });
+    }),
+  );
+
+  router.get(
+    "/api/tutorial/trash",
+    wrapApi(async (c) => {
+      const session = requireApiSession(c);
+      if (!session) return;
+      const items = await storage.listTrash(session.userId);
+      sendJson(c, 200, {
+        ok: true,
+        retentionDays: TRASH_RETENTION_DAYS,
+        items,
+      });
+    }),
+  );
+
+  router.post(
+    "/api/tutorial/restore",
+    wrapApi(async (c) => {
+      const session = requireApiSession(c);
+      if (!session) return;
+      const body = parseBody(c);
+      if (!body) {
+        sendJson(c, 400, { ok: false, error: "请求体必须是 JSON 对象" });
+        return;
+      }
+      const slug = typeof body.slug === "string" ? body.slug.trim() : "";
+      if (!isValidSlug(slug)) {
+        sendJson(c, 400, {
+          ok: false,
+          error: "无效的文章标识：仅允许小写字母、数字和连字符",
+        });
+        return;
+      }
+      const tutorial = await storage.restoreTutorial(slug, session.userId);
+      sendJson(c, 200, { ok: true, tutorial: toMeta(tutorial) });
+    }),
+  );
+
+  // Vditor 图片上传（multipart，字段 slug + file）
+  router.post(
+    "/api/tutorial/assets",
+    wrapApi(async (c) => {
+      const file = pickUploadedFile(c);
+      const tempPath = file
+        ? String(file.filepath || file.path || "")
+        : "";
+      try {
+        const session = requireApiSession(c);
+        if (!session) return;
+        const body = parseBody(c, true) ?? {};
+        const slug = (
+          queryString(c.query?.slug) ||
+          String(body.slug ?? "")
+        ).trim();
+        if (!isValidSlug(slug)) {
+          sendJson(c, 400, {
+            ok: false,
+            error: "无效的文章标识：仅允许小写字母、数字和连字符",
+          });
+          return;
+        }
+        if (!file) {
+          sendJson(c, 400, { ok: false, error: "缺少图片文件" });
+          return;
+        }
+        if (!tempPath) {
+          sendJson(c, 400, { ok: false, error: "图片临时文件不存在" });
+          return;
+        }
+        const result = await storage.saveAsset(slug, session.userId, {
+          tempPath,
+          originalName: String(file.originalFilename || file.name || "image"),
+          mime: String(file.mimetype || file.type || ""),
+          size: Number(file.size) || undefined,
+        });
+        sendJson(c, 200, {
+          ok: true,
+          url: result.url,
+          filename: result.filename,
+        });
+      } finally {
+        if (tempPath) {
+          await rm(tempPath, { force: true }).catch(() => undefined);
+        }
+      }
+    }),
+  );
+
+  // 个人头像上传 / 恢复默认
+  router.post(
+    "/api/tutorial/avatar",
+    wrapApi(async (c) => {
+      const file = pickUploadedFile(c);
+      const tempPath = file
+        ? String(file.filepath || file.path || "")
+        : "";
+      try {
+        const session = requireApiSession(c);
+        if (!session) return;
+        if (!file) {
+          sendJson(c, 400, { ok: false, error: "缺少头像文件" });
+          return;
+        }
+        if (!tempPath) {
+          sendJson(c, 400, { ok: false, error: "头像临时文件不存在" });
+          return;
+        }
+        const result = await storage.saveAvatar(
+          session.userId,
+          session.displayName,
+          {
+            tempPath,
+            originalName: String(file.originalFilename || file.name || "avatar"),
+            mime: String(file.mimetype || file.type || ""),
+            size: Number(file.size) || undefined,
+          },
+        );
+        sendJson(c, 200, {
+          ok: true,
+          avatarUrl: result.avatarUrl,
+          profile: result.profile,
+        });
+      } finally {
+        if (tempPath) {
+          await rm(tempPath, { force: true }).catch(() => undefined);
+        }
+      }
+    }),
+  );
+
+  router.post(
+    "/api/tutorial/avatar/reset",
+    wrapApi(async (c) => {
+      const session = requireApiSession(c);
+      if (!session) return;
+      await storage.removeAvatar(session.userId);
+      sendJson(c, 200, { ok: true, avatarUrl: "" });
+    }),
+  );
+}

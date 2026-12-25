@@ -67,6 +67,12 @@ describe("命令注册", () => {
         "设置频道权限",
         "channel.authority.clear",
         "清除频道权限",
+        "教程编辑",
+        "确认登录",
+        "登录确认",
+        "登录码",
+        "查教程",
+        "教程",
       ]) {
         assert.ok(app.$commander.get(key), `命令 ${key} 没有注册成功`);
       }

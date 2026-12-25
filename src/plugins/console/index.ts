@@ -471,7 +471,12 @@ export class ConsolePlugin {
     ctx.server.use("/ggwiki", async (router) => {
       const fullPath = router.path.replace("/ggwiki", "") || "";
 
-      const decodedPath = decodeURIComponent(fullPath);
+      let decodedPath: string;
+      try {
+        decodedPath = decodeURIComponent(fullPath);
+      } catch {
+        return (router.body = "❌ 非法路径访问！");
+      }
       if (decodedPath.includes("..")) {
         return (router.body = "❌ 非法路径访问！");
       }

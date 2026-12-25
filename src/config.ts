@@ -243,6 +243,48 @@ export const DeltaSyncConfig: Schema<DeltaSyncConfig> = Schema.object({
     .max(2000),
 });
 
+/** 教程系统（文件系统存储，无数据库表） */
+export interface TutorialConfig {
+  /** 教程页面 / 登录页对外地址，留空则回退到 domain / server.selfUrl */
+  tutorialBaseUrl?: string;
+  /** 教程 Markdown 文件目录（相对 Koishi 运行目录） */
+  tutorialDir?: string;
+  /** 单篇教程文件大小上限（字节，最大 2MB） */
+  tutorialMaxFileSize?: number;
+  /** 单张图片上传大小上限（字节，默认 2MB） */
+  tutorialMaxImageSize?: number;
+  /** 公开博客列表每页条数（默认 8） */
+  tutorialPageSize?: number;
+}
+
+export const TutorialConfig: Schema<TutorialConfig> = Schema.object({
+  tutorialBaseUrl: Schema.string()
+    .description(
+      "教程系统对外访问地址（如 https://klei.vip），用于登录页和公开页链接；留空则沿用 domain，再退回 server.selfUrl",
+    )
+    .default(""),
+  tutorialDir: Schema.string()
+    .description(
+      "教程数据目录（按 作者目录/<文章id>/index.md 与 assets/ 存放，相对 Koishi 运行目录）",
+    )
+    .default("data/tutorials"),
+  tutorialMaxFileSize: Schema.natural()
+    .description("单篇教程 Markdown 文件大小上限（字节，最大 2MB）")
+    .default(2 * 1024 * 1024)
+    .min(1024)
+    .max(2 * 1024 * 1024),
+  tutorialMaxImageSize: Schema.natural()
+    .description("单张教程图片上传大小上限（字节，默认 2MB；编辑器会先压缩大图）")
+    .default(2 * 1024 * 1024)
+    .min(64 * 1024)
+    .max(50 * 1024 * 1024),
+  tutorialPageSize: Schema.natural()
+    .description("公开教程列表每页显示的教程数量")
+    .default(8)
+    .min(1)
+    .max(50),
+});
+
 /** 完整配置 = 各分组之并集，顺序即控制台展示顺序 */
 export interface Config
   extends AccountConfig,
@@ -250,7 +292,8 @@ export interface Config
     NotifyConfig,
     FeedbackConfig,
     ScheduleConfig,
-    DeltaSyncConfig {}
+    DeltaSyncConfig,
+    TutorialConfig {}
 
 export const Config: Schema<Config> = Schema.intersect([
   AccountConfig,
@@ -259,4 +302,5 @@ export const Config: Schema<Config> = Schema.intersect([
   FeedbackConfig,
   ScheduleConfig,
   DeltaSyncConfig,
+  TutorialConfig,
 ] as const);

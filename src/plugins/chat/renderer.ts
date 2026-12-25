@@ -168,6 +168,25 @@ export class MessageRenderer {
     return { content: { rows } };
   }
 
+  /**
+   * 通用链接按钮键盘：与 matchListKeyboard 相同的排版（每行最多 2 个、
+   * 标签超过 10 字截断），供教程等非 Wiki 页面复用。
+   */
+  linkListKeyboard(
+    items: Array<{ id: string; label: string; url: string }>,
+  ): Keyboard {
+    const rows: Array<{ buttons: LinkButton[] }> = [];
+    for (let i = 0; i < items.length; i += 2) {
+      const buttons = items.slice(i, i + 2).map((item) => {
+        const label =
+          item.label.length > 10 ? item.label.slice(0, 10) : item.label;
+        return this.linkButton(item.id, label, item.url);
+      });
+      rows.push({ buttons });
+    }
+    return { content: { rows } };
+  }
+
   pageKeyboard(page: RenderablePage): Keyboard {
     return {
       content: {

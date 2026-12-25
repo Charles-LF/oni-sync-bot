@@ -6,6 +6,7 @@ import {
   NotifyConfig,
   ScheduleConfig,
   SiteConfig,
+  TutorialConfig,
 } from "../src/config";
 
 /**
@@ -24,6 +25,7 @@ const GROUPS = {
   FeedbackConfig,
   ScheduleConfig,
   DeltaSyncConfig,
+  TutorialConfig,
 };
 
 describe("插件配置 schema", () => {
@@ -90,6 +92,12 @@ describe("插件配置 schema", () => {
       "syncTaskLogLimit",
       "syncRunKeep",
       "syncImageVersionCleanupPerRun",
+      // 教程系统
+      "tutorialBaseUrl",
+      "tutorialDir",
+      "tutorialMaxFileSize",
+      "tutorialMaxImageSize",
+      "tutorialPageSize",
     ];
 
     const missing = expected.filter((key) => !all.has(key));

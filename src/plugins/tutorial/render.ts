@@ -1,0 +1,1791 @@
+import { formatWikiTime } from "../../utils/format";
+import { formatLoginCode } from "./auth";
+import type {
+  CatalogListResult,
+  TutorialCard,
+  TutorialSortOrder,
+} from "./search";
+import type { TrashEntry, Tutorial } from "./storage";
+
+function safeJsonForScript(value: unknown): string {
+  return JSON.stringify(value).replace(/</g, "\\u003c");
+}
+
+/** HTML 转义：所有用户可控内容都必须经过这里 */
+export function escapeHtml(value: unknown): string {
+  return String(value ?? "").replace(/[&<>"']/g, (char) => {
+    switch (char) {
+      case "&":
+        return "&amp;";
+      case "<":
+        return "&lt;";
+      case ">":
+        return "&gt;";
+      case '"':
+        return "&quot;";
+      case "'":
+        return "&#39;";
+      default:
+        return char;
+    }
+  });
+}
+
+export interface TocItem {
+  level: number;
+  id: string;
+  text: string;
+}
+
+export interface ListUrlParams {
+  q?: string;
+  sort?: string;
+  order?: string;
+  tag?: string;
+  author?: string;
+  page?: number;
+}
+
+export function buildListUrl(params: ListUrlParams = {}): string {
+  const query = new URLSearchParams();
+  const q = String(params.q ?? "").trim();
+  if (q) query.set("q", q);
+  if (params.sort) query.set("sort", params.sort);
+  if (params.order) query.set("order", params.order);
+  if (params.tag) query.set("tag", params.tag);
+  if (params.author) query.set("author", params.author);
+  if (params.page && params.page > 1) query.set("page", String(params.page));
+  const text = query.toString();
+  return text ? `/tutorials?${text}` : "/tutorials";
+}
+
+export interface PageShellOptions {
+  title: string;
+  body: string;
+  description?: string;
+  extraHead?: string;
+}
+
+const PUBLIC_STYLES = `
+:root {
+  --bg: #f5f7fb;
+  --bg-soft: #eef2f8;
+  --card: #ffffff;
+  --text: #1f2937;
+  --text-soft: #4b5563;
+  --muted: #6b7280;
+  --border: #e5e7eb;
+  --border-strong: #d1d5db;
+  --accent: #2563eb;
+  --accent-dark: #1d4ed8;
+  --accent-soft: #eff6ff;
+  --ok: #15803d;
+  --ok-soft: #dcfce7;
+  --warn: #b45309;
+  --warn-soft: #fef3c7;
+  --danger: #dc2626;
+  --danger-soft: #fee2e2;
+  --code-bg: #f3f4f6;
+  --radius: 16px;
+  --radius-sm: 10px;
+  --shadow: 0 10px 30px rgba(15, 23, 42, 0.06);
+}
+* { box-sizing: border-box; }
+.hidden { display: none !important; }
+html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  line-height: 1.75;
+  font-size: 15px;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+button, input, select { font: inherit; }
+img { max-width: 100%; }
+.site-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--border);
+}
+.site-header-inner {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 14px 22px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+}
+.brand {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  font-weight: 800;
+  font-size: 20px;
+  color: var(--text);
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+.brand:hover { text-decoration: none; }
+.brand span { color: var(--accent); }
+.site-nav {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  font-size: 14px;
+  flex-wrap: nowrap;
+  flex: 0 0 auto;
+}
+.site-nav a { color: var(--text-soft); font-weight: 500; white-space: nowrap; }
+.site-nav a:hover { color: var(--accent); text-decoration: none; }
+.site-nav .nav-cta {
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--text);
+}
+.container { max-width: 1120px; margin: 0 auto; padding: 30px 22px 70px; }
+.home-hero { margin-bottom: 26px; }
+.home-hero h1 {
+  margin: 0 0 8px;
+  font-size: 34px;
+  line-height: 1.25;
+  letter-spacing: -0.03em;
+}
+.home-hero p { margin: 0; color: var(--muted); font-size: 15px; }
+.search-panel {
+  margin-top: 20px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px;
+  box-shadow: var(--shadow);
+}
+.search-form { display: flex; gap: 10px; }
+.search-input-wrap { flex: 1; min-width: 0; position: relative; }
+.search-input {
+  width: 100%;
+  height: 44px;
+  padding: 0 14px 0 40px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  outline: none;
+  background: #fbfcfe;
+  color: var(--text);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.search-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+  background: var(--card);
+}
+.search-icon {
+  position: absolute;
+  left: 14px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--muted);
+  font-size: 16px;
+  pointer-events: none;
+}
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 44px;
+  padding: 0 18px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--card);
+  color: var(--text);
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.btn:hover { background: var(--bg-soft); text-decoration: none; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.primary:hover { background: var(--accent-dark); }
+.btn.small { height: 34px; padding: 0 12px; border-radius: 9px; font-size: 13px; }
+.blog-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 290px;
+  gap: 26px;
+  align-items: start;
+}
+.feed-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 18px;
+  margin-bottom: 16px;
+}
+.feed-count { color: var(--muted); font-size: 14px; }
+.feed-count strong { color: var(--text); }
+.sort-form { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.select {
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--card);
+  color: var(--text);
+  outline: none;
+  font-size: 13px;
+}
+.select:focus { border-color: var(--accent); }
+.active-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-dark);
+  font-size: 12px;
+}
+.filter-chip a { color: var(--accent-dark); font-weight: 700; }
+.filter-chip a:hover { text-decoration: none; }
+.card-list { display: grid; gap: 16px; }
+.post-card {
+  position: relative;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 22px 24px;
+  cursor: pointer;
+  transition: box-shadow 0.16s ease, transform 0.16s ease, border-color 0.16s ease;
+}
+.post-card:hover {
+  border-color: #c7d7f5;
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.08);
+  transform: translateY(-1px);
+}
+.post-card-link {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: var(--radius);
+}
+.post-card-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.post-card h2 {
+  margin: 0 0 10px;
+  font-size: 21px;
+  line-height: 1.4;
+  letter-spacing: -0.01em;
+  color: var(--text);
+  transition: color 0.15s ease;
+}
+.post-card:hover h2 { color: var(--accent); }
+.post-card .tag { position: relative; z-index: 2; }
+.post-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.author-inline { display: inline-flex; align-items: center; gap: 7px; }
+.avatar {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, #60a5fa, #2563eb);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  flex: 0 0 auto;
+}
+.avatar.large { width: 32px; height: 32px; font-size: 14px; }
+.avatar.sm { width: 20px; height: 20px; font-size: 10px; }
+.avatar.xl { width: 96px; height: 96px; font-size: 34px; }
+.avatar { overflow: hidden; }
+.avatar-img { object-fit: cover; background: #e5e7eb; padding: 0; }
+.avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.tag {
+  display: inline-block;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-dark);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.tag:hover { background: #dbeafe; text-decoration: none; }
+.muted { color: var(--muted); font-size: 11px; }
+.post-excerpt { margin: 12px 0 0; color: var(--text-soft); font-size: 14px; }
+.read-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.sidebar { display: grid; gap: 16px; position: sticky; top: 84px; }
+.side-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 18px 18px 16px;
+}
+.side-title {
+  font-size: 14px;
+  font-weight: 700;
+  margin: 0 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.side-title small { font-weight: 400; color: var(--muted); font-size: 12px; }
+.tag-cloud { display: flex; flex-wrap: wrap; gap: 7px; }
+.tag-cloud .tag.active { background: var(--accent); color: #fff; }
+.author-list { display: grid; gap: 4px; }
+.author-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  color: var(--text-soft);
+  font-size: 13px;
+}
+.author-row:hover { background: var(--bg-soft); text-decoration: none; color: var(--accent); }
+.author-row.active { background: var(--accent-soft); color: var(--accent-dark); font-weight: 600; }
+.author-row .count { color: var(--muted); font-size: 12px; }
+.side-note { color: var(--muted); font-size: 13px; line-height: 1.65; }
+.side-note code {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--bg-soft);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+.pagination {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 26px;
+}
+.page-link, .page-current, .page-gap {
+  min-width: 36px;
+  height: 36px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9px;
+  font-size: 13px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text-soft);
+}
+.page-link:hover { border-color: var(--accent); color: var(--accent); text-decoration: none; }
+.page-current { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.page-gap { border-color: transparent; background: transparent; color: var(--muted); }
+.empty {
+  background: var(--card);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius);
+  padding: 46px 26px;
+  text-align: center;
+  color: var(--muted);
+}
+.empty h2 { margin: 0 0 8px; color: var(--text); font-size: 19px; }
+.empty p { margin: 0 0 14px; }
+.footer-note {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 0 22px 34px;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+}
+/* 文章页 */
+.breadcrumb { margin-bottom: 16px; font-size: 14px; }
+.article-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 240px;
+  gap: 26px;
+  align-items: start;
+}
+.article {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 34px 38px 40px;
+  box-shadow: var(--shadow);
+}
+.article-header {
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 20px;
+  margin-bottom: 26px;
+}
+.article-header h1 {
+  margin: 0 0 14px;
+  font-size: 32px;
+  line-height: 1.35;
+  letter-spacing: -0.02em;
+}
+.article-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; color: var(--muted); font-size: 13px; }
+.article-aside { position: sticky; top: 84px; }
+.toc-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 5px; }
+.toc-list a { display: block; color: var(--muted); font-size: 13px; line-height: 1.5; padding: 2px 0; }
+.toc-list a:hover { color: var(--accent); text-decoration: none; }
+.toc-list .toc-level-3 { padding-left: 12px; }
+.toc-list .toc-level-4 { padding-left: 24px; }
+.toc-mobile { display: none; margin: 0 0 22px; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px 14px; background: #fbfcfe; }
+.toc-mobile summary { cursor: pointer; font-size: 14px; font-weight: 600; }
+.toc-mobile .toc-list { margin-top: 10px; }
+.markdown-body { font-size: 16px; word-break: break-word; }
+.markdown-body > :first-child { margin-top: 0; }
+.markdown-body h1, .markdown-body h2, .markdown-body h3,
+.markdown-body h4, .markdown-body h5, .markdown-body h6 {
+  line-height: 1.4;
+  margin: 1.6em 0 0.6em;
+  scroll-margin-top: 80px;
+}
+.markdown-body h1 { font-size: 1.7em; }
+.markdown-body h2 { font-size: 1.4em; padding-bottom: 0.25em; border-bottom: 1px solid var(--border); }
+.markdown-body h3 { font-size: 1.2em; }
+.markdown-body p { margin: 0.85em 0; }
+.markdown-body ul, .markdown-body ol { padding-left: 1.6em; }
+.markdown-body li + li { margin-top: 0.25em; }
+.markdown-body blockquote {
+  margin: 1em 0;
+  padding: 10px 16px;
+  border-left: 4px solid var(--accent);
+  background: var(--accent-soft);
+  color: #374151;
+  border-radius: 0 8px 8px 0;
+}
+.markdown-body code {
+  padding: 0.14em 0.38em;
+  border-radius: 5px;
+  background: var(--code-bg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.9em;
+}
+.markdown-body pre {
+  margin: 1em 0;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: #0f172a;
+  color: #e2e8f0;
+  overflow-x: auto;
+}
+.markdown-body pre code { background: transparent; color: inherit; padding: 0; }
+.markdown-body img { max-width: 100%; border-radius: 10px; display: block; margin: 1em auto; cursor: zoom-in; }
+.markdown-body img:hover { box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16); }
+/* 图片灯箱 */
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  background: rgba(2, 6, 23, 0.88);
+  backdrop-filter: blur(4px);
+  overflow: auto;
+  cursor: zoom-out;
+}
+.lightbox.open { display: flex; }
+.lightbox-img {
+  max-width: 94vw;
+  max-height: 90vh;
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.55);
+  cursor: zoom-in;
+}
+.lightbox-img.zoomed {
+  max-width: none;
+  max-height: none;
+  margin: auto;
+  cursor: zoom-out;
+}
+.lightbox-close {
+  position: fixed;
+  top: max(14px, env(safe-area-inset-top));
+  right: 16px;
+  z-index: 101;
+  width: 42px;
+  height: 42px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.18);
+  color: #fff;
+  font-size: 26px;
+  line-height: 1;
+  cursor: pointer;
+}
+.lightbox-close:hover { background: rgba(255, 255, 255, 0.28); }
+.lightbox-caption {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: max(14px, env(safe-area-inset-bottom));
+  z-index: 101;
+  padding: 0 20px;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.82);
+  font-size: 12px;
+  pointer-events: none;
+}
+body.lightbox-open { overflow: hidden; }
+.markdown-body table { border-collapse: collapse; width: 100%; margin: 1em 0; font-size: 14px; }
+.markdown-body th, .markdown-body td { border: 1px solid var(--border); padding: 8px 10px; text-align: left; }
+.markdown-body th { background: var(--bg); }
+.markdown-body hr { border: 0; border-top: 1px solid var(--border); margin: 2em 0; }
+.post-nav {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+  margin-top: 18px;
+}
+.post-nav a {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 14px 16px;
+  display: block;
+  color: var(--text);
+}
+.post-nav a:hover { border-color: var(--accent); text-decoration: none; }
+.post-nav .nav-label { display: block; color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+.post-nav .nav-title { font-size: 14px; font-weight: 600; }
+.post-nav .next { text-align: right; }
+.related-section { margin-top: 30px; }
+.related-section h2 { font-size: 20px; margin: 0 0 14px; }
+.related-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.related-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 16px;
+  display: block;
+  color: var(--text);
+}
+.related-card:hover { border-color: var(--accent); text-decoration: none; }
+.related-card h3 { margin: 0 0 8px; font-size: 15px; line-height: 1.45; }
+.related-card p { margin: 8px 0 0; font-size: 13px; color: var(--muted); }
+/* 消息 / 登录引导 */
+.message-card, .guide-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 34px 36px;
+  max-width: 720px;
+  margin: 26px auto;
+}
+.message-card h1, .guide-card h1 { margin: 0 0 12px; font-size: 25px; }
+.guide-card .lead { margin: 0 0 22px; color: var(--text-soft); }
+.guide-steps { margin: 0 0 22px; padding-left: 22px; display: grid; gap: 14px; }
+.guide-steps li { padding-left: 4px; color: var(--text-soft); }
+.guide-steps strong { color: var(--text); }
+.inline-command {
+  display: inline-block;
+  padding: 2px 9px;
+  border-radius: 7px;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  font-weight: 600;
+}
+.guide-tip {
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: #1e40af;
+  font-size: 13px;
+  margin-bottom: 20px;
+}
+.warning-banner {
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 13px;
+  margin-bottom: 18px;
+}
+.warning-banner strong { display: block; margin-bottom: 2px; }
+.guide-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+/* 个人中心 */
+.profile-card { max-width: 760px; }
+.profile-top {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  flex-wrap: wrap;
+  padding: 22px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: #fbfcfe;
+  margin-bottom: 20px;
+}
+.profile-info { display: grid; gap: 10px; min-width: 0; flex: 1; }
+.profile-field { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; font-size: 14px; }
+.profile-field .field-label { color: var(--muted); font-size: 12px; min-width: 64px; }
+.profile-field code {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  word-break: break-all;
+}
+.profile-hint { color: var(--muted); font-size: 12px; }
+.avatar-upload {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 16px 18px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  margin-bottom: 18px;
+}
+.avatar-upload input[type="file"] {
+  font-size: 13px;
+  color: var(--text-soft);
+  max-width: 100%;
+}
+.profile-status { font-size: 13px; color: var(--muted); }
+.profile-status.ok { color: var(--ok); }
+.profile-status.error { color: var(--danger); }
+.profile-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+/* 回收站 */
+.trash-card { max-width: 840px; }
+.trash-list { display: grid; gap: 12px; margin-bottom: 16px; }
+.trash-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: #fbfcfe;
+}
+.trash-main { min-width: 0; flex: 1; }
+.trash-item h2 { margin: 0 0 6px; font-size: 17px; line-height: 1.4; }
+.trash-meta { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--muted); font-size: 12px; }
+.trash-empty { text-align: center; padding: 30px 16px; color: var(--muted); }
+.trash-empty h2 { color: var(--text); font-size: 18px; margin: 0 0 8px; }
+.trash-empty p { margin: 0 0 14px; }
+.confirm-box {
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: #fbfcfe;
+  margin-bottom: 20px;
+}
+.confirm-label { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+.confirm-code-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.confirm-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  padding: 8px 14px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  border: 1px solid #cfe0ff;
+  color: var(--accent-dark);
+}
+.confirm-status { font-size: 13px; color: var(--muted); margin-top: 14px; }
+.confirm-status.ok { color: var(--ok); }
+.confirm-status.error { color: var(--danger); }
+@media (max-width: 640px) {
+  .profile-top { flex-direction: column; align-items: flex-start; }
+  .profile-field .field-label { min-width: 0; }
+}
+@media (max-width: 960px) {
+  .blog-layout, .article-layout { grid-template-columns: 1fr; }
+  .sidebar { position: static; }
+  .article-aside { display: none; }
+  .toc-mobile { display: block; }
+  .related-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 720px) {
+  .site-header-inner { padding: 10px 14px; gap: 10px; }
+  .brand { font-size: 18px; gap: 4px; }
+  .site-nav { gap: 10px; }
+  .site-nav a { font-size: 13px; }
+  .site-nav .nav-secondary { display: none; }
+  .site-nav .nav-cta { padding: 5px 10px; }
+}
+@media (max-width: 640px) {
+  .container { padding: 20px 14px 50px; }
+  .site-header-inner { padding: 10px 14px; }
+  .home-hero h1 { font-size: 26px; }
+  .search-form { flex-direction: column; }
+  .post-card { padding: 18px; }
+  .article { padding: 22px 18px 28px; }
+  .article-header h1 { font-size: 25px; }
+  .post-nav { grid-template-columns: 1fr; }
+  .message-card, .guide-card { padding: 24px 18px; }
+}
+`;
+
+export function renderLayout(options: PageShellOptions): string {
+  const description = options.description
+    ? `<meta name="description" content="${escapeHtml(options.description)}">`
+    : "";
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(options.title)}</title>
+${description}
+<style>${PUBLIC_STYLES}</style>
+${options.extraHead ?? ""}
+</head>
+<body>
+<header class="site-header">
+  <div class="site-header-inner">
+    <a class="brand" href="/tutorials">缺氧<span>教程</span></a>
+    <nav class="site-nav">
+      <a href="/tutorials">教程广场</a>
+      <a class="nav-secondary" href="/tutorials?sort=updated">最近更新</a>
+      <a class="nav-secondary" href="/tutorials?sort=created">最新发布</a>
+      <a href="/tutorial/me">个人中心</a>
+      <a class="nav-cta" href="/tutorial/login">写教程</a>
+    </nav>
+  </div>
+</header>
+<main class="container">
+${options.body}
+</main>
+<footer class="footer-note">缺氧教程 · 由社区成员共同维护 · 想投稿？在 QQ 群发送「教程编辑」</footer>
+</body>
+</html>`;
+}
+
+export function renderMessagePage(title: string, message: string): string {
+  return renderLayout({
+    title,
+    body: `<section class="message-card">
+  <h1>${escapeHtml(title)}</h1>
+  <p>${escapeHtml(message)}</p>
+</section>`,
+  });
+}
+
+function displayName(name: string, fallback = "匿名"): string {
+  return (name || fallback).trim() || fallback;
+}
+
+function avatarInitial(name: string): string {
+  const chars = Array.from(name.trim());
+  return chars[0] || "匿";
+}
+
+function formatDate(iso: string): string {
+  const text = formatWikiTime(iso);
+  return text.length >= 10 ? text.slice(0, 10) : text;
+}
+
+/** 作者头像：有上传头像时用图片，否则回退到首字圆形头像 */
+function renderAvatar(
+  name: string,
+  avatarUrl?: string,
+  extraClass = "",
+): string {
+  const cls = `avatar${extraClass ? ` ${extraClass}` : ""}`;
+  if (avatarUrl) {
+    return `<span class="${cls}"><img src="${escapeHtml(avatarUrl)}" alt="${escapeHtml(name)}" loading="lazy"></span>`;
+  }
+  return `<span class="${cls}">${escapeHtml(avatarInitial(name))}</span>`;
+}
+
+function renderTags(tags: string[], linkable = true): string {
+  if (!tags.length) return "";
+  const items = tags
+    .map((tag) => {
+      const label = escapeHtml(tag);
+      if (!linkable) return `<span class="tag">${label}</span>`;
+      return `<a class="tag" href="${escapeHtml(
+        buildListUrl({ tag }),
+      )}">${label}</a>`;
+    })
+    .join("");
+  return `<div class="tags">${items}</div>`;
+}
+
+function renderPostCard(card: TutorialCard): string {
+  const url = `/tutorials/${encodeURIComponent(card.slug)}`;
+  const author = displayName(card.authorName || card.author);
+  return `<article class="post-card">
+  <a class="post-card-link" href="${url}" aria-label="阅读教程：${escapeHtml(card.title)}"></a>
+  <h2>${escapeHtml(card.title)}</h2>
+  <div class="post-meta">
+    <span class="author-inline">
+      ${renderAvatar(author, card.avatarUrl)}
+      <span>${escapeHtml(author)}</span>
+    </span>
+    <span>更新于 ${escapeHtml(formatDate(card.updated))}</span>
+    <span>约 ${card.readingMinutes} 分钟读完</span>
+  </div>
+  ${renderTags(card.tags)}
+  ${card.summary ? `<p class="post-excerpt">${escapeHtml(card.summary)}</p>` : ""}
+  <span class="read-more">阅读全文 →</span>
+</article>`;
+}
+
+function pageNumbers(page: number, totalPages: number): Array<number | "gap"> {
+  if (totalPages <= 7) {
+    return Array.from({ length: totalPages }, (_, index) => index + 1);
+  }
+  const result: Array<number | "gap"> = [1];
+  const start = Math.max(2, page - 1);
+  const end = Math.min(totalPages - 1, page + 1);
+  if (start > 2) result.push("gap");
+  for (let i = start; i <= end; i++) result.push(i);
+  if (end < totalPages - 1) result.push("gap");
+  result.push(totalPages);
+  return result;
+}
+
+/** 公开博客首页 `/tutorials` */
+export function renderListPage(result: CatalogListResult): string {
+  const baseParams: ListUrlParams = {
+    q: result.q,
+    sort: result.sort,
+    order: result.order,
+    tag: result.tag,
+    author: result.author,
+  };
+  const clearTagParams: ListUrlParams = { ...baseParams, tag: "", page: 1 };
+  const clearAuthorParams: ListUrlParams = { ...baseParams, author: "", page: 1 };
+  const clearSearchParams: ListUrlParams = { ...baseParams, q: "", page: 1 };
+  const clearAllParams: ListUrlParams = { page: 1 };
+
+  const searchHidden: string[] = [];
+  if (result.sort !== "relevance") {
+    searchHidden.push(`<input type="hidden" name="sort" value="${escapeHtml(result.sort)}">`);
+    searchHidden.push(`<input type="hidden" name="order" value="${escapeHtml(result.order)}">`);
+  }
+  if (result.tag) {
+    searchHidden.push(`<input type="hidden" name="tag" value="${escapeHtml(result.tag)}">`);
+  }
+  if (result.author) {
+    searchHidden.push(`<input type="hidden" name="author" value="${escapeHtml(result.author)}">`);
+  }
+
+  const sortHidden: string[] = [];
+  if (result.q) sortHidden.push(`<input type="hidden" name="q" value="${escapeHtml(result.q)}">`);
+  if (result.tag) sortHidden.push(`<input type="hidden" name="tag" value="${escapeHtml(result.tag)}">`);
+  if (result.author) sortHidden.push(`<input type="hidden" name="author" value="${escapeHtml(result.author)}">`);
+
+  const sortOptions: Array<{ value: string; label: string }> = [
+    ...(result.q ? [{ value: "relevance", label: "相关度优先" }] : []),
+    { value: "updated", label: "最近更新" },
+    { value: "created", label: "最新发布" },
+    { value: "title", label: "标题" },
+    { value: "author", label: "作者" },
+  ];
+  const sortSelect = sortOptions
+    .map(
+      (option) =>
+        `<option value="${option.value}"${option.value === result.sort ? " selected" : ""}>${option.label}</option>`,
+    )
+    .join("");
+  const orderSelect = (
+    [
+      ["desc", "降序"],
+      ["asc", "升序"],
+    ] as Array<[TutorialSortOrder, string]>
+  )
+    .map(
+      ([value, label]) =>
+        `<option value="${value}"${value === result.order ? " selected" : ""}>${label}</option>`,
+    )
+    .join("");
+
+  const filterChips: string[] = [];
+  if (result.q) {
+    filterChips.push(
+      `<span class="filter-chip">搜索：${escapeHtml(result.q)} <a href="${escapeHtml(buildListUrl(clearSearchParams))}" title="清除搜索">×</a></span>`,
+    );
+  }
+  if (result.tag) {
+    filterChips.push(
+      `<span class="filter-chip">标签：${escapeHtml(result.tag)} <a href="${escapeHtml(buildListUrl(clearTagParams))}" title="清除标签">×</a></span>`,
+    );
+  }
+  if (result.author) {
+    filterChips.push(
+      `<span class="filter-chip">作者：${escapeHtml(result.author)} <a href="${escapeHtml(buildListUrl(clearAuthorParams))}" title="清除作者">×</a></span>`,
+    );
+  }
+
+  const cards = result.items.map(renderPostCard).join("\n");
+  const listPart =
+    result.items.length > 0
+      ? `<div class="card-list">${cards}</div>`
+      : `<div class="empty">
+  <h2>${
+    result.q
+      ? `没有找到与「${escapeHtml(result.q)}」相关的教程`
+      : result.tag || result.author
+        ? "当前筛选条件下没有教程"
+        : "还没有已发布的教程"
+  }</h2>
+  <p>${
+    result.q
+      ? "换个关键词试试，支持中文、全拼和首字母搜索。"
+      : result.totalPublished === 0
+        ? "去 QQ 发送「教程编辑」创建第一篇教程吧。"
+        : "试试清除筛选条件查看全部教程。"
+  }</p>
+  ${
+    result.q || result.tag || result.author
+      ? `<a class="btn" href="${escapeHtml(buildListUrl(clearAllParams))}">查看全部教程</a>`
+      : ""
+  }
+</div>`;
+
+  const paginationHtml =
+    result.totalPages > 1
+      ? `<nav class="pagination" aria-label="分页">
+${result.page > 1 ? `<a class="page-link" href="${escapeHtml(buildListUrl({ ...baseParams, page: result.page - 1 }))}">上一页</a>` : ""}
+${pageNumbers(result.page, result.totalPages)
+  .map((item) =>
+    item === "gap"
+      ? `<span class="page-gap">…</span>`
+      : item === result.page
+        ? `<span class="page-current">${item}</span>`
+        : `<a class="page-link" href="${escapeHtml(buildListUrl({ ...baseParams, page: item }))}">${item}</a>`,
+  )
+  .join("")}
+${result.page < result.totalPages ? `<a class="page-link" href="${escapeHtml(buildListUrl({ ...baseParams, page: result.page + 1 }))}">下一页</a>` : ""}
+</nav>`
+      : "";
+
+  const tagCloud = result.tags.length
+    ? result.tags
+        .map((tag) => {
+          const active = tag.name.toLowerCase() === result.tag.toLowerCase();
+          const href = active
+            ? buildListUrl(clearTagParams)
+            : buildListUrl({ ...baseParams, tag: tag.name, page: 1 });
+          return `<a class="tag${active ? " active" : ""}" href="${escapeHtml(href)}">${escapeHtml(tag.name)} <span class="muted">${tag.count}</span></a>`;
+        })
+        .join("")
+    : `<span class="side-note">还没有标签</span>`;
+
+  const authorList = result.authors.length
+    ? result.authors
+        .map((author) => {
+          const active =
+            author.key.toLowerCase() === result.author.toLowerCase();
+          const href = active
+            ? buildListUrl(clearAuthorParams)
+            : buildListUrl({ ...baseParams, author: author.key, page: 1 });
+          return `<a class="author-row${active ? " active" : ""}" href="${escapeHtml(href)}">
+  <span class="author-inline">${renderAvatar(author.name, author.avatarUrl, "sm")}<span>${escapeHtml(author.name)}</span></span>
+  <span class="count">${author.count}</span>
+</a>`;
+        })
+        .join("")
+    : `<span class="side-note">还没有作者</span>`;
+
+  const body = `<section class="home-hero">
+  <h1>缺氧教程</h1>
+  <p>共 ${result.totalPublished} 篇已发布教程 · 支持搜索标题、标签和正文，也支持拼音与首字母</p>
+  <div class="search-panel">
+    <form class="search-form" method="get" action="/tutorials">
+      ${searchHidden.join("")}
+      <div class="search-input-wrap">
+        <span class="search-icon">🔍</span>
+        <input class="search-input" type="search" name="q" value="${escapeHtml(result.q)}" placeholder="搜索教程，例如：电力 / dianli / 新手" autocomplete="off">
+      </div>
+      <button class="btn primary" type="submit">搜索</button>
+      ${result.q ? `<a class="btn" href="${escapeHtml(buildListUrl(clearSearchParams))}">清空</a>` : ""}
+    </form>
+  </div>
+</section>
+<div class="blog-layout">
+  <section>
+    <div class="feed-toolbar">
+      <div class="feed-count">
+        ${
+          result.q
+            ? `搜索「${escapeHtml(result.q)}」找到 <strong>${result.total}</strong> 篇教程`
+            : `共 <strong>${result.total}</strong> 篇教程`
+        }
+      </div>
+      <form class="sort-form" method="get" action="/tutorials">
+        ${sortHidden.join("")}
+        <label class="feed-count" for="sort-select">排序</label>
+        <select id="sort-select" class="select" name="sort" onchange="this.form.submit()">${sortSelect}</select>
+        <select class="select" name="order" aria-label="排序方向" onchange="this.form.submit()">${orderSelect}</select>
+        <noscript><button class="btn small" type="submit">应用</button></noscript>
+      </form>
+    </div>
+    ${filterChips.length ? `<div class="active-filters">${filterChips.join("")}</div>` : ""}
+    ${listPart}
+    ${paginationHtml}
+  </section>
+  <aside class="sidebar">
+    <div class="side-card" id="tags">
+      <div class="side-title">标签 <small>${result.tags.length} 个</small></div>
+      <div class="tag-cloud">${tagCloud}</div>
+    </div>
+    <div class="side-card">
+      <div class="side-title">作者 <small>${result.authors.length} 位</small></div>
+      <div class="author-list">${authorList}</div>
+    </div>
+    <div class="side-card">
+      <div class="side-title">写教程</div>
+      <p class="side-note">想分享自己的缺氧经验？在 QQ 群或私聊发送 <code>教程编辑</code>，打开登录页后按提示发送确认指令即可登录。</p>
+      <a class="btn small" href="/tutorial/login">查看登录说明</a>
+    </div>
+  </aside>
+</div>`;
+
+  return renderLayout({
+    title: result.q ? `搜索：${result.q} - 缺氧教程` : "缺氧教程",
+    description: "缺氧社区教程集合",
+    body,
+  });
+}
+
+export interface ArticlePageOptions {
+  toc: TocItem[];
+  prev: TutorialCard | null;
+  next: TutorialCard | null;
+  related: TutorialCard[];
+  avatarUrl?: string;
+}
+
+/** 公开文章页 `/tutorials/:slug` */
+export function renderArticlePage(
+  tutorial: Tutorial,
+  contentHtml: string,
+  options: ArticlePageOptions,
+): string {
+  const author = displayName(tutorial.authorName || tutorial.author);
+  const plain = `${tutorial.title}\n${tutorial.body ?? ""}`;
+  const chinese = (plain.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  const latin = (plain.match(/[A-Za-z0-9_]+/g) ?? []).length;
+  const wordCount = chinese + latin;
+  const readingMinutes = Math.max(1, Math.ceil(wordCount / 400));
+
+  const tocList = options.toc.length
+    ? `<ul class="toc-list">${options.toc
+        .map(
+          (item) =>
+            `<li class="toc-level-${item.level}"><a href="#${escapeHtml(item.id)}">${escapeHtml(item.text)}</a></li>`,
+        )
+        .join("")}</ul>`
+    : "";
+
+  const relatedHtml =
+    options.related.length > 0
+      ? `<section class="related-section">
+  <h2>相关教程</h2>
+  <div class="related-grid">
+    ${options.related
+      .map(
+        (card) => `<a class="related-card" href="/tutorials/${encodeURIComponent(card.slug)}">
+  <h3>${escapeHtml(card.title)}</h3>
+  <div class="post-meta">${escapeHtml(displayName(card.authorName || card.author))} · ${escapeHtml(formatDate(card.updated))}</div>
+  ${card.summary ? `<p>${escapeHtml(card.summary.slice(0, 80))}</p>` : ""}
+</a>`,
+      )
+      .join("")}
+  </div>
+</section>`
+      : "";
+
+  const prevNextHtml =
+    options.prev || options.next
+      ? `<nav class="post-nav">
+  ${
+    options.prev
+      ? `<a class="prev" href="/tutorials/${encodeURIComponent(options.prev.slug)}"><span class="nav-label">← 上一篇</span><span class="nav-title">${escapeHtml(options.prev.title)}</span></a>`
+      : `<span></span>`
+  }
+  ${
+    options.next
+      ? `<a class="next" href="/tutorials/${encodeURIComponent(options.next.slug)}"><span class="nav-label">下一篇 →</span><span class="nav-title">${escapeHtml(options.next.title)}</span></a>`
+      : `<span></span>`
+  }
+</nav>`
+      : "";
+
+  const body = `<a class="breadcrumb" href="/tutorials">← 返回教程列表</a>
+<div class="article-layout">
+  <div>
+    <article class="article">
+      <header class="article-header">
+        <h1>${escapeHtml(tutorial.title)}</h1>
+        <div class="article-meta">
+          <span class="author-inline">
+            ${renderAvatar(author, options.avatarUrl, "large")}
+            <span>${escapeHtml(author)}</span>
+          </span>
+          <span>发布于 ${escapeHtml(formatDate(tutorial.created))}</span>
+          <span>更新于 ${escapeHtml(formatDate(tutorial.updated))}</span>
+          <span>约 ${readingMinutes} 分钟读完</span>
+          <span>${wordCount} 字</span>
+        </div>
+        ${renderTags(tutorial.tags, true)}
+      </header>
+      ${
+        options.toc.length
+          ? `<details class="toc-mobile"><summary>文章目录</summary>${tocList}</details>`
+          : ""
+      }
+      <div class="markdown-body">${contentHtml}</div>
+    </article>
+    ${prevNextHtml}
+    ${relatedHtml}
+  </div>
+  ${
+    options.toc.length
+      ? `<aside class="article-aside">
+    <div class="side-card">
+      <div class="side-title">文章目录</div>
+      ${tocList}
+    </div>
+  </aside>`
+      : `<aside class="article-aside"></aside>`
+  }
+</div>
+<div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="图片预览">
+  <button type="button" class="lightbox-close" id="lightbox-close" aria-label="关闭图片预览">×</button>
+  <img class="lightbox-img" id="lightbox-img" alt="">
+  <div class="lightbox-caption" id="lightbox-caption"></div>
+</div>
+<script>
+(function () {
+  "use strict";
+  var overlay = document.getElementById("lightbox");
+  var preview = document.getElementById("lightbox-img");
+  var caption = document.getElementById("lightbox-caption");
+  var closeBtn = document.getElementById("lightbox-close");
+  if (!overlay || !preview || !closeBtn) return;
+
+  function open(src, alt) {
+    preview.src = src;
+    preview.alt = alt || "";
+    preview.classList.remove("zoomed");
+    caption.textContent = alt || "";
+    overlay.classList.add("open");
+    document.body.classList.add("lightbox-open");
+  }
+
+  function close() {
+    overlay.classList.remove("open");
+    document.body.classList.remove("lightbox-open");
+    preview.classList.remove("zoomed");
+    preview.removeAttribute("src");
+  }
+
+  var images = document.querySelectorAll(".markdown-body img");
+  for (var i = 0; i < images.length; i++) {
+    (function (image) {
+      image.setAttribute("role", "button");
+      image.setAttribute("tabindex", "0");
+      image.title = "点击查看大图";
+      image.addEventListener("click", function (event) {
+        event.preventDefault();
+        open(image.currentSrc || image.src, image.alt);
+      });
+      image.addEventListener("keydown", function (event) {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          open(image.currentSrc || image.src, image.alt);
+        }
+      });
+    })(images[i]);
+  }
+
+  closeBtn.addEventListener("click", close);
+  overlay.addEventListener("click", function (event) {
+    if (event.target === overlay) close();
+  });
+  preview.addEventListener("click", function (event) {
+    event.stopPropagation();
+    preview.classList.toggle("zoomed");
+  });
+  document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && overlay.classList.contains("open")) close();
+  });
+})();
+</script>`;
+
+  return renderLayout({
+    title: `${tutorial.title} - 缺氧教程`,
+    description: tutorial.title,
+    body,
+  });
+}
+
+export interface DeviceLoginOptions {
+  /** 归一化后的 8 位登录码（无连字符），页面负责格式化展示 */
+  code: string;
+}
+
+/** 设备码登录页：页面显示登录码，用户把「确认登录 XXXX-XXXX」发到 QQ */
+export function renderDeviceLoginPage(options: DeviceLoginOptions): string {
+  const normalized = String(options.code ?? "").toUpperCase();
+  const displayCode = formatLoginCode(normalized);
+  const command = `确认登录 ${displayCode}`;
+  const embeddedCode = safeJsonForScript(normalized);
+  const embeddedCommand = safeJsonForScript(command);
+
+  const body = `<section class="guide-card">
+  <h1>登录教程编辑器</h1>
+  <p class="lead">不需要密码。把下面的确认指令发送到 QQ 群或私聊，机器人会根据你的 QQ 用户 ID 完成登录，网页会自动进入编辑器。</p>
+  <div class="confirm-box">
+    <div class="confirm-label">在 QQ 里发送下面这条指令（点击按钮可复制）：</div>
+    <div class="confirm-code-row">
+      <code class="confirm-code" id="confirm-command">${escapeHtml(command)}</code>
+      <button type="button" class="btn primary" id="confirm-copy">复制确认指令</button>
+    </div>
+  </div>
+  <ol class="guide-steps">
+    <li>点击「复制确认指令」，粘贴到平时使用机器人的 <b>QQ 群或私聊</b> 并发送。</li>
+    <li>只有发送这条指令的 QQ 账号会登录；群里的其他人无法使用你的登录码。</li>
+    <li>登录码 <strong>10 分钟内有效、只能确认一次</strong>；确认后本页面会自动跳转，不需要刷新。</li>
+  </ol>
+  <div class="guide-tip">
+    🔒 登录码只显示在当前浏览器页面里。如果页面提示过期，刷新本页获取一个新的登录码即可。
+  </div>
+  <div id="confirm-status" class="confirm-status">等待你在 QQ 里发送确认指令…</div>
+  <div class="guide-actions" style="margin-top:18px">
+    <a class="btn" href="/tutorials">先去教程广场看看</a>
+    <a class="btn" href="/tutorial/login">刷新登录码</a>
+  </div>
+</section>
+<script>
+(function () {
+  "use strict";
+  var CODE = ${embeddedCode};
+  var COMMAND = ${embeddedCommand};
+  var statusEl = document.getElementById("confirm-status");
+  var copyBtn = document.getElementById("confirm-copy");
+  var timer = null;
+
+  function setStatus(text, kind) {
+    statusEl.textContent = text || "";
+    statusEl.className = "confirm-status" + (kind ? " " + kind : "");
+  }
+
+  function stopPolling() {
+    if (timer) { clearInterval(timer); timer = null; }
+  }
+
+  function fallbackCopy(text) {
+    try {
+      var input = document.createElement("textarea");
+      input.value = text;
+      input.style.position = "fixed";
+      input.style.opacity = "0";
+      document.body.appendChild(input);
+      input.select();
+      document.execCommand("copy");
+      document.body.removeChild(input);
+      setStatus("确认指令已复制，请到 QQ 发送。", "ok");
+    } catch (e) {
+      setStatus("复制失败，请手动选择上面的指令发送。", "error");
+    }
+  }
+
+  copyBtn.addEventListener("click", function () {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(COMMAND).then(function () {
+        setStatus("确认指令已复制，请到 QQ 发送。", "ok");
+      }).catch(function () {
+        fallbackCopy(COMMAND);
+      });
+    } else {
+      fallbackCopy(COMMAND);
+    }
+  });
+
+  function poll() {
+    if (document.hidden) return;
+    fetch("/tutorial/login/status?code=" + encodeURIComponent(CODE), {
+      credentials: "same-origin",
+      cache: "no-store"
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (res.status === 403) {
+          stopPolling();
+          setStatus((data && data.error) || "请在生成登录码的浏览器中继续。", "error");
+          return;
+        }
+        return data;
+      });
+    }).then(function (data) {
+      if (!data) return;
+      if (data.expired) {
+        stopPolling();
+        setStatus("登录码已过期或已使用，请刷新本页获取新的登录码。", "error");
+        return;
+      }
+      if (data.confirmed && data.redirect) {
+        stopPolling();
+        setStatus("已确认登录，正在进入教程编辑器…", "ok");
+        window.location.href = data.redirect;
+        return;
+      }
+      if (data.pending) {
+        setStatus("等待你在 QQ 里发送确认指令…", "");
+        return;
+      }
+      if (data.error) {
+        setStatus(data.error, "error");
+      }
+    }).catch(function () {
+      setStatus("网络异常，正在重试…", "");
+    });
+  }
+
+  poll();
+  timer = setInterval(poll, 1500);
+})();
+</script>`;
+
+  return renderLayout({
+    title: "登录教程编辑器 - 缺氧教程",
+    body,
+  });
+}
+
+export interface LoginGuideOptions {
+  message?: string;
+}
+
+/** 登录引导页：解释设备码登录步骤 */
+export function renderLoginGuidePage(options: LoginGuideOptions = {}): string {
+  const notice = options.message
+    ? `<div class="warning-banner"><strong>${escapeHtml(options.message)}</strong></div>`
+    : "";
+
+  const body = `<section class="guide-card">
+  <h1>登录教程编辑器</h1>
+  <p class="lead">教程编辑器只对教程作者开放，不需要注册账号或密码。登录使用 QQ 设备码：网页显示登录码，在 QQ 里发送确认指令即可。</p>
+  ${notice}
+  <ol class="guide-steps">
+    <li>点击下方「打开登录页」（或在 QQ 群/私聊发送 <span class="inline-command">教程编辑</span> 获取登录页地址）。</li>
+    <li>打开登录页后，页面会显示一条 <span class="inline-command">确认登录 ABCD-EFGH</span> 指令，复制它。</li>
+    <li>把这条指令发送到你平时使用机器人的 <b>QQ 群或私聊</b>。机器人会根据发送这条指令的 QQ 用户 ID 登录。</li>
+    <li>确认后网页会自动进入编辑器；登录码 10 分钟内有效、只能确认一次，登录状态保持 30 天。</li>
+  </ol>
+  <div class="guide-tip">
+    💡 登录后只会看到并只能修改 <strong>你名下</strong> 的教程。群里其他人打开登录页会得到自己的登录码，无法使用你的登录码或登录到你的账号。
+  </div>
+  <div class="guide-actions">
+    <a class="btn primary" href="/tutorial/login">打开登录页</a>
+    <a class="btn" href="/tutorials">先去教程广场看看</a>
+  </div>
+</section>`;
+
+  return renderLayout({
+    title: "登录教程编辑器 - 缺氧教程",
+    body,
+  });
+}
+
+export interface ProfilePageOptions {
+  userId: string;
+  displayName: string;
+  avatarUrl?: string;
+  maxImageSize?: number;
+}
+
+/** 个人中心：查看自己的 ID / 名称并上传头像 */
+export function renderProfilePage(options: ProfilePageOptions): string {
+  const userId = String(options.userId ?? "");
+  const displayName = String(options.displayName || userId || "匿名").trim() || "匿名";
+  const avatarUrl = String(options.avatarUrl ?? "");
+  const maxImageSize =
+    Number.isFinite(Number(options.maxImageSize)) &&
+    Number(options.maxImageSize) > 0
+      ? Math.floor(Number(options.maxImageSize))
+      : 2 * 1024 * 1024;
+  const maxMb = Math.max(1, Math.round((maxImageSize / 1024 / 1024) * 10) / 10);
+  const initial = Array.from(displayName)[0] || "匿";
+  const embedded = JSON.stringify({ displayName, initial, avatarUrl }).replace(
+    /</g,
+    "\\u003c",
+  );
+
+  const resetButton = avatarUrl
+    ? `<button type="button" id="avatar-reset-btn" class="btn">恢复默认头像</button>`
+    : "";
+
+  const body = `<section class="guide-card profile-card">
+  <a class="breadcrumb" href="/tutorial/edit">← 返回教程编辑器</a>
+  <h1>个人中心</h1>
+  <p class="lead">这里可以查看你的账号信息并更换头像。头像会显示在教程广场、文章页和编辑器顶部。</p>
+  <div class="profile-top">
+    <div id="avatar-preview">${renderAvatar(displayName, avatarUrl, "xl")}</div>
+    <div class="profile-info">
+      <div class="profile-field">
+        <span class="field-label">用户 ID</span>
+        <code id="profile-user-id">${escapeHtml(userId)}</code>
+      </div>
+      <div class="profile-field">
+        <span class="field-label">显示名称</span>
+        <span id="profile-display-name">${escapeHtml(displayName)}</span>
+      </div>
+      <div class="profile-field">
+        <span class="field-label">头像</span>
+        <span class="profile-hint">支持 png / jpg / gif / webp / avif，最大 ${maxMb}MB</span>
+      </div>
+    </div>
+  </div>
+  <div class="avatar-upload">
+    <input type="file" id="avatar-file" accept="image/png,image/jpeg,image/gif,image/webp,image/avif">
+    <button type="button" id="avatar-upload-btn" class="btn primary">上传新头像</button>
+    ${resetButton}
+    <span id="profile-status" class="profile-status"></span>
+  </div>
+  <div class="profile-actions">
+    <a class="btn" href="/tutorial/edit">返回编辑器</a>
+    <a class="btn" href="/tutorial/trash">个人回收站</a>
+    <a class="btn" href="/tutorials">教程广场</a>
+  </div>
+</section>
+<script>
+(function () {
+  "use strict";
+  var PROFILE = ${embedded};
+  var preview = document.getElementById("avatar-preview");
+  var fileInput = document.getElementById("avatar-file");
+  var uploadBtn = document.getElementById("avatar-upload-btn");
+  var statusEl = document.getElementById("profile-status");
+  var resetBtn = document.getElementById("avatar-reset-btn");
+
+  function setStatus(text, kind) {
+    statusEl.textContent = text || "";
+    statusEl.className = "profile-status" + (kind ? " " + kind : "");
+  }
+
+  function renderAvatarNode(url) {
+    preview.textContent = "";
+    if (url) {
+      var img = document.createElement("img");
+      img.className = "avatar xl avatar-img";
+      img.src = url;
+      img.alt = PROFILE.displayName;
+      preview.appendChild(img);
+    } else {
+      var span = document.createElement("span");
+      span.className = "avatar xl";
+      span.textContent = PROFILE.initial || "匿";
+      preview.appendChild(span);
+    }
+  }
+
+  function bindReset() {
+    if (!resetBtn) return;
+    resetBtn.addEventListener("click", function () {
+      resetBtn.disabled = true;
+      setStatus("正在恢复默认头像…", "");
+      fetch("/api/tutorial/avatar/reset", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: "{}"
+      }).then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          if (res.status === 401) {
+            window.location.href = "/tutorial/login";
+            throw new Error("登录已过期，请重新获取登录链接");
+          }
+          if (!res.ok || data.ok === false) throw new Error(data.error || ("操作失败（" + res.status + "）"));
+          return data;
+        });
+      }).then(function () {
+        PROFILE.avatarUrl = "";
+        renderAvatarNode("");
+        if (resetBtn && resetBtn.parentNode) resetBtn.parentNode.removeChild(resetBtn);
+        resetBtn = null;
+        setStatus("已恢复默认头像", "ok");
+      }).catch(function (err) {
+        setStatus((err && err.message) || "操作失败", "error");
+      }).then(function () {
+        if (resetBtn) resetBtn.disabled = false;
+      });
+    });
+  }
+
+  function prepareAvatarFile(file) {
+    return new Promise(function (resolve) {
+      if (!file || !/^image\\/(jpeg|png|webp|bmp)$/i.test(file.type || "")) {
+        resolve(file);
+        return;
+      }
+      if (typeof URL === "undefined" || !URL.createObjectURL || typeof Image === "undefined") {
+        resolve(file);
+        return;
+      }
+      var objectUrl = URL.createObjectURL(file);
+      var image = new Image();
+      function cleanup() {
+        try { URL.revokeObjectURL(objectUrl); } catch (e) {}
+      }
+      image.onload = function () {
+        try {
+          var side = Math.min(image.width, image.height);
+          var out = Math.min(512, side);
+          var canvas = document.createElement("canvas");
+          canvas.width = out;
+          canvas.height = out;
+          var ctx = canvas.getContext("2d");
+          if (!ctx || !canvas.toBlob) {
+            cleanup();
+            resolve(file);
+            return;
+          }
+          var sx = Math.floor((image.width - side) / 2);
+          var sy = Math.floor((image.height - side) / 2);
+          if ((file.type || "").toLowerCase() === "image/jpeg") {
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(0, 0, out, out);
+          }
+          ctx.drawImage(image, sx, sy, side, side, 0, 0, out, out);
+          canvas.toBlob(function (blob) {
+            cleanup();
+            if (!blob || blob.size >= file.size) {
+              resolve(file);
+              return;
+            }
+            var type = (blob.type || "").toLowerCase();
+            if (type !== "image/webp" && type !== "image/jpeg" && type !== "image/png") {
+              resolve(file);
+              return;
+            }
+            var ext = type === "image/webp" ? ".webp" : (type === "image/jpeg" ? ".jpg" : ".png");
+            var base = String(file.name || "avatar").replace(/\\.[^.]+$/, "");
+            try {
+              resolve(new File([blob], base + ext, { type: type }));
+            } catch (e) {
+              resolve(file);
+            }
+          }, "image/webp", 0.85);
+        } catch (e) {
+          cleanup();
+          resolve(file);
+        }
+      };
+      image.onerror = function () {
+        cleanup();
+        resolve(file);
+      };
+      image.src = objectUrl;
+    });
+  }
+
+  uploadBtn.addEventListener("click", function () {
+    var file = fileInput.files && fileInput.files[0];
+    if (!file) {
+      setStatus("请先选择一张图片", "error");
+      return;
+    }
+    uploadBtn.disabled = true;
+    setStatus("处理图片中…", "");
+    prepareAvatarFile(file).then(function (ready) {
+      setStatus("上传中…", "");
+      var form = new FormData();
+      form.append("file", ready, ready.name || "avatar");
+      return fetch("/api/tutorial/avatar", {
+        method: "POST",
+        credentials: "same-origin",
+        body: form
+      });
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (res.status === 401) {
+          window.location.href = "/tutorial/login";
+          throw new Error("登录已过期，请重新获取登录链接");
+        }
+        if (!res.ok || data.ok === false) throw new Error(data.error || ("上传失败（" + res.status + "）"));
+        return data;
+      });
+    }).then(function (data) {
+      PROFILE.avatarUrl = data.avatarUrl;
+      renderAvatarNode(data.avatarUrl);
+      fileInput.value = "";
+      setStatus("头像已更新", "ok");
+      if (!resetBtn) {
+        resetBtn = document.createElement("button");
+        resetBtn.type = "button";
+        resetBtn.id = "avatar-reset-btn";
+        resetBtn.className = "btn";
+        resetBtn.textContent = "恢复默认头像";
+        uploadBtn.parentNode.insertBefore(resetBtn, statusEl);
+        bindReset();
+      }
+    }).catch(function (err) {
+      setStatus((err && err.message) || "上传失败", "error");
+    }).then(function () {
+      uploadBtn.disabled = false;
+    });
+  });
+
+  bindReset();
+})();
+</script>`;
+
+  return renderLayout({
+    title: "个人中心 - 缺氧教程",
+    body,
+  });
+}
+
+export interface TrashPageOptions {
+  userId: string;
+  displayName: string;
+  avatarUrl?: string;
+  items: TrashEntry[];
+  retentionDays: number;
+}
+
+function formatRemaining(ms: number): string {
+  const totalMinutes = Math.max(0, Math.ceil(ms / 60000));
+  const days = Math.floor(totalMinutes / 1440);
+  const hours = Math.floor((totalMinutes % 1440) / 60);
+  const minutes = totalMinutes % 60;
+  if (days > 0) return `${days} 天 ${hours} 小时`;
+  if (hours > 0) return `${hours} 小时 ${minutes} 分钟`;
+  return `${minutes} 分钟`;
+}
+
+/** 个人回收站：5 天内可恢复，过期自动清理 */
+export function renderTrashPage(options: TrashPageOptions): string {
+  const days = Math.max(1, Math.floor(Number(options.retentionDays) || 5));
+  const items = options.items ?? [];
+  const itemHtml = items
+    .map(
+      (item) => `<article class="trash-item" data-slug="${escapeHtml(item.slug)}">
+  <div class="trash-main">
+    <h2>${escapeHtml(item.title || "未命名教程")}</h2>
+    <div class="trash-meta">
+      <span>删除于 ${escapeHtml(formatWikiTime(new Date(item.deletedAt).toISOString()))}</span>
+      <span>剩余 ${escapeHtml(formatRemaining(item.remainingMs))}</span>
+      <span>最晚恢复到 ${escapeHtml(formatWikiTime(new Date(item.expiresAt).toISOString()))}</span>
+    </div>
+  </div>
+  <button type="button" class="btn primary trash-restore-btn" data-slug="${escapeHtml(item.slug)}" data-title="${escapeHtml(item.title || "未命名教程")}">恢复教程</button>
+</article>`,
+    )
+    .join("\n");
+
+  const body = `<section class="guide-card trash-card">
+  <a class="breadcrumb" href="/tutorial/edit">← 返回教程编辑器</a>
+  <h1>个人回收站</h1>
+  <p class="lead">删除的教程会在这里保留 <strong>${days} 天</strong>，期间可以随时恢复；超过 ${days} 天会自动永久删除（包括图片和历史版本）。</p>
+  <div id="trash-list" class="trash-list${items.length ? "" : " hidden"}">${itemHtml}</div>
+  <div id="trash-empty" class="trash-empty${items.length ? " hidden" : ""}">
+    <h2>回收站是空的</h2>
+    <p>删除的教程会出现在这里，你可以在 ${days} 天内恢复。</p>
+    <a class="btn primary" href="/tutorial/edit">返回编辑器</a>
+  </div>
+  <div id="trash-status" class="profile-status"></div>
+  <div class="guide-actions" style="margin-top:18px">
+    <a class="btn" href="/tutorial/edit">返回编辑器</a>
+    <a class="btn" href="/tutorials">教程广场</a>
+  </div>
+</section>
+<script>
+(function () {
+  "use strict";
+  var statusEl = document.getElementById("trash-status");
+  var listEl = document.getElementById("trash-list");
+  var emptyEl = document.getElementById("trash-empty");
+
+  function setStatus(text, kind) {
+    statusEl.textContent = text || "";
+    statusEl.className = "profile-status" + (kind ? " " + kind : "");
+  }
+
+  function bindRestore(btn) {
+    btn.addEventListener("click", function () {
+      var slug = btn.getAttribute("data-slug");
+      var title = btn.getAttribute("data-title") || slug;
+      btn.disabled = true;
+      btn.textContent = "恢复中…";
+      setStatus("正在恢复…", "");
+      fetch("/api/tutorial/restore", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slug: slug })
+      }).then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          if (res.status === 401) {
+            window.location.href = "/tutorial/login";
+            throw new Error("登录已过期，请重新获取登录链接");
+          }
+          if (!res.ok || data.ok === false) throw new Error(data.error || ("恢复失败（" + res.status + "）"));
+          return data;
+        });
+      }).then(function () {
+        var item = btn.closest ? btn.closest(".trash-item") : btn.parentNode;
+        if (item && item.parentNode) item.parentNode.removeChild(item);
+        setStatus("已恢复《" + title + "》，可在编辑器中继续编辑。", "ok");
+        if (listEl && !listEl.querySelector(".trash-item")) {
+          listEl.classList.add("hidden");
+          if (emptyEl) emptyEl.classList.remove("hidden");
+        }
+      }).catch(function (err) {
+        btn.disabled = false;
+        btn.textContent = "恢复教程";
+        setStatus((err && err.message) || "恢复失败", "error");
+      });
+    });
+  }
+
+  var buttons = document.querySelectorAll(".trash-restore-btn");
+  for (var i = 0; i < buttons.length; i++) bindRestore(buttons[i]);
+})();
+</script>`;
+
+  return renderLayout({
+    title: "个人回收站 - 缺氧教程",
+    body,
+  });
+}
