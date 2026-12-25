@@ -1983,6 +1983,22 @@ export class TutorialStorage {
     return target;
   }
 
+  /** 历史版本按修改时间倒序、同时间按文件名倒序（新文件名可字典序排序） */
+  private async listHistoryFiles(dir: string): Promise<string[]> {
+    const names = (await fs.readdir(dir)).filter((name) =>
+      name.endsWith(".md"),
+    );
+    const infos = await Promise.all(
+      names.map(async (name) => {
+        const stat = await fs.stat(join(dir, name)).catch(() => null);
+        return { name, mtime: stat?.mtimeMs ?? 0 };
+      }),
+    );
+    return infos
+      .sort((a, b) => b.mtime - a.mtime || b.name.localeCompare(a.name))
+      .map((item) => item.name);
+  }
+
   /** 启动/首次访问时清理所有文章历史版本，只保留最近 HISTORY_KEEP 份 */
   private async trimAllHistoryRaw(): Promise<number> {
     const base = resolve(this.dir, ".history");
@@ -1997,10 +2013,7 @@ export class TutorialStorage {
       if (!entry.isDirectory() || !isValidSlug(entry.name)) continue;
       const dir = join(base, entry.name);
       try {
-        const files = (await fs.readdir(dir))
-          .filter((name) => name.endsWith(".md"))
-          .sort()
-          .reverse();
+        const files = await this.listHistoryFiles(dir);
         for (const name of files.slice(HISTORY_KEEP)) {
           await fs.rm(join(dir, name), { force: true });
           removed++;
@@ -2023,25 +2036,24 @@ export class TutorialStorage {
       const dir = this.historyDir(slug);
       await fs.mkdir(dir, { recursive: true });
       const prefix = new Date().toISOString().replace(/[:.]/g, "-");
-      let name = `${prefix}.md`;
-      let index = 1;
+      // 文件名始终带 4 位递增序号：同一毫秒内连续保存也保持严格字典序
+      let index = 0;
+      let name = `${prefix}-${String(index).padStart(4, "0")}.md`;
       while (true) {
-        try {
-          await fs.access(join(dir, name));
-          name = `${prefix}-${index++}.md`;
-        } catch {
-          break;
-        }
+        const exists = await fs
+          .access(join(dir, name))
+          .then(() => true)
+          .catch(() => false);
+        if (!exists) break;
+        index++;
+        name = `${prefix}-${String(index).padStart(4, "0")}.md`;
       }
       const file = join(dir, name);
       const tmp = join(dir, `.${name}.tmp`);
       await fs.writeFile(tmp, raw, { encoding: "utf8", mode: 0o600 });
       await fs.rename(tmp, file);
 
-      const entries = (await fs.readdir(dir))
-        .filter((entry) => entry.endsWith(".md"))
-        .sort()
-        .reverse();
+      const entries = await this.listHistoryFiles(dir);
       await Promise.all(
         entries.slice(HISTORY_KEEP).map((entry) =>
           fs.rm(join(dir, entry), { force: true }).catch(() => undefined),
