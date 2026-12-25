@@ -1,11 +1,11 @@
 import type { Context } from "koishi";
-import MarkdownIt from "markdown-it";
 import { createReadStream } from "node:fs";
 import { rm } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
 import type { Config } from "../../config";
 import { logger } from "../../utils/tools";
 import { siteUrl } from "../../utils/format";
+import { createTutorialMarkdown } from "./markdown";
 import {
   buildLoginBrowserCookie,
   buildSessionCookie,
@@ -332,12 +332,8 @@ export function registerTutorialRoutes(
     return;
   }
 
-  // html: false —— 默认关闭原始 HTML，避免正文注入脚本（XSS）
-  const markdown = new MarkdownIt({
-    html: false,
-    linkify: true,
-    breaks: false,
-  });
+  // 教程文章页 Markdown：关闭原始 HTML + 任务清单 + 轻量代码高亮
+  const markdown = createTutorialMarkdown();
 
   // 上传接口前置拦截超大请求（Content-Length 明显超出图片上限时直接 413，
   // 不让 koa-body / formidable 先把超大文件落临时盘）。
@@ -598,6 +594,12 @@ export function registerTutorialRoutes(
   router.get(
     "/tutorial/login",
     wrapHtml(async (c) => {
+      // 已登录且 session 未过期时，点「写教程」直接进编辑器，不再显示登录页
+      if (currentSession(c)) {
+        c.set("Cache-Control", "no-store");
+        c.redirect("/tutorial/edit");
+        return;
+      }
       const existingBrowser = parseCookie(
         headerValue(c.headers, "cookie"),
         LOGIN_BROWSER_COOKIE,

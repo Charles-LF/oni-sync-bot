@@ -238,7 +238,25 @@ describe("tutorial/router 公开博客", () => {
       authorName: "Dave",
       title: "已发布 <教程>",
       tags: ["新手"],
-      body: "# 标题\n\n## 第一节\n\n**加粗**\n\n![示例图片](/tutorials/p1/assets/demo.png)\n\n<script>alert(1)</script>",
+      body: [
+        "# 标题",
+        "",
+        "## 第一节",
+        "",
+        "**加粗**",
+        "",
+        "- [X] 已完成事项",
+        "- [ ] 未完成事项",
+        "",
+        "```js",
+        "// 注释",
+        'function demo(x) { return "hi" + x; }',
+        "```",
+        "",
+        "![示例图片](/tutorials/p1/assets/demo.png)",
+        "",
+        "<script>alert(1)</script>",
+      ].join("\n"),
     });
     await ctx.storage.setPublished("p1", "u1", true);
     await ctx.storage.save({
@@ -267,6 +285,17 @@ describe("tutorial/router 公开博客", () => {
     assert.ok(html.includes("<strong>加粗</strong>"));
     assert.ok(html.includes("文章目录"));
     assert.ok(html.includes("相关教程"));
+    assert.ok(html.includes('class="task-list-checkbox" type="checkbox" disabled checked'), "已勾选任务应渲染 checkbox");
+    assert.ok(html.includes('class="task-list-checkbox" type="checkbox" disabled>'), "未勾选任务应渲染 checkbox");
+    assert.ok(html.includes("contains-task-list"));
+    assert.ok(!html.includes("contains-task-list contains-task-list"));
+    assert.ok(!html.includes("[X]"));
+    assert.ok(html.includes('class="hl-keyword">function'), "代码块应有语法高亮");
+    assert.ok(html.includes('class="hl-comment">//'));
+    assert.ok(html.includes('class="hl-string">'));
+    assert.ok(html.includes('class="code-block"'));
+    assert.ok(html.includes('class="code-lang">js'));
+    assert.ok(html.includes('class="code-copy-btn"'));
     assert.ok(html.includes("post-nav"));
     assert.ok(html.includes('id="lightbox"'), "文章页应包含图片灯箱");
     assert.ok(html.includes('id="lightbox-img"'));
@@ -408,6 +437,14 @@ describe("tutorial/router 登录与编辑页", () => {
     assert.equal(JSON.parse(String(afterClaim.body)).expired, true);
   });
 
+  it("已登录状态下访问登录页会直接跳转编辑页", async () => {
+    const ctx = await setup();
+    const cookie = await login(ctx, "u1", "Dave");
+    const res = await ctx.call("GET", "/tutorial/login", { cookie });
+    assert.equal(res.status, 302);
+    assert.equal(res.redirectTo, "/tutorial/edit");
+  });
+
   it("未登录访问编辑页与 API 全部被拒绝，并给出 QQ 命令说明", async () => {
     const ctx = await setup();
     const edit = await ctx.call("GET", "/tutorial/edit");
@@ -452,6 +489,15 @@ describe("tutorial/router 登录与编辑页", () => {
     assert.ok(html.includes("delete-btn"));
     assert.ok(html.includes("/api/tutorial/delete"));
     assert.ok(html.includes('href="/tutorial/trash"'));
+    assert.ok(html.includes("toolbar: ["), "应显式配置工具栏");
+    assert.ok(!html.includes('name: "more"'), "应去掉默认「更多」菜单");
+    assert.ok(html.includes("syncToolbarTitles"), "应给工具栏按钮补充悬停提示");
+    assert.ok(html.includes(".vditor-toolbar .vditor-tooltipped::after"), "工具栏提示不应再被裁剪");
+    assert.ok(html.includes('mode: "wysiwyg"'), "编辑器默认应为所见即所得模式");
+    assert.ok(!html.includes('mode: "ir"'));
+    assert.ok(html.includes('"edit-mode"'), "保留编辑模式切换（所见即所得 / 分屏预览）");
+    assert.ok(html.includes("configureEditModeMenu"), "应移除即时渲染菜单项");
+    assert.ok(html.includes('button[data-mode="ir"]'));
     assert.ok(!html.includes("window.prompt"), "新建教程不应再让用户填 slug");
     const script = /<script>\n([\s\S]*?)\n<\/script>/.exec(html);
     assert.ok(script, "编辑页应包含内联脚本");

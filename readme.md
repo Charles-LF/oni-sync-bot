@@ -4,7 +4,7 @@
 [![Koishi](https://img.shields.io/badge/koishi-plugin-42b983?style=flat-square)](https://koishi.chat)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**缺氧 Wiki 镜像站同步机器人插件** — 把 [oxygennotincluded.wiki.gg](https://oxygennotincluded.wiki.gg)（下称 **GG 原站**）的内容**单向镜像**到 B站 Wiki（下称 **bwiki**），并提供拼音页面查询、短链接跳转与通配转发。
+**缺氧 Wiki 镜像站同步机器人插件** — 把 [oxygennotincluded.wiki.gg](https://oxygennotincluded.wiki.gg)（下称 **GG 原站**）的内容**单向镜像**到 B站 Wiki（下称 **bwiki**），并提供拼音页面查询、教程博客与编辑器、短链接跳转与通配转发。
 
 > 同步方向是 **GG 原站 → bwiki 单向**，不会把 bwiki 的改动回写原站。
 
@@ -93,9 +93,9 @@
 ### 📚 教程系统
 
 - **纯文件系统存储** — 数据位于 `data/tutorials/<作者目录>/<文章id>/index.md` 与 `assets/`，不新增数据库表；旧版扁平 `<slug>.md` 首次访问自动迁移
-- **公开博客** — `/tutorials` 列表（搜索 / 排序 / 标签 / 作者筛选 / 分页）与 `/tutorials/:id` 文章页（目录、上下篇、相关教程、图片灯箱）
-- **可视化编辑** — `/tutorial/edit` 使用 Vditor（CDN + SRI），支持自动保存、本地草稿、图片上传与浏览器端压缩、移动端抽屉侧栏
-- **设备码登录** — 登录页显示 8 位登录码，QQ 发送 `确认登录 <登录码>` 后按发送者 `userId` 签发 30 天 session
+- **公开博客** — `/tutorials` 列表（搜索 / 排序 / 标签 / 作者筛选 / 分页，整卡可点）与 `/tutorials/:id` 文章页（目录、上下篇、相关教程、任务清单复选框、轻量代码高亮 + 语言栏 / 复制按钮、图片灯箱）
+- **可视化编辑** — `/tutorial/edit` 使用 Vditor（CDN + SRI），默认所见即所得并保留分屏预览；支持自动保存、本地草稿、图片上传与浏览器端压缩、移动端抽屉侧栏、工具栏悬停提示
+- **设备码登录** — 登录页显示 8 位登录码，QQ 发送 `确认登录 <登录码>` 后按发送者 `userId` 签发 30 天 session；已登录时访问登录页会直接跳转编辑器
 - **个人中心** — `/tutorial/me` 查看 userId / 显示名称，上传与恢复头像
 - **个人回收站** — `/tutorial/trash` 软删除保留 5 天，过期自动永久删除；每篇历史版本只保留最近 5 份
 - **发布校验** — 默认标题「未命名教程」或空正文不允许发布；已发布文章不能保存为空
@@ -129,7 +129,7 @@ yarn add koishi-plugin-oni-sync-bot
 
 ## ⚙️ 配置项
 
-配置 schema 的**唯一声明处**是 [`src/config.ts`](src/config.ts)，分为五个分组：账号、站点、通知、定时任务、增量同步。
+配置 schema 的**唯一声明处**是 [`src/config.ts`](src/config.ts)，分为账号、站点、通知、反馈、定时任务、增量同步、教程七个分组。
 
 | 参数                  | 分组     | 说明                                                    | 默认值                         |
 | --------------------- | -------- | ------------------------------------------------------- | ------------------------------ |
@@ -386,6 +386,15 @@ yarn add koishi-plugin-oni-sync-bot
 | `/gg/:id`   | GET                | 跳转至 `main_site` 对应页面（标题自动编码，附带 `?variant=zh`） |
 | `/bw/:id`   | GET                | 跳转至 `bwiki_site` 对应页面                                |
 | `/ggwiki/*` | 任意（`server.use`）| 原样转发到 `main_site`，保留查询参数；带路径遍历与字符校验   |
+| `/tutorials` | GET               | 教程公开博客列表（搜索 / 排序 / 标签 / 作者 / 分页）        |
+| `/tutorials/:id` | GET           | 教程公开文章页（Markdown / 目录 / 灯箱）                   |
+| `/tutorials/:id/assets/:file` | GET | 教程图片（草稿仅作者可读；已发布公开并长缓存）            |
+| `/tutorial/login` | GET             | 设备码登录页 / 已登录自动跳转 `/tutorial/edit`             |
+| `/tutorial/login/status` | GET      | 登录页轮询：确认后签发 session                             |
+| `/tutorial/edit` | GET              | 教程编辑器（校验 cookie）                                  |
+| `/tutorial/me` | GET                | 个人中心（查看 userId / 名称、上传头像）                   |
+| `/tutorial/trash` | GET             | 个人回收站（5 天内可恢复）                                 |
+| `/api/tutorial/*` | GET / POST      | 教程创建 / 读取 / 保存 / 发布 / 删除 / 恢复 / 图片与头像上传（均校验 cookie 与作者归属） |
 
 `/gg/:id` 与 `/bw/:id` 的 `:id` 是**数据库中的页面 ID**，不是标题。首次部署请先执行 `update` 填充缓存，否则会返回「未找到ID为【…】的页面」。
 
@@ -596,6 +605,16 @@ src/
 │   │   ├── index.ts          # 权限判断 / 主动消息检测 / 生命周期
 │   │   ├── commands.ts       # feedback 命令：提交 / 回复 / 补充 / 关单 / 列表 / 详情
 │   │   └── notify.ts         # 新工单 / 补充 / 每日汇总 / 模块工单的推送
+│   ├── tutorial/
+│   │   ├── index.ts          # 教程编辑 / 确认登录 / 查教程 命令与插件装配
+│   │   ├── router.ts         # 公开博客 / 登录 / 编辑 / API / 回收站路由
+│   │   ├── storage.ts        # 作者目录存储 / frontmatter / 原子写 / 回收站 / 历史版本 / 头像
+│   │   ├── search.ts         # 教程目录、搜索、排序与筛选缓存
+│   │   ├── markdown.ts       # 任务清单与代码块渲染规则
+│   │   ├── highlight.ts      # 无额外依赖的轻量代码高亮
+│   │   ├── render.ts         # 公开页 / 个人中心 / 回收站 / 登录页 HTML
+│   │   ├── editor.ts         # 编辑页 HTML / JS 模板
+│   │   └── auth.ts           # 设备码登录与 session
 │   └── console/
 │       └── index.ts          # 控制台 DataService / RPC 事件 / 短链路由
 ├── services/                 # 核心服务层：只处理业务逻辑，绝对不包含 session.send
@@ -671,7 +690,7 @@ utils/（纯函数）
 
 1. `new DatabaseService(ctx)` / `new WikiService(ctx, config)` / `new SyncService(ctx, config, db, wiki)`；
 2. `ctx.set("oniDb" / "oniWiki" / "oniSync", service)`；
-3. `ctx.plugin(ChatPlugin, config)`、`ctx.plugin(SyncPlugin, config)`、
+3. `ctx.plugin(ChatPlugin, config)`、`ctx.plugin(TutorialPlugin, config)`、`ctx.plugin(SyncPlugin, config)`、
    `ctx.plugin(FeedbackPlugin, config)`、
    `ctx.inject(["console", "server"], (ctx) => ctx.plugin(ConsolePlugin, config))`；
 4. `ctx.on("ready", () => { wiki.start(); sync.start(); })` 与控制台入口。

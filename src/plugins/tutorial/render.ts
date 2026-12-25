@@ -565,6 +565,66 @@ body.lightbox-open { overflow: hidden; }
 .markdown-body th, .markdown-body td { border: 1px solid var(--border); padding: 8px 10px; text-align: left; }
 .markdown-body th { background: var(--bg); }
 .markdown-body hr { border: 0; border-top: 1px solid var(--border); margin: 2em 0; }
+.markdown-body ul.contains-task-list { list-style: none; padding-left: 0.2em; }
+.markdown-body li.task-list-item { margin-left: 0; }
+.markdown-body .task-list-checkbox {
+  width: 15px;
+  height: 15px;
+  margin: 0 8px 0 0;
+  vertical-align: -2px;
+  accent-color: var(--accent);
+}
+.code-block {
+  margin: 1em 0;
+  border-radius: 12px;
+  overflow: hidden;
+  background: #0f172a;
+  border: 1px solid #1e293b;
+}
+.code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 12px;
+  background: #111c33;
+  border-bottom: 1px solid #1e293b;
+  color: #94a3b8;
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.code-copy-btn {
+  border: 1px solid #334155;
+  background: transparent;
+  color: #cbd5e1;
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.code-copy-btn:hover { background: #1e293b; }
+.code-copy-btn.copied { color: #86efac; border-color: #166534; }
+.code-block pre {
+  margin: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 14px 16px;
+}
+.code-block pre code {
+  background: transparent;
+  color: #e2e8f0;
+  padding: 0;
+  font-size: 13px;
+  line-height: 1.65;
+}
+.hl-comment { color: #94a3b8; font-style: italic; }
+.hl-string { color: #86efac; }
+.hl-keyword { color: #93c5fd; }
+.hl-literal { color: #fca5a5; }
+.hl-number { color: #fdba74; }
+.hl-function { color: #fde68a; }
+.hl-tag { color: #f472b6; }
+.hl-attr { color: #c4b5fd; }
 .post-nav {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1249,6 +1309,46 @@ export function renderArticlePage(
   document.addEventListener("keydown", function (event) {
     if (event.key === "Escape" && overlay.classList.contains("open")) close();
   });
+
+  function fallbackCopyCode(text, done) {
+    try {
+      var input = document.createElement("textarea");
+      input.value = text;
+      input.style.position = "fixed";
+      input.style.opacity = "0";
+      document.body.appendChild(input);
+      input.select();
+      document.execCommand("copy");
+      document.body.removeChild(input);
+      done();
+    } catch (e) {}
+  }
+
+  var copyButtons = document.querySelectorAll(".code-copy-btn");
+  for (var c = 0; c < copyButtons.length; c++) {
+    (function (btn) {
+      btn.addEventListener("click", function () {
+        var block = btn.closest ? btn.closest(".code-block") : null;
+        var codeEl = block ? block.querySelector("code") : null;
+        var text = codeEl ? codeEl.innerText : "";
+        function done() {
+          btn.textContent = "已复制";
+          btn.classList.add("copied");
+          setTimeout(function () {
+            btn.textContent = "复制";
+            btn.classList.remove("copied");
+          }, 1500);
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(done).catch(function () {
+            fallbackCopyCode(text, done);
+          });
+        } else {
+          fallbackCopyCode(text, done);
+        }
+      });
+    })(copyButtons[c]);
+  }
 })();
 </script>`;
 

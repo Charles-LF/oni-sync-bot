@@ -293,6 +293,11 @@ a:hover { text-decoration: underline; }
 .vditor-host { height: 100%; }
 .vditor-host .vditor { height: 100% !important; border: 0 !important; border-radius: 0 !important; }
 .vditor-toolbar { border-bottom: 1px solid var(--border) !important; background: #fbfcfe !important; }
+/* 工具栏提示改用按钮原生 title（JS 同步 aria-label），避免被编辑卡片圆角/滚动容器裁剪 */
+.vditor-toolbar .vditor-tooltipped::before,
+.vditor-toolbar .vditor-tooltipped::after { display: none !important; }
+/* 只保留所见即所得与分屏预览，隐藏即时渲染入口 */
+.vditor-hint button[data-mode="ir"] { display: none !important; }
 .vditor-reset { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
     "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif !important; }
 .fallback-editor {
@@ -1146,6 +1151,22 @@ a:hover { text-decoration: underline; }
     showNotice("图片上传失败：" + msg);
   }
 
+  function syncToolbarTitles() {
+    var nodes = document.querySelectorAll(".vditor-toolbar [data-type]");
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      var label = node.getAttribute("aria-label") || node.getAttribute("data-type") || "";
+      if (label) node.setAttribute("title", label);
+    }
+  }
+
+  function configureEditModeMenu() {
+    var buttons = document.querySelectorAll('.vditor-hint button[data-mode="ir"]');
+    for (var i = 0; i < buttons.length; i++) {
+      if (buttons[i].parentNode) buttons[i].parentNode.removeChild(buttons[i]);
+    }
+  }
+
   function loadVditor() {
     if (window.Vditor) { initVditor(); return; }
     var script = document.createElement("script");
@@ -1177,12 +1198,20 @@ a:hover { text-decoration: underline; }
       var instance = new window.Vditor("vditor", {
         width: "100%",
         height: "100%",
-        mode: "ir",
+        mode: "wysiwyg",
         value: initial,
         cdn: VEDITOR_BASE,
         cache: { enable: false },
         counter: { enable: false },
         preview: { delay: 200 },
+        // 显式工具栏：去掉默认「更多」菜单（其中的主题预览会破坏当前排版）
+        toolbar: [
+          "emoji", "headings", "bold", "italic", "strike", "link", "|",
+          "list", "ordered-list", "check", "outdent", "indent", "|",
+          "quote", "line", "code", "inline-code", "insert-before", "insert-after", "|",
+          "upload", "record", "table", "|",
+          "undo", "redo", "|", "fullscreen", "edit-mode"
+        ],
         toolbarConfig: { pin: true },
         upload: {
           url: "/api/tutorial/assets",
@@ -1197,7 +1226,15 @@ a:hover { text-decoration: underline; }
           error: uploadError
         },
         input: function () { onInput(); },
-        after: function () { updateStats(); }
+        after: function () {
+          updateStats();
+          syncToolbarTitles();
+          configureEditModeMenu();
+          setTimeout(function () {
+            syncToolbarTitles();
+            configureEditModeMenu();
+          }, 100);
+        }
       });
       state.vditor = instance;
     } catch (err) {
