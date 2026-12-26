@@ -285,6 +285,30 @@ export const TutorialConfig: Schema<TutorialConfig> = Schema.object({
     .max(50),
 });
 
+/** 服务运维面板（控制台 /admin，需要 4 级权限） */
+export interface OpsConfig {
+  /** Koishi 的 systemd 单元名（默认 koishi） */
+  opsKoishiService?: string;
+  /** Caddy 的 systemd 单元名（默认 caddy） */
+  opsCaddyService?: string;
+  /** 是否通过 sudo -n 调用 systemctl；部署脚本会为 koishi 用户配置精确白名单 */
+  opsUseSudo?: boolean;
+}
+
+export const OpsConfig: Schema<OpsConfig> = Schema.object({
+  opsKoishiService: Schema.string()
+    .description("Koishi 的 systemd 服务名（默认 koishi，对应 koishi.service）")
+    .default("koishi"),
+  opsCaddyService: Schema.string()
+    .description("Caddy 的 systemd 服务名（默认 caddy，对应 caddy.service）")
+    .default("caddy"),
+  opsUseSudo: Schema.boolean()
+    .description(
+      "是否通过 sudo -n 调用 systemctl。部署脚本以普通用户 koishi 运行服务并配置 NOPASSWD 白名单，保持开启即可",
+    )
+    .default(true),
+});
+
 /** 完整配置 = 各分组之并集，顺序即控制台展示顺序 */
 export interface Config
   extends AccountConfig,
@@ -293,7 +317,8 @@ export interface Config
     FeedbackConfig,
     ScheduleConfig,
     DeltaSyncConfig,
-    TutorialConfig {}
+    TutorialConfig,
+    OpsConfig {}
 
 export const Config: Schema<Config> = Schema.intersect([
   AccountConfig,
@@ -303,4 +328,5 @@ export const Config: Schema<Config> = Schema.intersect([
   ScheduleConfig,
   DeltaSyncConfig,
   TutorialConfig,
+  OpsConfig,
 ] as const);

@@ -51,6 +51,21 @@
 - **最近更改** — 落库的 `recentchanges` 列表（默认保留 5000 条），可检索、分页、点开看 unified diff，
   并新增「同步状态」列（已同步 / 待重试 / 已熔断）
 
+### 🛠️ 服务控制面板（控制台 `/admin`，权限 4 级）
+
+- **查看状态** — Koishi / Caddy 的 systemd 状态、开机自启、PID、内存占用、本次启动时间、累计重启次数，
+  以及主机运行时长、负载与内存概览
+- **服务操作** — 启动 / 停止 / 重启 / 重载；Koishi 没有 `ExecReload`，重载回退为
+  `systemctl reload-or-restart`（即重启），Caddy 重载为零中断热加载
+- **权限校验** — 页面与后端 listener 都要求 4 级权限；后端先走 `authority: 4`，再在回调内校验
+  `client.auth`（登录态、过期时间、等级），未启用 auth 插件时默认拒绝
+- **安全执行** — 通过 `execFile` 调用 `/usr/bin/systemctl`（可选 `sudo -n`），不经过 shell；
+  部署脚本的 sudoers 白名单只放行 `koishi.service` / `caddy.service` 的固定子命令
+- **避免自断连接** — 停止 / 重启 / 重载 Koishi 时先返回响应，再延迟排队 systemctl 任务；
+  危险操作有二次确认，并提示停止后需 SSH 手动 `systemctl start`
+- **相关配置** — `opsKoishiService`（默认 `koishi`）、`opsCaddyService`（默认 `caddy`）、
+  `opsUseSudo`（默认 `true`）
+
 ### 📢 最近更改推送（QQ 卡片流）
 
 - `recentchanges` 有新增记录时，**逐条**推送 GitHub 风格卡片（绝不合并成一条长消息），
@@ -116,6 +131,31 @@ npm install koishi-plugin-oni-sync-bot
 yarn add koishi-plugin-oni-sync-bot
 ```
 
+### 一键部署（Debian 12 / Ubuntu 22.04+，2 核 2G）
+
+仓库根目录提供 [`deploy-koishi.sh`](deploy-koishi.sh)，以 root 运行即可：
+
+```bash
+bash deploy-koishi.sh klei.vip
+# 或使用本地发布的插件包：
+PLUGIN_SPEC=/root/koishi-plugin-oni-sync-bot-0.34.0.tgz bash deploy-koishi.sh klei.vip
+```
+
+脚本会安装 Node.js LTS、Yarn Classic、Git、Caddy，配置 2G Swap，非交互执行
+`yarn create koishi koishi-app --yes` 并安装本插件，启用 4 级权限控制台认证与
+`/admin` 服务控制面板，最后用 systemd 托管 Koishi、用 Caddy 反向代理
+`http://127.0.0.1:5140` 并自动申请 HTTPS 证书。脚本不会关闭防火墙或修改 SSH 配置。
+
+部署后提供快捷命令 `/usr/local/bin/koishi`：
+
+```bash
+koishi log               # 跟踪 Koishi 日志，默认最近 100 行；Ctrl-Z / Ctrl-C 退出查看
+koishi log 300
+koishi status            # 查看 koishi + caddy 状态
+koishi restart caddy
+koishi reload caddy      # 热加载；koishi reload 会回退为重启
+```
+
 ### 依赖服务
 
 插件需要以下 Koishi 插件（通常已随 Koishi 提供）：
@@ -131,7 +171,7 @@ yarn add koishi-plugin-oni-sync-bot
 
 ## ⚙️ 配置项
 
-配置 schema 的**唯一声明处**是 [`src/config.ts`](src/config.ts)，分为账号、站点、通知、反馈、定时任务、增量同步、教程七个分组。
+配置 schema 的**唯一声明处**是 [`src/config.ts`](src/config.ts)，分为账号、站点、通知、反馈、定时任务、增量同步、教程、服务运维八个分组。
 
 | 参数                  | 分组     | 说明                                                    | 默认值                         |
 | --------------------- | -------- | ------------------------------------------------------- | ------------------------------ |
@@ -171,6 +211,9 @@ yarn add koishi-plugin-oni-sync-bot
 | `tutorialMaxFileSize` | 教程     | 单篇 Markdown 文件大小上限（最大 2MB）                    | `2097152`                     |
 | `tutorialMaxImageSize`| 教程     | 单张图片上传大小上限（编辑器会先压缩大图）                | `2097152`                     |
 | `tutorialPageSize`    | 教程     | 公开教程列表每页条数                                      | `8`                           |
+| `opsKoishiService`    | 服务运维 | Koishi 的 systemd 单元名（自动补 `.service`）             | `koishi`                      |
+| `opsCaddyService`     | 服务运维 | Caddy 的 systemd 单元名（自动补 `.service`）              | `caddy`                       |
+| `opsUseSudo`          | 服务运维 | 是否通过 `sudo -n` 调用 `/usr/bin/systemctl`              | `true`                        |
 
 > **默认值形同虚设**：账号默认值是 `1`，必须改成真实账号，否则登录一定失败。
 
@@ -590,6 +633,21 @@ yarn add koishi-plugin-oni-sync-bot
   任务生命周期（启动 / 暂停 / 完成 / 停止）也走同一个 `sync/log` 通道，`ctx.logger` 只在启动与致命错误时出现
 - diff 用 `difftype=unified` 拉取后在客户端按行着色（`+` 绿 / `-` 红 / `@@` 紫），
   比整表 HTML 小一个数量级，也不会出现左右两栏重复显示的问题
+
+### 服务控制面板（`/admin`）
+
+页面组件为 `client/admin/dashboard.vue`，后端在 `src/plugins/console/ops.ts`。除 listener 的
+`authority: 4` 外，回调内会再次校验登录态、过期时间与权限等级（未启用 auth 插件时默认拒绝）。
+
+| 事件 | 权限 | 说明 |
+| ---- | ---- | ---- |
+| `ops/status` | 4 | 返回主机信息 + `koishi.service` / `caddy.service` 的 systemd 状态 |
+| `ops/action` | 4 | `{ service: "koishi" \| "caddy", action: "start" \| "stop" \| "restart" \| "reload" }` |
+
+- 只调用固定路径 `/usr/bin/systemctl`（可选 `sudo -n`），参数通过 `execFile` 逐个传入，不经过 shell
+- `reload` 映射为 `reload-or-restart`：Caddy 热重载，Koishi 没有 `ExecReload` 时由 systemd 回退为重启
+- 部署脚本 `/etc/sudoers.d/koishi-ops` 只放行两个 unit 的 `--no-block start/stop/restart/reload-or-restart`
+  与只读的 `show <unit>`
 
 ## 📦 项目结构
 

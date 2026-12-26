@@ -7,6 +7,28 @@
 
 ---
 
+## [0.34.0] — 2026-12-26
+
+### Added
+
+- **服务控制面板（控制台 `/admin`，权限 4 级）**
+  - 查看 Koishi / Caddy 的 systemd 状态、PID、内存占用、启动时间、累计重启次数与主机负载
+  - 支持启动 / 停止 / 重启 / 重载；Koishi 没有 `ExecReload`，重载通过 `systemctl reload-or-restart` 回退为重启
+  - 后端 listener 声明 `authority: 4`，并在回调内再次校验登录态、过期时间与权限等级；
+    未启用 `@koishijs/plugin-auth` 时同样拒绝访问（fail-closed）
+  - 所有动作经 `execFile` 调用 `/usr/bin/systemctl`（可经 `sudo -n`），不经过 shell；
+    部署脚本只放行 `koishi.service` / `caddy.service` 的固定子命令白名单
+  - 对 Koishi 自身的停止 / 重启 / 重载先返回响应，再延迟排队 systemctl 任务，避免控制台响应被自身重启掐断
+  - 危险操作在面板内二次确认，并提示停止后需要通过 SSH 手动恢复
+- 新增配置项：`opsKoishiService`、`opsCaddyService`、`opsUseSudo`
+- 新增一键部署脚本 `deploy-koishi.sh`（Debian 12 / Ubuntu 22.04+，2 核 2G）：
+  Node.js LTS / Yarn Classic / Caddy / 2G Swap、非交互 `yarn create koishi`、
+  systemd + sudoers 白名单、控制台认证与 `/admin` 面板、Caddy 自动 HTTPS
+- 部署脚本安装快捷命令 `/usr/local/bin/koishi`：`koishi log` 跟踪日志（Ctrl-Z / Ctrl-C 退出查看），
+  以及 `status` / `start` / `stop` / `restart` / `reload` 子命令
+
+---
+
 ## [0.33.3] — 2026-12-26
 
 ### Added

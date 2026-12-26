@@ -1,8 +1,17 @@
 import { Context } from "koishi";
 import { DataService } from "@koishijs/plugin-console";
+import type { Client } from "@koishijs/console";
 import {} from "@koishijs/plugin-console";
 import {} from "@koishijs/plugin-server";
 import type { Config } from "../../config";
+import {
+  hasOpsAuthority,
+  OPS_MIN_AUTHORITY,
+  ServiceControl,
+  type OpsActionPayload,
+  type OpsActionResult,
+  type OpsStatusResult,
+} from "./ops";
 import type {
   ControlResult,
   SnapshotActionResult,
@@ -131,6 +140,13 @@ declare module "@koishijs/console" {
     "feedback/close"(
       payload: FeedbackClosePayload,
     ): Promise<FeedbackReplyResult>;
+    /** 服务运维面板：查询 Koishi / Caddy 状态（需要 4 级权限） */
+    "ops/status"(this: Client): Promise<OpsStatusResult>;
+    /** 服务运维面板：启动 / 停止 / 重启 / 重载 Koishi、Caddy（需要 4 级权限） */
+    "ops/action"(
+      this: Client,
+      payload: OpsActionPayload,
+    ): Promise<OpsActionResult>;
   }
 }
 
@@ -187,11 +203,13 @@ export class ConsolePlugin {
   private readonly editorRankCache = new TtlCache<EditorRankResult>(
     RANK_CACHE_TTL,
   );
+  private readonly serviceControl: ServiceControl;
 
   constructor(
     private readonly ctx: Context,
     private readonly config: Config,
   ) {
+    this.serviceControl = new ServiceControl(config);
     ctx.plugin(ConsoleSyncData, ctx.oniSync);
 
     ctx.oniSync.setStatusListener((status) => {
@@ -314,6 +332,31 @@ export class ConsolePlugin {
     const closeFeedback = (payload: FeedbackClosePayload) =>
       this.closeFeedback(ctx, payload);
     ctx.console.addListener("feedback/close", closeFeedback, { authority: 4 });
+
+    // 服务运维面板：除 listener 的 authority=4 外，回调里再校验一次登录态与等级，
+    // 防止没启用 auth 插件时 console/intercept 为空导致越权。
+    const assertOpsAuthority = (client: unknown) => {
+      if (!hasOpsAuthority(client)) {
+        throw new Error("unauthorized: 需要登录控制台且权限等级达到 4 级");
+      }
+    };
+    const control = this.serviceControl;
+    ctx.console.addListener(
+      "ops/status",
+      function (this: Client) {
+        assertOpsAuthority(this);
+        return control.status();
+      },
+      { authority: OPS_MIN_AUTHORITY },
+    );
+    ctx.console.addListener(
+      "ops/action",
+      function (this: Client, payload: OpsActionPayload) {
+        assertOpsAuthority(this);
+        return control.action(payload);
+      },
+      { authority: OPS_MIN_AUTHORITY },
+    );
   }
 
   // ------------------------------------------------------------ 工单

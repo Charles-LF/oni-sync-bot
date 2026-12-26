@@ -5,6 +5,7 @@ import SyncIndex from "./onisync/index.vue";
 import SyncDashboard from "./onisync/dashboard.vue";
 import WikiDashboard from "./wiki/dashboard.vue";
 import FeedbackDashboard from "./feedback/dashboard.vue";
+import AdminDashboard from "./admin/dashboard.vue";
 
 export default (ctx: Context) => {
   ctx.page({
@@ -34,6 +35,17 @@ export default (ctx: Context) => {
     icon: "paper-plane",
     order: 980,
     component: FeedbackDashboard,
+  });
+  // 服务控制：控制 Koishi / Caddy 的启动、停止、重启与重载
+  // 后端 listener 强制要求登录且 authority >= 4
+  ctx.page({
+    id: "admin",
+    name: "服务控制",
+    path: "/admin",
+    icon: "setting",
+    order: 970,
+    authority: 4,
+    component: AdminDashboard,
   });
   ctx.page({
     name: "火箭计算器",
