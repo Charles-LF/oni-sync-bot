@@ -80,6 +80,19 @@ interface UploadedFileLike {
   size?: number;
 }
 
+/** 中文路径 / 单数路径入口：`/教程`、`/tutorial` 统一跳到教程广场 */
+function tutorialEntryTarget(rawPath: string): string | null {
+  let path = rawPath;
+  try {
+    path = decodeURIComponent(rawPath);
+  } catch {
+    return null;
+  }
+  path = path.replace(/\/+$/, "") || "/";
+  if (path === "/教程" || path === "/tutorial") return "/tutorials";
+  return null;
+}
+
 /**
  * 取路由实例。
  *
@@ -336,6 +349,37 @@ export function registerTutorialRoutes(
 
   // 教程文章页 Markdown：安全 HTML 白名单 + 任务清单 + 轻量代码高亮
   const markdown = createTutorialMarkdown();
+
+  const redirectToTutorialList = (c: RouteContext): void => {
+    c.status = 302;
+    c.set("Location", "/tutorials");
+    c.redirect("/tutorials");
+  };
+
+  // 兼容 `域名/教程`、`域名/tutorial`，跳到教程广场（保留查询参数）
+  for (const path of ["/教程", "/tutorial", "/%E6%95%99%E7%A8%8B"]) {
+    router.get(path, redirectToTutorialList);
+  }
+
+  if (typeof router.use === "function") {
+    const entryRedirect: any = async (c: any, next: () => Promise<unknown>) => {
+      const method = String(c.method ?? "GET").toUpperCase();
+      if (method !== "GET" && method !== "HEAD") return next();
+      const rawPath = typeof c.path === "string" ? c.path : "";
+      const target = rawPath ? tutorialEntryTarget(rawPath) : null;
+      if (!target) return next();
+      let location = target;
+      if (typeof c.originalUrl === "string") {
+        const queryIndex = c.originalUrl.indexOf("?");
+        if (queryIndex >= 0) location += c.originalUrl.slice(queryIndex);
+      }
+      c.status = 302;
+      c.set("Location", location);
+      c.redirect(location);
+    };
+    entryRedirect[Symbol.for("noParseBody")] = true;
+    router.use(entryRedirect);
+  }
 
   // 上传接口前置拦截超大请求（Content-Length 明显超出图片上限时直接 413，
   // 不让 koa-body / formidable 先把超大文件落临时盘）。

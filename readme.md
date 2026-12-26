@@ -389,6 +389,7 @@ yarn add koishi-plugin-oni-sync-bot
 | `/bw/:id`   | GET                | 跳转至 `bwiki_site` 对应页面                                |
 | `/ggwiki/*` | 任意（`server.use`）| 原样转发到 `main_site`，保留查询参数；带路径遍历与字符校验   |
 | `/tutorials` | GET               | 教程公开博客列表（搜索 / 排序 / 标签 / 作者 / 分页）        |
+| `/教程`、`/tutorial` | GET       | 302 跳转到教程广场 `/tutorials`                            |
 | `/tutorials/:id` | GET           | 教程公开文章页（Markdown / 目录 / 灯箱）                   |
 | `/tutorials/:id/assets/:file` | GET | 教程图片（草稿仅作者可读；已发布公开并长缓存）            |
 | `/tutorial/terms` | GET              | 用户协议页面                                               |

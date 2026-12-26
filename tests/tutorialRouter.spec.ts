@@ -335,6 +335,18 @@ describe("tutorial/router 公开博客", () => {
   });
 });
 
+describe("tutorial/router 教程入口跳转", () => {
+  it("访问 /教程 或 /tutorial 时跳转到教程广场", async () => {
+    const ctx = await setup();
+    for (const path of ["/教程", "/tutorial", "/%E6%95%99%E7%A8%8B"]) {
+      const res = await ctx.call("GET", path);
+      assert.equal(res.status, 302, `${path} 应返回 302`);
+      assert.equal(res.redirectTo, "/tutorials");
+      assert.equal(res.headers["location"], "/tutorials");
+    }
+  });
+});
+
 describe("tutorial/router 协议页与文章声明", () => {
   it("用户协议、授权协议各自独立成页，并带全站备案页脚", async () => {
     const ctx = await setup();
