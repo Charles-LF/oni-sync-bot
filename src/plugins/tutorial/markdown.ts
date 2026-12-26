@@ -1,18 +1,24 @@
 import MarkdownIt from "markdown-it";
 import { escapeCode, highlightCode } from "./highlight";
+import { sanitizeHtml } from "./sanitize";
 
 /**
  * 教程公开文章页使用的 Markdown 实例：
- * - 关闭原始 HTML（防 XSS）；
+ * - 允许 Vditor 产生的安全 HTML（颜色高亮、图片、链接等），经白名单过滤；
  * - 任务清单 `- [ ]` / `- [x]` 渲染为禁用复选框；
  * - 代码块做轻量语法高亮，并附带语言栏与复制按钮。
  */
 export function createTutorialMarkdown() {
   const md = new MarkdownIt({
-    html: false,
+    html: true,
     linkify: true,
     breaks: false,
   });
+
+  md.renderer.rules.html_inline = (tokens: any[], idx: number) =>
+    sanitizeHtml(tokens[idx].content);
+  md.renderer.rules.html_block = (tokens: any[], idx: number) =>
+    sanitizeHtml(tokens[idx].content);
 
   md.core.ruler.after("inline", "tutorial_task_list", (state: any) => {
     const tokens = state.tokens as any[];

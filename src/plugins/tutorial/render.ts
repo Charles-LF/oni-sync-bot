@@ -5,7 +5,7 @@ import type {
   TutorialCard,
   TutorialSortOrder,
 } from "./search";
-import type { TrashEntry, Tutorial } from "./storage";
+import { isValidSourceUrl, type TrashEntry, type Tutorial } from "./storage";
 
 function safeJsonForScript(value: unknown): string {
   return JSON.stringify(value).replace(/</g, "\\u003c");
@@ -426,6 +426,87 @@ img { max-width: 100%; }
   color: var(--muted);
   font-size: 12px;
   text-align: center;
+  display: grid;
+  gap: 6px;
+}
+.footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 4px 10px;
+}
+.footer-links a { color: var(--muted); }
+.footer-links a:hover { color: var(--accent); }
+/* 文章顶部原创 / 转载声明 */
+.license-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin: 0 0 22px;
+  padding: 13px 16px;
+  border: 1px solid #eab308;
+  border-left: 4px solid #eab308;
+  border-radius: 12px;
+  background: #fffbeb;
+  color: #713f12;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.license-notice:hover {
+  background: #fef3c7;
+  border-color: #ca8a04;
+  text-decoration: none;
+}
+.license-icon {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 2px solid #b45309;
+  color: #b45309;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1;
+}
+.license-body {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.65;
+}
+.license-body strong { font-size: 14px; color: #92400e; }
+.license-source { word-break: break-all; color: #b45309; }
+/* 用户协议 / 授权协议页面 */
+.legal-card {
+  max-width: 860px;
+  margin: 0 auto;
+  padding: 34px 38px 40px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+.legal-card h1 { margin: 0 0 8px; font-size: 30px; line-height: 1.3; }
+.legal-meta { margin: 0 0 22px; color: var(--muted); font-size: 13px; }
+.legal-card h2 { margin: 26px 0 8px; font-size: 18px; line-height: 1.45; }
+.legal-card p, .legal-card li { color: var(--text-soft); }
+.legal-card p { margin: 0.7em 0; }
+.legal-card ul, .legal-card ol { padding-left: 1.4em; margin: 0.7em 0; }
+.legal-card li + li { margin-top: 0.35em; }
+.legal-card a { word-break: break-all; }
+.legal-badge {
+  display: inline-block;
+  margin-bottom: 12px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 12px;
+  font-weight: 600;
 }
 /* 文章页 */
 .breadcrumb { margin-bottom: 16px; font-size: 14px; }
@@ -818,6 +899,8 @@ body.lightbox-open { overflow: hidden; }
   .article-header h1 { font-size: 25px; }
   .post-nav { grid-template-columns: 1fr; }
   .message-card, .guide-card { padding: 24px 18px; }
+  .legal-card { padding: 24px 18px 28px; }
+  .legal-card h1 { font-size: 25px; }
 }
 `;
 
@@ -851,7 +934,15 @@ ${options.extraHead ?? ""}
 <main class="container">
 ${options.body}
 </main>
-<footer class="footer-note">缺氧教程 · 由社区成员共同维护 · 想投稿？在 QQ 群发送「教程编辑」</footer>
+<footer class="footer-note">
+  <div class="footer-links">
+    <a href="/tutorial/terms">用户协议</a>
+    <span>·</span>
+    <a href="/tutorial/license">授权协议</a>
+    <span>·</span>
+    <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener">蜀ICP备2023018608号</a>
+  </div>
+</footer>
 </body>
 </html>`;
 }
@@ -863,6 +954,107 @@ export function renderMessagePage(title: string, message: string): string {
   <h1>${escapeHtml(title)}</h1>
   <p>${escapeHtml(message)}</p>
 </section>`,
+  });
+}
+
+/** 全站用户协议页 `/tutorial/terms` */
+export function renderTermsPage(): string {
+  const body = `<article class="legal-card">
+  <h1>用户协议</h1>
+  <p class="legal-meta">最后更新：2026 年 12 月 26 日</p>
+  <p>欢迎使用「缺氧教程」（以下简称“本站”）。当你访问本站、注册登录、发布或编辑教程、上传图片或使用其他功能时，即表示你已阅读、理解并同意本协议的全部内容。如不同意本协议，请停止使用相关功能。</p>
+
+  <h2>一、服务说明</h2>
+  <p>本站是面向《缺氧》玩家的社区教程分享与展示平台，提供教程浏览、搜索、编辑、图片上传及作者管理等功能。本站仅提供信息存储与展示服务，不对用户发布内容的准确性、完整性或适用性作出保证。</p>
+
+  <h2>二、账号与登录</h2>
+  <ul>
+    <li>本站通过 QQ 机器人和设备码识别作者身份，无需设置密码。请妥善保管登录设备与登录码，不得冒用他人身份或绕过权限访问他人内容。</li>
+    <li>你应对自己账号下发布、保存、删除的全部内容负责。发现账号被他人使用时，请及时在 QQ 群或私聊联系管理员处理。</li>
+  </ul>
+
+  <h2>三、内容规范</h2>
+  <p>你在本站发布的内容（包括教程正文、标题、标签、图片、头像及转载来源等）不得违反法律法规或公序良俗，不得包含：</p>
+  <ul>
+    <li>违法违规、淫秽色情、暴力恐怖、赌博诈骗、侮辱诽谤或侵犯他人合法权益的信息；</li>
+    <li>未经授权转载、抄袭或侵犯他人著作权、商标权、隐私权的内容；</li>
+    <li>恶意代码、病毒、钓鱼链接、垃圾广告或误导性信息；</li>
+    <li>其他干扰本站正常运营或损害其他用户利益的内容。</li>
+  </ul>
+
+  <h2>四、知识产权与授权</h2>
+  <ul>
+    <li>你发布的原创教程，默认按照本站《<a href="/tutorial/license">授权协议</a>》（知识共享 署名-非商业性使用 4.0 国际，CC BY-NC 4.0）向公众授权；发布时需勾选确认同意该协议。</li>
+    <li>你发布转载文章时，应确保已获得合法授权，并在文章顶部如实填写以 http:// 或 https:// 开头的原文来源地址。转载文章的版权归原作者所有。</li>
+    <li>你应保证发布内容不侵犯第三方权利。因内容侵权产生纠纷的，由发布者自行承担责任。</li>
+  </ul>
+
+  <h2>五、内容管理与删除</h2>
+  <ul>
+    <li>你可以随时编辑或删除自己名下的教程。删除后的教程会进入个人回收站并保留 5 天，期间可以恢复；超过 5 天后将自动永久删除。</li>
+    <li>你理解并同意，本站有权对违反本协议或法律法规的内容进行下架、删除或限制展示，情节严重的可限制相关账号继续使用本服务。</li>
+  </ul>
+
+  <h2>六、免责声明</h2>
+  <ul>
+    <li>教程内容仅供学习与交流参考。游戏版本更新可能导致教程内容失效，请以游戏实际情况为准。</li>
+    <li>教程中涉及的第三方网站链接、转载来源链接由第三方提供，本站不对其内容、安全性或可用性负责。</li>
+    <li>因网络故障、设备故障、不可抗力或第三方服务异常导致的服务中断或数据损失，本站将在合理范围内协助处理，但不承担超出法律规定的责任。</li>
+  </ul>
+
+  <h2>七、协议变更</h2>
+  <p>本站可能根据法律法规或运营需要更新本协议，更新后的协议将在本页面公布并自公布之日起生效。你继续使用本站服务，即视为接受更新后的协议。</p>
+
+  <h2>八、联系我们</h2>
+  <p>如对本协议有疑问，或发现违规内容、侵权内容，可通过平时使用机器人的 QQ 群或私聊联系管理员。</p>
+</article>`;
+
+  return renderLayout({
+    title: "用户协议 - 缺氧教程",
+    description: "缺氧教程用户协议",
+    body,
+  });
+}
+
+/** 全站授权协议页 `/tutorial/license`（CC BY-NC 4.0） */
+export function renderLicensePage(): string {
+  const body = `<article class="legal-card">
+  <h1>授权协议</h1>
+  <p class="legal-meta">最后更新：2026 年 12 月 26 日</p>
+  <div class="legal-badge">CC BY-NC 4.0 · 署名-非商业性使用 4.0 国际</div>
+  <p>本站标注为「原创」并已发布的教程，作者在发布时勾选同意本协议，即表示将该作品按照 <strong>知识共享 署名-非商业性使用 4.0 国际许可协议</strong>（Creative Commons Attribution-NonCommercial 4.0 International，简称 <strong>CC BY-NC 4.0</strong>）向公众授权。</p>
+
+  <h2>你可以自由地：</h2>
+  <ul>
+    <li><strong>共享</strong>：以任何媒介或格式复制、发行、展览、表演、放映、广播或通过信息网络传播本作品；</li>
+    <li><strong>演绎</strong>：改编、翻译、注释、整理或以其他方式二次创作，但须遵守本协议规定的条件。</li>
+  </ul>
+
+  <h2>但必须遵守以下条件：</h2>
+  <ul>
+    <li><strong>署名（BY）</strong>：你必须保留作者的署名（作者昵称或姓名）、作品来源链接及本协议声明，注明是否对作品进行了修改，且不得以暗示作者认可你的使用方式的方式署名。</li>
+    <li><strong>非商业性使用（NC）</strong>：你不得将本作品用于商业目的，包括但不限于出售、付费墙内容、商业推广、付费课程或商业产品中直接使用。</li>
+    <li><strong>不得附加限制</strong>：你不得通过法律条款或技术措施，限制他人行使本协议允许的权利。</li>
+  </ul>
+
+  <h2>转载文章</h2>
+  <p>标注为「转载」的文章不适用本站的原创授权，其版权归原作者所有。转载者须在文章顶部注明原文来源地址，并确保已获得合法授权。如权利人认为转载内容侵犯其合法权益，可通过 QQ 群或私聊联系管理员，我们会及时核实并处理。</p>
+
+  <h2>协议全文</h2>
+  <p>你可以访问知识共享官方页面查看本协议的完整条款：</p>
+  <ul>
+    <li><a href="https://creativecommons.org/licenses/by-nc/4.0/deed.zh-hans" target="_blank" rel="noopener noreferrer">CC BY-NC 4.0 协议摘要（中文）</a></li>
+    <li><a href="https://creativecommons.org/licenses/by-nc/4.0/legalcode" target="_blank" rel="noopener noreferrer">CC BY-NC 4.0 法律文本（英文）</a></li>
+  </ul>
+
+  <h2>发布确认</h2>
+  <p>发布原创文章前，你需要在发布设置中勾选确认同意本协议，只有勾选后才能发布；发布后文章顶部会显示原创声明提示框，点击可返回本页面。若文章为转载，请在发布设置中选择「本文为转载文章」并填写以 http:// 或 https:// 开头的来源地址。</p>
+</article>`;
+
+  return renderLayout({
+    title: "授权协议 - 缺氧教程",
+    description: "缺氧教程授权协议（CC BY-NC 4.0）",
+    body,
   });
 }
 
@@ -1154,6 +1346,26 @@ export interface ArticlePageOptions {
   avatarUrl?: string;
 }
 
+function renderDeclarationNotice(tutorial: Tutorial): string {
+  const source = String(tutorial.source ?? "").trim();
+  if (tutorial.origin === "reprint" && isValidSourceUrl(source)) {
+    return `<a class="license-notice reprint" href="${escapeHtml(source)}" target="_blank" rel="noopener noreferrer">
+  <span class="license-icon" aria-hidden="true">©</span>
+  <span class="license-body">
+    <strong>本文为转载文章</strong>
+    <span>来源：<span class="license-source">${escapeHtml(source)}</span>。版权归原作者所有，点击前往原文。</span>
+  </span>
+</a>`;
+  }
+  return `<a class="license-notice" href="/tutorial/license">
+  <span class="license-icon" aria-hidden="true">©</span>
+  <span class="license-body">
+    <strong>原创声明</strong>
+    <span>本文为作者原创作品，采用「署名-非商业性使用 4.0 国际（CC BY-NC 4.0）」授权协议，点击查看协议详情。</span>
+  </span>
+</a>`;
+}
+
 /** 公开文章页 `/tutorials/:slug` */
 export function renderArticlePage(
   tutorial: Tutorial,
@@ -1214,6 +1426,7 @@ export function renderArticlePage(
 <div class="article-layout">
   <div>
     <article class="article">
+      ${renderDeclarationNotice(tutorial)}
       <header class="article-header">
         <h1>${escapeHtml(tutorial.title)}</h1>
         <div class="article-meta">

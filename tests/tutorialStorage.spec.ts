@@ -76,6 +76,8 @@ describe("tutorial/storage frontmatter", () => {
       authorName: "Dave",
       tags: ["新手", "电力, 基础", '带"引号"'],
       published: true,
+      origin: "original" as const,
+      source: "",
       created: "2026-01-01T00:00:00.000Z",
       updated: "2026-01-02T03:04:05.000Z",
       body: "# 标题\n\n正文第一行\n---\n还在正文里\n",
@@ -83,6 +85,29 @@ describe("tutorial/storage frontmatter", () => {
     const raw = serializeTutorial(tutorial);
     const parsed = parseTutorial(raw, "power-basics");
     assert.deepEqual(parsed, tutorial);
+  });
+
+  it("转载文章保存 origin / source 并可解析回来", () => {
+    const tutorial = {
+      slug: "reprint-demo",
+      title: "转载教程",
+      author: "10001",
+      authorName: "Dave",
+      tags: [],
+      published: true,
+      origin: "reprint" as const,
+      source: "https://example.com/posts/123",
+      created: "2026-01-01T00:00:00.000Z",
+      updated: "2026-01-02T03:04:05.000Z",
+      body: "正文",
+    };
+    const raw = serializeTutorial(tutorial);
+    assert.ok(raw.includes("origin: reprint"));
+    assert.ok(raw.includes('source: "https://example.com/posts/123"'));
+    const parsed = parseTutorial(raw, "reprint-demo");
+    assert.equal(parsed.origin, "reprint");
+    assert.equal(parsed.source, "https://example.com/posts/123");
+    assert.equal(parseTutorial("---\ntitle: x\n---\n正文", "x").origin, "original");
   });
 
   it("缺省 slug 用文件名，published 默认 false，支持行内 tags 数组", () => {
@@ -259,10 +284,53 @@ describe("tutorial/storage 目录结构与写入权限", () => {
     await storage.save({ slug: "pub", author: "u1", title: "发布", body: "内容" });
     const published = await storage.setPublished("pub", "u1", true);
     assert.equal(published.published, true);
+    assert.equal(published.origin, "original");
     const again = await storage.setPublished("pub", "u1", true);
     assert.equal(again.updated, published.updated);
     const unpublished = await storage.setPublished("pub", "u1");
     assert.equal(unpublished.published, false);
+  });
+
+  it("要求声明时必须原创勾选或提供合法转载来源", async () => {
+    const { storage } = await newStorage();
+    await storage.save({ slug: "decl", author: "u1", title: "声明", body: "内容" });
+
+    await assert.rejects(
+      () =>
+        storage.setPublished("decl", "u1", true, {
+          requireDeclaration: true,
+          origin: "original",
+          agreement: false,
+        }),
+      (error: any) =>
+        error instanceof TutorialError && error.message.includes("授权协议"),
+    );
+    await assert.rejects(
+      () =>
+        storage.setPublished("decl", "u1", true, {
+          requireDeclaration: true,
+          origin: "reprint",
+          source: "javascript:alert(1)",
+        }),
+      (error: any) =>
+        error instanceof TutorialError && error.message.includes("http://"),
+    );
+
+    const original = await storage.setPublished("decl", "u1", true, {
+      requireDeclaration: true,
+      origin: "original",
+      agreement: true,
+    });
+    assert.equal(original.origin, "original");
+    assert.equal(original.source, "");
+
+    const reprint = await storage.setPublished("decl", "u1", true, {
+      requireDeclaration: true,
+      origin: "reprint",
+      source: "https://example.com/source",
+    });
+    assert.equal(reprint.origin, "reprint");
+    assert.equal(reprint.source, "https://example.com/source");
   });
 
   it("空白 / 未改默认标题的草稿不能发布；已发布文章不能保存为空", async () => {

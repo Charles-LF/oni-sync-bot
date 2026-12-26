@@ -20,10 +20,12 @@ import { renderEditorPage } from "./editor";
 import {
   renderArticlePage,
   renderDeviceLoginPage,
+  renderLicensePage,
   renderListPage,
   renderLoginGuidePage,
   renderMessagePage,
   renderProfilePage,
+  renderTermsPage,
   renderTrashPage,
   type TocItem,
 } from "./render";
@@ -332,7 +334,7 @@ export function registerTutorialRoutes(
     return;
   }
 
-  // 教程文章页 Markdown：关闭原始 HTML + 任务清单 + 轻量代码高亮
+  // 教程文章页 Markdown：安全 HTML 白名单 + 任务清单 + 轻量代码高亮
   const markdown = createTutorialMarkdown();
 
   // 上传接口前置拦截超大请求（Content-Length 明显超出图片上限时直接 413，
@@ -474,6 +476,21 @@ export function registerTutorialRoutes(
         pageSize,
       });
       sendHtml(c, 200, renderListPage(result));
+    }),
+  );
+
+  // 全站协议页（用户协议 / 授权协议）
+  router.get(
+    "/tutorial/terms",
+    wrapHtml(async (c) => {
+      sendHtml(c, 200, renderTermsPage());
+    }),
+  );
+
+  router.get(
+    "/tutorial/license",
+    wrapHtml(async (c) => {
+      sendHtml(c, 200, renderLicensePage());
     }),
   );
 
@@ -888,12 +905,36 @@ export function registerTutorialRoutes(
         sendJson(c, 400, { ok: false, error: "published 必须是布尔值" });
         return;
       }
+      if (
+        body.origin !== undefined &&
+        typeof body.origin !== "string"
+      ) {
+        sendJson(c, 400, { ok: false, error: "origin 必须是字符串" });
+        return;
+      }
+      if (body.source !== undefined && typeof body.source !== "string") {
+        sendJson(c, 400, { ok: false, error: "source 必须是字符串" });
+        return;
+      }
+      if (
+        body.agreement !== undefined &&
+        typeof body.agreement !== "boolean"
+      ) {
+        sendJson(c, 400, { ok: false, error: "agreement 必须是布尔值" });
+        return;
+      }
       const published =
         typeof body.published === "boolean" ? body.published : undefined;
       const tutorial = await storage.setPublished(
         slug,
         session.userId,
         published,
+        {
+          origin: body.origin,
+          source: body.source,
+          agreement: body.agreement,
+          requireDeclaration: published !== false,
+        },
       );
       sendJson(c, 200, { ok: true, tutorial: toMeta(tutorial) });
     }),

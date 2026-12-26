@@ -201,6 +201,9 @@ describe("tutorial/router 公开博客", () => {
     assert.ok(html.includes("标签"));
     assert.ok(html.includes("作者"));
     assert.ok(html.includes("page-link"), "应出现分页");
+    assert.ok(html.includes("蜀ICP备2023018608号"), "全站页脚应展示备案号");
+    assert.ok(html.includes('href="/tutorial/terms"'));
+    assert.ok(html.includes('href="/tutorial/license"'));
 
     const page2 = await ctx.call("GET", "/tutorials", { query: { page: "2" } });
     assert.ok(String(page2.body).includes("电力系统入门"));
@@ -255,6 +258,12 @@ describe("tutorial/router 公开博客", () => {
         "",
         "![示例图片](/tutorials/p1/assets/demo.png)",
         "",
+        '<font style="background-color:#FBDE28;">高亮文字</font>',
+        "",
+        '<img src="/tutorials/p1/assets/raw.png" alt="raw" onerror="alert(1)">',
+        "",
+        '<a href="javascript:alert(1)">bad</a>',
+        "",
         "<script>alert(1)</script>",
       ].join("\n"),
     });
@@ -300,6 +309,13 @@ describe("tutorial/router 公开博客", () => {
     assert.ok(html.includes('id="lightbox"'), "文章页应包含图片灯箱");
     assert.ok(html.includes('id="lightbox-img"'));
     assert.ok(html.includes('src="/tutorials/p1/assets/demo.png"'));
+    assert.ok(html.includes('<font style="background-color: #FBDE28">高亮文字</font>'));
+    assert.ok(html.includes('<img src="/tutorials/p1/assets/raw.png" alt="raw">'));
+    assert.ok(!html.includes("onerror"));
+    assert.ok(!html.includes("javascript:"));
+    assert.ok(html.includes("原创声明"), "文章顶部应显示原创声明提示框");
+    assert.ok(html.includes('class="license-notice"'));
+    assert.ok(html.includes('href="/tutorial/license"'));
     const scripts = [...html.matchAll(/<script>\n([\s\S]*?)\n<\/script>/g)];
     assert.ok(scripts.length >= 1);
     assert.doesNotThrow(() => new Function(scripts[scripts.length - 1][1]), "图片灯箱脚本语法应正确");
@@ -316,6 +332,116 @@ describe("tutorial/router 公开博客", () => {
       params: { slug: "../x" },
     });
     assert.equal(badSlug.status, 404);
+  });
+});
+
+describe("tutorial/router 协议页与文章声明", () => {
+  it("用户协议、授权协议各自独立成页，并带全站备案页脚", async () => {
+    const ctx = await setup();
+    const terms = await ctx.call("GET", "/tutorial/terms");
+    assert.equal(terms.status, 200);
+    const termsHtml = String(terms.body);
+    assert.ok(termsHtml.includes("用户协议"));
+    assert.ok(termsHtml.includes("授权协议"));
+    assert.ok(termsHtml.includes("蜀ICP备2023018608号"));
+    assert.ok(termsHtml.includes('href="https://beian.miit.gov.cn/"'));
+
+    const license = await ctx.call("GET", "/tutorial/license");
+    assert.equal(license.status, 200);
+    const licenseHtml = String(license.body);
+    assert.ok(licenseHtml.includes("CC BY-NC 4.0"));
+    assert.ok(licenseHtml.includes("署名-非商业性使用 4.0 国际"));
+    assert.ok(licenseHtml.includes("非商业性使用"));
+    assert.ok(licenseHtml.includes("署名"));
+    assert.ok(licenseHtml.includes("蜀ICP备2023018608号"));
+
+    const login = await ctx.call("GET", "/tutorial/login");
+    assert.ok(String(login.body).includes("蜀ICP备2023018608号"));
+    const edit = await ctx.call("GET", "/tutorial/edit");
+    assert.ok(String(edit.body).includes("蜀ICP备2023018608号"));
+  });
+
+  it("原创发布需勾选协议，转载需 http/https 来源，文章顶部展示对应提示框", async () => {
+    const ctx = await setup();
+    const cookie = await login(ctx, "u1", "Dave");
+    await ctx.call("POST", "/api/tutorial/save", {
+      cookie,
+      body: { slug: "decl-doc", title: "声明测试", body: "正文内容" },
+    });
+
+    const missing = await ctx.call("POST", "/api/tutorial/publish", {
+      cookie,
+      body: { slug: "decl-doc", published: true },
+    });
+    assert.equal(missing.status, 400);
+    assert.ok(String(missing.body).includes("选择原创声明或转载来源"));
+
+    const noAgreement = await ctx.call("POST", "/api/tutorial/publish", {
+      cookie,
+      body: { slug: "decl-doc", published: true, origin: "original", agreement: false },
+    });
+    assert.equal(noAgreement.status, 400);
+    assert.ok(String(noAgreement.body).includes("授权协议"));
+
+    const original = await ctx.call("POST", "/api/tutorial/publish", {
+      cookie,
+      body: { slug: "decl-doc", published: true, origin: "original", agreement: true },
+    });
+    assert.equal(original.status, 200);
+    const originalData = JSON.parse(String(original.body));
+    assert.equal(originalData.tutorial.origin, "original");
+    assert.equal(originalData.tutorial.source, "");
+
+    const originalPage = await ctx.call("GET", "/tutorials/:slug", {
+      params: { slug: "decl-doc" },
+    });
+    const originalHtml = String(originalPage.body);
+    assert.ok(originalHtml.includes("原创声明"));
+    assert.ok(originalHtml.includes('class="license-notice"'));
+    assert.ok(originalHtml.includes('href="/tutorial/license"'));
+    assert.ok(!originalHtml.includes("本文为转载文章"));
+
+    const badSource = await ctx.call("POST", "/api/tutorial/publish", {
+      cookie,
+      body: {
+        slug: "decl-doc",
+        published: true,
+        origin: "reprint",
+        source: "javascript:alert(1)",
+      },
+    });
+    assert.equal(badSource.status, 400);
+    assert.ok(String(badSource.body).includes("http://"));
+
+    const ftpSource = await ctx.call("POST", "/api/tutorial/publish", {
+      cookie,
+      body: {
+        slug: "decl-doc",
+        published: true,
+        origin: "reprint",
+        source: "ftp://example.com/a",
+      },
+    });
+    assert.equal(ftpSource.status, 400);
+
+    const source = "https://example.com/post?a=1&b=2";
+    const reprint = await ctx.call("POST", "/api/tutorial/publish", {
+      cookie,
+      body: { slug: "decl-doc", published: true, origin: "reprint", source },
+    });
+    assert.equal(reprint.status, 200);
+    const reprintData = JSON.parse(String(reprint.body));
+    assert.equal(reprintData.tutorial.origin, "reprint");
+    assert.equal(reprintData.tutorial.source, source);
+
+    const reprintPage = await ctx.call("GET", "/tutorials/:slug", {
+      params: { slug: "decl-doc" },
+    });
+    const reprintHtml = String(reprintPage.body);
+    assert.ok(reprintHtml.includes("本文为转载文章"));
+    assert.ok(reprintHtml.includes("https://example.com/post?a=1&amp;b=2"));
+    assert.ok(reprintHtml.includes('rel="noopener noreferrer"'));
+    assert.ok(!reprintHtml.includes("原创声明"));
   });
 });
 
@@ -487,6 +613,12 @@ describe("tutorial/router 登录与编辑页", () => {
     assert.ok(html.includes("请先修改默认标题"));
     assert.ok(html.includes("正文还是空的"));
     assert.ok(html.includes("delete-btn"));
+    assert.ok(html.includes("declare-btn"), "已发布文章应有声明设置入口");
+    assert.ok(html.includes("publish-modal"), "发布前应弹出声明设置弹窗");
+    assert.ok(html.includes("publish-agreement"), "原创发布需勾选授权协议");
+    assert.ok(html.includes("publish-reprint"), "应提供是否转载选项");
+    assert.ok(html.includes("publish-source"), "转载需填写来源地址");
+    assert.ok(html.includes("蜀ICP备2023018608号"), "编辑器页脚应展示备案号");
     assert.ok(html.includes("/api/tutorial/delete"));
     assert.ok(html.includes('href="/tutorial/trash"'));
     assert.ok(html.includes("toolbar: ["), "应显式配置工具栏");
@@ -574,7 +706,7 @@ describe("tutorial/router 编辑 API 与权限", () => {
 
     const publishOther = await ctx.call("POST", "/api/tutorial/publish", {
       cookie: u1Cookie,
-      body: { slug: "u2-doc", published: true },
+      body: { slug: "u2-doc", published: true, origin: "original", agreement: true },
     });
     assert.equal(publishOther.status, 403);
 
@@ -607,12 +739,20 @@ describe("tutorial/router 编辑 API 与权限", () => {
     });
     assert.equal(badPub.status, 400);
 
+    const noAgreement = await ctx.call("POST", "/api/tutorial/publish", {
+      cookie,
+      body: { slug: "hello", published: true, origin: "original" },
+    });
+    assert.equal(noAgreement.status, 400);
+    assert.ok(String(noAgreement.body).includes("授权协议"));
+
     const pub = await ctx.call("POST", "/api/tutorial/publish", {
       cookie,
-      body: { slug: "hello", published: true },
+      body: { slug: "hello", published: true, origin: "original", agreement: true },
     });
     assert.equal(pub.status, 200);
     assert.equal(JSON.parse(String(pub.body)).tutorial.published, true);
+    assert.equal(JSON.parse(String(pub.body)).tutorial.origin, "original");
 
     const after = await ctx.call("GET", "/tutorials/:slug", {
       params: { slug: "hello" },
@@ -670,7 +810,7 @@ describe("tutorial/router 编辑 API 与权限", () => {
     });
     const ok = await ctx.call("POST", "/api/tutorial/publish", {
       cookie,
-      body: { slug, published: true },
+      body: { slug, published: true, origin: "original", agreement: true },
     });
     assert.equal(ok.status, 200);
     assert.equal(JSON.parse(String(ok.body)).tutorial.published, true);
@@ -756,7 +896,7 @@ describe("tutorial/router 编辑 API 与权限", () => {
 
     await ctx.call("POST", "/api/tutorial/publish", {
       cookie,
-      body: { slug, published: true },
+      body: { slug, published: true, origin: "original", agreement: true },
     });
     const publicAsset = await ctx.call("GET", "/tutorials/:slug/assets/:filename", {
       params: { slug, filename },
@@ -964,7 +1104,7 @@ describe("tutorial/router 个人中心与头像", () => {
     });
     await ctx.call("POST", "/api/tutorial/publish", {
       cookie,
-      body: { slug, published: true },
+      body: { slug, published: true, origin: "original", agreement: true },
     });
     const list = await ctx.call("GET", "/tutorials");
     assert.ok(String(list.body).includes(uploaded.avatarUrl));

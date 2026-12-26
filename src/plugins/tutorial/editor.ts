@@ -70,6 +70,8 @@ export function renderEditorPage(options: EditorPageOptions): string {
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
 body {
+  display: flex;
+  flex-direction: column;
   background: var(--bg);
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
@@ -83,6 +85,7 @@ a:hover { text-decoration: underline; }
 .hidden { display: none !important; }
 .topbar {
   height: 62px;
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -122,7 +125,7 @@ a:hover { text-decoration: underline; }
   overflow: hidden;
 }
 .avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.editor-layout { display: flex; height: calc(100vh - 62px); min-height: 0; }
+.editor-layout { display: flex; flex: 1; min-height: 0; }
 .sidebar {
   width: 300px;
   flex: 0 0 300px;
@@ -314,9 +317,89 @@ a:hover { text-decoration: underline; }
   color: var(--text);
   background: var(--card);
 }
+/* 发布设置弹窗 */
+.modal {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+.modal-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.45);
+}
+.modal-card {
+  position: relative;
+  width: min(540px, 100%);
+  max-height: calc(100dvh - 36px);
+  overflow: auto;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.22);
+  padding: 22px 22px 18px;
+}
+.modal-card h2 { margin: 0 0 6px; font-size: 19px; }
+.modal-hint { margin: 0 0 16px; color: var(--muted); font-size: 13px; }
+.check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fbfcfe;
+  margin-bottom: 10px;
+  font-size: 13px;
+  line-height: 1.6;
+  cursor: pointer;
+}
+.check-row input { margin-top: 3px; flex: 0 0 auto; }
+.check-row.disabled { opacity: 0.55; cursor: not-allowed; }
+.reprint-fields { margin: 4px 0 10px; display: grid; gap: 6px; }
+.reprint-fields label { font-size: 12px; color: var(--muted); }
+.reprint-fields input {
+  width: 100%;
+  height: 40px;
+  padding: 0 11px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  outline: none;
+  font-size: 13px;
+  background: #fbfcfe;
+  color: var(--text);
+}
+.reprint-fields input:focus { border-color: var(--accent); background: var(--card); }
+.modal-error {
+  margin-top: 8px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 13px;
+}
+.modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
+.editor-footer {
+  flex: 0 0 auto;
+  padding: 8px 14px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 10px;
+  background: var(--card);
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 12px;
+}
+.editor-footer a { color: var(--muted); }
+.editor-footer a:hover { color: var(--accent); }
 @media (max-width: 900px) {
   .mobile-only { display: inline-flex; }
-  .editor-layout { height: calc(100dvh - 62px); min-height: 0; }
+  .editor-layout { flex: 1; min-height: 0; }
   .sidebar {
     position: fixed;
     top: 62px;
@@ -422,6 +505,7 @@ a:hover { text-decoration: underline; }
           <div class="actions">
             <span id="save-status" class="status saved" title="点击立即保存">已保存</span>
             <a id="public-link" class="link hidden" target="_blank" rel="noopener">查看公开页 ↗</a>
+            <button type="button" id="declare-btn" class="btn hidden">声明设置</button>
             <button type="button" id="delete-btn" class="btn danger">删除</button>
             <button type="button" id="publish-btn" class="btn">发布</button>
           </div>
@@ -435,6 +519,37 @@ a:hover { text-decoration: underline; }
     </div>
   </section>
 </div>
+<div id="publish-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="publish-modal-title">
+  <div class="modal-backdrop" id="publish-modal-backdrop"></div>
+  <div class="modal-card">
+    <h2 id="publish-modal-title">发布设置</h2>
+    <p class="modal-hint">请确认文章的原创或转载声明，声明会显示在公开文章顶部。</p>
+    <label class="check-row" id="publish-agreement-row">
+      <input type="checkbox" id="publish-agreement">
+      <span>我确认本文为原创作品，并已阅读并同意 <a href="/tutorial/license" target="_blank" rel="noopener">《授权协议》</a>（署名-非商业性使用 4.0 国际 CC BY-NC 4.0）</span>
+    </label>
+    <label class="check-row" id="publish-reprint-row">
+      <input type="checkbox" id="publish-reprint">
+      <span>本文为转载文章</span>
+    </label>
+    <div id="reprint-fields" class="reprint-fields hidden">
+      <label for="publish-source">转载来源地址（必须以 http:// 或 https:// 开头）</label>
+      <input id="publish-source" type="url" placeholder="https://example.com/article" maxlength="2000" autocomplete="off">
+    </div>
+    <div id="publish-modal-error" class="modal-error hidden"></div>
+    <div class="modal-actions">
+      <button type="button" id="publish-modal-cancel" class="btn">取消</button>
+      <button type="button" id="publish-modal-confirm" class="btn primary">确认发布</button>
+    </div>
+  </div>
+</div>
+<footer class="editor-footer">
+  <a href="/tutorial/terms" target="_blank" rel="noopener">用户协议</a>
+  <span>·</span>
+  <a href="/tutorial/license" target="_blank" rel="noopener">授权协议</a>
+  <span>·</span>
+  <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener">蜀ICP备2023018608号</a>
+</footer>
 <script>
 (function () {
   "use strict";
@@ -468,7 +583,8 @@ a:hover { text-decoration: underline; }
     noticeTimer: null,
     statusKind: "saved",
     unauthorized: false,
-    uploadExtra: { slug: "" }
+    uploadExtra: { slug: "" },
+    publishMode: "publish"
   };
 
   function $(id) { return document.getElementById(id); }
@@ -495,11 +611,23 @@ a:hover { text-decoration: underline; }
     stats: $("stats"),
     status: $("save-status"),
     publicLink: $("public-link"),
+    declareBtn: $("declare-btn"),
     deleteBtn: $("delete-btn"),
     publishBtn: $("publish-btn"),
     notice: $("notice"),
     vditorHost: $("vditor"),
-    fallback: $("fallback-editor")
+    fallback: $("fallback-editor"),
+    publishModal: $("publish-modal"),
+    publishModalBackdrop: $("publish-modal-backdrop"),
+    publishModalTitle: $("publish-modal-title"),
+    publishAgreementRow: $("publish-agreement-row"),
+    publishAgreement: $("publish-agreement"),
+    publishReprint: $("publish-reprint"),
+    reprintFields: $("reprint-fields"),
+    publishSource: $("publish-source"),
+    publishModalError: $("publish-modal-error"),
+    publishModalCancel: $("publish-modal-cancel"),
+    publishModalConfirm: $("publish-modal-confirm")
   };
 
   els.userName.textContent = DISPLAY_NAME;
@@ -746,6 +874,8 @@ a:hover { text-decoration: underline; }
       authorName: tutorial.authorName || tutorial.author || DISPLAY_NAME,
       tags: tutorial.tags || [],
       published: !!tutorial.published,
+      origin: tutorial.origin === "reprint" ? "reprint" : "original",
+      source: tutorial.source || "",
       created: tutorial.created,
       updated: tutorial.updated
     };
@@ -768,8 +898,10 @@ a:hover { text-decoration: underline; }
     if (published && state.current) {
       els.publicLink.href = "/tutorials/" + encodeURIComponent(state.current.slug);
       els.publicLink.classList.remove("hidden");
+      els.declareBtn.classList.remove("hidden");
     } else {
       els.publicLink.classList.add("hidden");
+      els.declareBtn.classList.add("hidden");
     }
   }
 
@@ -817,6 +949,8 @@ a:hover { text-decoration: underline; }
       state.current.title = tutorial.title;
       state.current.tags = tutorial.tags || [];
       state.current.authorName = tutorial.authorName || state.current.authorName;
+      state.current.origin = tutorial.origin === "reprint" ? "reprint" : "original";
+      state.current.source = tutorial.source || "";
       var nowKey = JSON.stringify(collect());
       state.dirty = nowKey !== snapshotKey;
       updateListFromTutorial(tutorial);
@@ -852,6 +986,8 @@ a:hover { text-decoration: underline; }
       authorName: tutorial.authorName || tutorial.author,
       tags: tutorial.tags || [],
       published: !!tutorial.published,
+      origin: tutorial.origin === "reprint" ? "reprint" : "original",
+      source: tutorial.source || "",
       created: tutorial.created,
       updated: tutorial.updated
     };
@@ -947,6 +1083,118 @@ a:hover { text-decoration: underline; }
     });
   }
 
+  function isValidSourceUrl(value) {
+    var text = String(value || "").trim();
+    if (!text || text.length > 2000) return false;
+    if (!/^https?:\\/\\//i.test(text)) return false;
+    try {
+      var url = new URL(text);
+      return (url.protocol === "http:" || url.protocol === "https:") && !!url.hostname;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function setPublishError(text) {
+    if (!text) {
+      els.publishModalError.textContent = "";
+      els.publishModalError.classList.add("hidden");
+      return;
+    }
+    els.publishModalError.textContent = text;
+    els.publishModalError.classList.remove("hidden");
+  }
+
+  function syncPublishOriginFields() {
+    var reprint = els.publishReprint.checked;
+    els.reprintFields.classList.toggle("hidden", !reprint);
+    els.publishAgreement.disabled = reprint;
+    if (reprint) els.publishAgreement.checked = false;
+    els.publishAgreementRow.classList.toggle("disabled", reprint);
+  }
+
+  function openPublishModal(mode) {
+    if (!state.current || state.unauthorized) return;
+    state.publishMode = mode;
+    var declare = mode === "declare";
+    els.publishModalTitle.textContent = declare ? "发布声明" : "发布设置";
+    els.publishModalConfirm.textContent = declare ? "保存声明" : "确认发布";
+    els.publishReprint.checked = state.current.origin === "reprint";
+    els.publishSource.value = state.current.source || "";
+    els.publishAgreement.checked = false;
+    setPublishError("");
+    syncPublishOriginFields();
+    els.publishModal.classList.remove("hidden");
+    setTimeout(function () {
+      if (els.publishReprint.checked) els.publishSource.focus();
+      else els.publishAgreement.focus();
+    }, 30);
+  }
+
+  function closePublishModal() {
+    els.publishModal.classList.add("hidden");
+    setPublishError("");
+  }
+
+  function confirmPublish() {
+    if (!state.current || state.unauthorized) return;
+    var reprint = els.publishReprint.checked;
+    var source = els.publishSource.value.trim();
+    if (reprint) {
+      if (!isValidSourceUrl(source)) {
+        setPublishError("请填写以 http:// 或 https:// 开头的转载来源地址");
+        els.publishSource.focus();
+        return;
+      }
+    } else if (!els.publishAgreement.checked) {
+      setPublishError("请先勾选原创声明并同意《授权协议》");
+      els.publishAgreement.focus();
+      return;
+    }
+    setPublishError("");
+    var wasPublished = !!state.current.published;
+    var slug = state.current.slug;
+    var payload = {
+      slug: slug,
+      published: true,
+      origin: reprint ? "reprint" : "original",
+      source: reprint ? source : "",
+      agreement: reprint ? false : true
+    };
+    if (state.debounceTimer) { clearTimeout(state.debounceTimer); state.debounceTimer = null; }
+    els.publishModalConfirm.disabled = true;
+    els.publishModalCancel.disabled = true;
+    els.publishModalConfirm.textContent = "提交中…";
+    var before = state.dirty ? saveNow(false) : Promise.resolve();
+    before.then(function () {
+      if (state.dirty) throw new Error("当前内容尚未保存成功，请稍后再试");
+      return api("/api/tutorial/publish", { method: "POST", body: payload });
+    }).then(function (data) {
+      if (!state.current || state.current.slug !== slug) return;
+      state.current.published = !!data.tutorial.published;
+      state.current.origin = data.tutorial.origin === "reprint" ? "reprint" : "original";
+      state.current.source = data.tutorial.source || "";
+      state.current.updated = data.tutorial.updated;
+      updateListFromTutorial(data.tutorial);
+      updatePublishUi();
+      setStatus("saved", "已保存 " + formatClock(new Date()));
+      closePublishModal();
+      showNotice(wasPublished ? "发布声明已更新。" : "已发布，公开页现在可以访问了。");
+    }).catch(function (err) {
+      if (err && err.unauthorized) {
+        closePublishModal();
+        return;
+      }
+      setPublishError((err && err.message) || "发布失败，请稍后重试");
+    }).then(function () {
+      els.publishModalConfirm.disabled = false;
+      els.publishModalCancel.disabled = false;
+      if (!els.publishModal.classList.contains("hidden")) {
+        els.publishModalConfirm.textContent = state.publishMode === "declare" ? "保存声明" : "确认发布";
+      }
+    });
+  }
+
   function togglePublish() {
     if (!state.current || state.unauthorized) return;
     if (!state.current.published) {
@@ -962,6 +1210,8 @@ a:hover { text-decoration: underline; }
         showNotice("正文还是空的，请先写点内容再发布");
         return;
       }
+      openPublishModal("publish");
+      return;
     }
     var before = state.dirty ? saveNow(false) : Promise.resolve();
     els.publishBtn.disabled = true;
@@ -969,7 +1219,7 @@ a:hover { text-decoration: underline; }
       if (state.dirty) throw new Error("当前内容尚未保存成功，请稍后再试");
       return api("/api/tutorial/publish", {
         method: "POST",
-        body: { slug: state.current.slug, published: !state.current.published }
+        body: { slug: state.current.slug, published: false }
       });
     }).then(function (data) {
       state.current.published = !!data.tutorial.published;
@@ -977,7 +1227,7 @@ a:hover { text-decoration: underline; }
       updateListFromTutorial(data.tutorial);
       updatePublishUi();
       setStatus("saved", "已保存 " + formatClock(new Date()));
-      showNotice(state.current.published ? "已发布，公开页现在可以访问了。" : "已取消发布，公开页不再展示。");
+      showNotice("已取消发布，公开页不再展示。");
     }).catch(function (err) {
       if (err && err.unauthorized) return;
       alert("发布状态更新失败：" + ((err && err.message) || err));
@@ -1271,6 +1521,11 @@ a:hover { text-decoration: underline; }
   if (els.sidebarBackdrop) els.sidebarBackdrop.addEventListener("click", closeSidebar);
   els.deleteBtn.addEventListener("click", deleteCurrent);
   els.publishBtn.addEventListener("click", togglePublish);
+  els.declareBtn.addEventListener("click", function () { openPublishModal("declare"); });
+  els.publishModalCancel.addEventListener("click", closePublishModal);
+  els.publishModalBackdrop.addEventListener("click", closePublishModal);
+  els.publishModalConfirm.addEventListener("click", confirmPublish);
+  els.publishReprint.addEventListener("change", syncPublishOriginFields);
   els.copyLink.addEventListener("click", copyPublicLink);
   els.status.addEventListener("click", function () {
     if (state.current) void saveNow(true);
@@ -1289,6 +1544,10 @@ a:hover { text-decoration: underline; }
     if (window.innerWidth > 900) closeSidebar();
   });
   window.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && !els.publishModal.classList.contains("hidden")) {
+      closePublishModal();
+      return;
+    }
     if ((event.ctrlKey || event.metaKey) && (event.key === "s" || event.key === "S")) {
       event.preventDefault();
       if (state.current) void saveNow(true);

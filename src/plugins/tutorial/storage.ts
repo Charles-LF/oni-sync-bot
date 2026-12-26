@@ -38,6 +38,7 @@ export const TRASH_RETENTION_MS =
 export const TRASH_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
 export const MAX_TAGS = 20;
 export const MAX_TAG_LENGTH = 40;
+export const MAX_SOURCE_URL_LENGTH = 2000;
 export const ARTICLE_ID_LENGTH = 7;
 
 /** slug（文章 id）只允许小写字母、数字与连字符 */
@@ -82,6 +83,8 @@ export class TutorialError extends Error {
   }
 }
 
+export type TutorialOrigin = "original" | "reprint";
+
 export interface TutorialMeta {
   slug: string;
   title: string;
@@ -89,12 +92,22 @@ export interface TutorialMeta {
   authorName: string;
   tags: string[];
   published: boolean;
+  origin: TutorialOrigin;
+  source: string;
   created: string;
   updated: string;
 }
 
 export interface Tutorial extends TutorialMeta {
   body: string;
+}
+
+export interface TutorialPublishOptions {
+  origin?: unknown;
+  source?: unknown;
+  agreement?: unknown;
+  /** 路由层发布时必须显式提交原创勾选或转载来源 */
+  requireDeclaration?: boolean;
 }
 
 export interface TutorialSaveInput {
@@ -217,17 +230,34 @@ function normalizeTitle(value: unknown, fallback: string): string {
     : title;
 }
 
-/** 是否满足发布条件：不能还是默认标题，正文不能是空白 */
-export function isPublishable(
-  tutorial: Pick<Tutorial, "title" | "body">,
-): boolean {
-  const title = String(tutorial.title ?? "").trim();
-  const body = String(tutorial.body ?? "");
-  return Boolean(title) && title !== DEFAULT_TITLE && body.trim().length > 0;
+/** 转载来源必须是 http:// 或 https:// 开头的合法网址 */
+export function isValidSourceUrl(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const text = value.trim();
+  if (!text || text.length > MAX_SOURCE_URL_LENGTH) return false;
+  if (!/^https?:\/\//i.test(text)) return false;
+  try {
+    const url = new URL(text);
+    return (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      Boolean(url.hostname)
+    );
+  } catch {
+    return false;
+  }
 }
 
-/** 给发布动作返回更具体的原因；可发布时返回空串 */
-export function publishBlockReason(
+function normalizeOrigin(value: unknown): TutorialOrigin {
+  return value === "reprint" ? "reprint" : "original";
+}
+
+function normalizeSource(value: unknown): string {
+  return typeof value === "string"
+    ? value.trim().slice(0, MAX_SOURCE_URL_LENGTH)
+    : "";
+}
+
+function basePublishBlockReason(
   tutorial: Pick<Tutorial, "title" | "body">,
 ): string {
   const title = String(tutorial.title ?? "").trim();
@@ -236,6 +266,30 @@ export function publishBlockReason(
   }
   if (!String(tutorial.body ?? "").trim()) {
     return "正文还是空的，请先写点内容再发布";
+  }
+  return "";
+}
+
+/** 是否满足发布条件：标题/正文有效，转载文章还需填写合法的来源地址 */
+export function isPublishable(
+  tutorial: Pick<Tutorial, "title" | "body"> &
+    Partial<Pick<Tutorial, "origin" | "source">>,
+): boolean {
+  return publishBlockReason(tutorial) === "";
+}
+
+/** 给发布动作返回更具体的原因；可发布时返回空串 */
+export function publishBlockReason(
+  tutorial: Pick<Tutorial, "title" | "body"> &
+    Partial<Pick<Tutorial, "origin" | "source">>,
+): string {
+  const base = basePublishBlockReason(tutorial);
+  if (base) return base;
+  if (
+    tutorial.origin === "reprint" &&
+    !isValidSourceUrl(tutorial.source)
+  ) {
+    return "转载文章需要填写以 http:// 或 https:// 开头的来源地址";
   }
   return "";
 }
@@ -375,8 +429,9 @@ function splitFrontmatter(raw: string): SplitResult | null {
 /**
  * 解析 Markdown 文件为教程。
  *
- * 固定字段：title、author、tags、published、created、updated、slug，
+ * 固定字段：title、author、tags、published、origin、source、created、updated、slug，
  * 以及可选的 authorName（展示用昵称）；缺省 slug 时用文件名。
+ * origin 为 original（原创）或 reprint（转载），转载时 source 为来源地址。
  */
 export function parseTutorial(
   raw: string,
@@ -432,6 +487,8 @@ export function parseTutorial(
   const created = validIso(fields.created ?? "", fallbackTime);
   const updated = validIso(fields.updated ?? "", created);
   const author = String(fields.author ?? "").trim();
+  const origin = normalizeOrigin(fields.origin);
+  const source = origin === "reprint" ? normalizeSource(fields.source) : "";
 
   return {
     slug,
@@ -440,6 +497,8 @@ export function parseTutorial(
     authorName: normalizeAuthorName(fields.authorname, author),
     tags: normalizeTags(tags),
     published: parseBoolean(fields.published ?? ""),
+    origin,
+    source,
     created,
     updated,
     body,
@@ -465,6 +524,10 @@ export function serializeTutorial(tutorial: Tutorial): string {
     }
   }
   lines.push(`published: ${tutorial.published ? "true" : "false"}`);
+  const origin = normalizeOrigin(tutorial.origin);
+  lines.push(`origin: ${origin}`);
+  const source = origin === "reprint" ? normalizeSource(tutorial.source) : "";
+  if (source) lines.push(`source: ${yamlScalar(source)}`);
   lines.push(`created: ${yamlScalar(tutorial.created)}`);
   lines.push(`updated: ${yamlScalar(tutorial.updated)}`);
   lines.push(`slug: ${yamlScalar(tutorial.slug)}`);
@@ -1238,6 +1301,8 @@ export class TutorialStorage {
         authorName,
         tags: normalizeTags(input.tags),
         published: false,
+        origin: "original",
+        source: "",
         created: now,
         updated: now,
         body: typeof input.body === "string" ? input.body : "",
@@ -1328,6 +1393,8 @@ export class TutorialStorage {
         authorName,
         tags,
         published: existing?.published ?? false,
+        origin: existing?.origin ?? "original",
+        source: existing?.source ?? "",
         created,
         updated: now,
         body,
@@ -1378,6 +1445,7 @@ export class TutorialStorage {
     slugInput: string,
     author: string,
     published?: boolean,
+    options: TutorialPublishOptions = {},
   ): Promise<Tutorial> {
     const slug = assertSlug(slugInput);
     const owner = requireAuthor(author);
@@ -1404,17 +1472,78 @@ export class TutorialStorage {
 
       const target =
         typeof published === "boolean" ? published : !existing.published;
+      let origin = existing.origin;
+      let source = existing.source;
+
       if (target) {
-        const reason = publishBlockReason(existing);
+        const baseReason = basePublishBlockReason(existing);
+        if (baseReason) throw new TutorialError("invalid-input", baseReason);
+      }
+
+      if (target && options.requireDeclaration) {
+        if (options.origin !== "original" && options.origin !== "reprint") {
+          throw new TutorialError(
+            "invalid-input",
+            "发布前请选择原创声明或转载来源",
+          );
+        }
+        origin = options.origin;
+        source =
+          origin === "reprint" ? normalizeSource(options.source) : "";
+        if (origin === "reprint") {
+          if (!isValidSourceUrl(source)) {
+            throw new TutorialError(
+              "invalid-input",
+              "转载来源地址必须以 http:// 或 https:// 开头",
+            );
+          }
+        } else if (options.agreement !== true) {
+          throw new TutorialError(
+            "invalid-input",
+            "原创文章发布前必须勾选并同意《授权协议》",
+          );
+        }
+      } else if (target && options.origin !== undefined) {
+        if (options.origin !== "original" && options.origin !== "reprint") {
+          throw new TutorialError(
+            "invalid-input",
+            "请选择原创声明或转载来源",
+          );
+        }
+        origin = options.origin;
+        source =
+          origin === "reprint" ? normalizeSource(options.source) : "";
+        if (origin === "reprint" && !isValidSourceUrl(source)) {
+          throw new TutorialError(
+            "invalid-input",
+            "转载来源地址必须以 http:// 或 https:// 开头",
+          );
+        }
+      }
+
+      if (target) {
+        const reason = publishBlockReason({
+          ...existing,
+          origin,
+          source,
+        });
         if (reason) throw new TutorialError("invalid-input", reason);
       }
-      if (existing.published === target) return existing;
+      if (
+        existing.published === target &&
+        existing.origin === origin &&
+        existing.source === source
+      ) {
+        return existing;
+      }
 
       const next: Tutorial = {
         ...existing,
         slug,
         authorName: existing.authorName || owner,
         published: target,
+        origin,
+        source,
         updated: new Date().toISOString(),
       };
       const serialized = serializeTutorial(next);

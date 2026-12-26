@@ -99,6 +99,8 @@
 - **个人中心** — `/tutorial/me` 查看 userId / 显示名称，上传与恢复头像
 - **个人回收站** — `/tutorial/trash` 软删除保留 5 天，过期自动永久删除；每篇历史版本只保留最近 5 份
 - **发布校验** — 默认标题「未命名教程」或空正文不允许发布；已发布文章不能保存为空
+- **协议与声明** — `/tutorial/terms` 用户协议、`/tutorial/license` 授权协议（CC BY-NC 4.0）；发布时原创需勾选同意授权协议，转载需填写 `http://` / `https://` 来源地址；公开文章顶部展示原创 / 转载提示框，已发布文章可修改声明
+- **全站页脚** — 公开页与编辑器统一展示协议入口及备案号 `蜀ICP备2023018608号`
 
 ### 🔌 路由
 
@@ -389,6 +391,8 @@ yarn add koishi-plugin-oni-sync-bot
 | `/tutorials` | GET               | 教程公开博客列表（搜索 / 排序 / 标签 / 作者 / 分页）        |
 | `/tutorials/:id` | GET           | 教程公开文章页（Markdown / 目录 / 灯箱）                   |
 | `/tutorials/:id/assets/:file` | GET | 教程图片（草稿仅作者可读；已发布公开并长缓存）            |
+| `/tutorial/terms` | GET              | 用户协议页面                                               |
+| `/tutorial/license` | GET            | 授权协议页面（CC BY-NC 4.0）                               |
 | `/tutorial/login` | GET             | 设备码登录页 / 已登录自动跳转 `/tutorial/edit`             |
 | `/tutorial/login/status` | GET      | 登录页轮询：确认后签发 session                             |
 | `/tutorial/edit` | GET              | 教程编辑器（校验 cookie）                                  |
@@ -608,11 +612,12 @@ src/
 │   ├── tutorial/
 │   │   ├── index.ts          # 教程编辑 / 确认登录 / 查教程 命令与插件装配
 │   │   ├── router.ts         # 公开博客 / 登录 / 编辑 / API / 回收站路由
-│   │   ├── storage.ts        # 作者目录存储 / frontmatter / 原子写 / 回收站 / 历史版本 / 头像
+│   │   ├── storage.ts        # 作者目录存储 / frontmatter / 原创与转载声明 / 原子写 / 回收站 / 历史版本 / 头像
 │   │   ├── search.ts         # 教程目录、搜索、排序与筛选缓存
 │   │   ├── markdown.ts       # 任务清单与代码块渲染规则
+│   │   ├── sanitize.ts       # 公开文章页原始 HTML 白名单过滤
 │   │   ├── highlight.ts      # 无额外依赖的轻量代码高亮
-│   │   ├── render.ts         # 公开页 / 个人中心 / 回收站 / 登录页 HTML
+│   │   ├── render.ts         # 公开页 / 协议页 / 个人中心 / 回收站 / 登录页 HTML
 │   │   ├── editor.ts         # 编辑页 HTML / JS 模板
 │   │   └── auth.ts           # 设备码登录与 session
 │   └── console/
