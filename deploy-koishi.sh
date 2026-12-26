@@ -196,8 +196,126 @@ EOF
 setup_swap
 
 # ---------------------------------------------------------------------------
-# 3. 安装 Caddy（官方 apt 仓库）
+# 3. 安装 Caddy（官方 apt 仓库优先；网络不可用时回退官方静态二进制）
 # ---------------------------------------------------------------------------
+
+# 国内服务器上 dl.cloudsmith.io 可能 TLS 被重置或 IPv6 不通：
+# 先强制 IPv4 + 重试，失败后再按系统默认解析重试一次。
+download_file() {
+  local url="$1"
+  local out="$2"
+  local max_time="${3:-120}"
+  rm -f "$out"
+  if curl -4 -fsSL --retry 5 --retry-all-errors --retry-delay 2 \
+      --connect-timeout 10 --max-time "$max_time" "$url" -o "$out" 2>/dev/null && [[ -s "$out" ]]; then
+    return 0
+  fi
+  if curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 \
+      --connect-timeout 10 --max-time "$max_time" "$url" -o "$out" 2>/dev/null && [[ -s "$out" ]]; then
+    return 0
+  fi
+  rm -f "$out"
+  return 1
+}
+
+install_caddy_apt() {
+  local key_tmp list_tmp
+  key_tmp="$(mktemp /tmp/caddy-gpg.XXXXXX)"
+  list_tmp="$(mktemp /tmp/caddy-list.XXXXXX)"
+
+  if ! download_file 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' "$key_tmp"; then
+    warn "无法下载 Caddy 仓库 GPG key（Cloudsmith 连接失败）"
+    rm -f "$key_tmp" "$list_tmp"
+    return 1
+  fi
+  if ! gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg "$key_tmp"; then
+    warn "Caddy 仓库 GPG key 解析失败"
+    rm -f "$key_tmp" "$list_tmp"
+    return 1
+  fi
+  chmod 644 /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+
+  if ! download_file 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' "$list_tmp"; then
+    warn "无法下载 Caddy 仓库源列表（Cloudsmith 连接失败）"
+    rm -f "$key_tmp" "$list_tmp" /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+    return 1
+  fi
+  install -m 644 "$list_tmp" /etc/apt/sources.list.d/caddy-stable.list
+  rm -f "$key_tmp" "$list_tmp"
+
+  if ! apt-get update -y || ! apt-get install -y caddy; then
+    warn "从 Caddy apt 仓库安装失败，清理仓库配置后改用二进制安装"
+    rm -f /etc/apt/sources.list.d/caddy-stable.list \
+      /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+    apt-get update -y >/dev/null 2>&1 || true
+    return 1
+  fi
+
+  command -v caddy >/dev/null 2>&1
+}
+
+install_caddy_binary() {
+  local arch url tmp_bin caddy_group
+  case "$(uname -m)" in
+    x86_64|amd64) arch="amd64" ;;
+    aarch64|arm64) arch="arm64" ;;
+    armv7l) arch="armv7" ;;
+    i386|i686) arch="386" ;;
+    *) die "不支持的 CPU 架构：$(uname -m)，无法下载 Caddy 二进制" ;;
+  esac
+
+  url="${CADDY_BIN_URL:-https://caddyserver.com/api/download?os=linux&arch=${arch}}"
+  log "下载 Caddy 官方静态二进制（linux-${arch}，约 40-50MB，小带宽需几分钟）..."
+  log "下载地址：$url"
+  tmp_bin="$(mktemp /tmp/caddy-bin.XXXXXX)"
+  # 静态二进制约 40-50MB，1Mbps 小带宽机器给足 15 分钟
+  if ! download_file "$url" "$tmp_bin" 900; then
+    rm -f "$tmp_bin"
+    die "Caddy 二进制下载失败。可设置 CADDY_BIN_URL 指向可访问的 caddy linux-${arch} 二进制地址后重跑"
+  fi
+  chmod +x "$tmp_bin"
+  if ! "$tmp_bin" version >/dev/null 2>&1; then
+    rm -f "$tmp_bin"
+    die "下载到的文件不是可执行的 Caddy 二进制（可能被代理/镜像返回了错误页）"
+  fi
+  install -m 755 -o root -g root "$tmp_bin" /usr/bin/caddy
+  rm -f "$tmp_bin"
+
+  if ! id -u caddy >/dev/null 2>&1; then
+    useradd --system --user-group \
+      --home-dir /var/lib/caddy \
+      --shell /usr/sbin/nologin \
+      --create-home caddy
+  fi
+  caddy_group="$(id -gn caddy)"
+  install -d -m 755 /etc/caddy /usr/share/caddy
+  install -d -m 750 -o caddy -g "$caddy_group" /var/lib/caddy
+
+  log "写入 systemd 服务：/etc/systemd/system/caddy.service"
+  cat > /etc/systemd/system/caddy.service <<EOF
+[Unit]
+Description=Caddy
+Documentation=https://caddyserver.com/docs/
+After=network.target network-online.target
+Requires=network-online.target
+
+[Service]
+Type=simple
+User=caddy
+Group=${caddy_group}
+ExecStart=/usr/bin/caddy run --environ --config /etc/caddy/Caddyfile
+ExecReload=/usr/bin/caddy reload --config /etc/caddy/Caddyfile --force
+TimeoutStopSec=5s
+LimitNOFILE=1048576
+PrivateTmp=true
+ProtectSystem=full
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+}
 
 install_caddy() {
   if command -v caddy >/dev/null 2>&1; then
@@ -205,15 +323,14 @@ install_caddy() {
     return
   fi
 
-  log "添加 Caddy 官方 apt 仓库并安装"
-  curl -fsSL 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
-    | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-  chmod 644 /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-  curl -fsSL 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
-    -o /etc/apt/sources.list.d/caddy-stable.list
-  chmod 644 /etc/apt/sources.list.d/caddy-stable.list
-  apt-get update -y
-  apt-get install -y caddy
+  log "添加 Caddy 官方 apt 仓库并安装（IPv4 + 重试）"
+  if install_caddy_apt; then
+    log "Caddy 版本：$(caddy version 2>/dev/null | head -n1 || echo 未知)"
+    return
+  fi
+
+  warn "Caddy apt 仓库不可用，回退为官方静态二进制 + systemd 服务"
+  install_caddy_binary
   command -v caddy >/dev/null 2>&1 || die "Caddy 安装失败"
   log "Caddy 版本：$(caddy version 2>/dev/null | head -n1 || echo 未知)"
 }
