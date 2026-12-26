@@ -364,8 +364,11 @@ run_koishi() {
 run_koishi_yarn() {
   local dir="$1"
   shift
+  # 模板项目内的 .yarnrc.yml 会通过 yarnPath 切到 Yarn 4：
+  # 只使用 Yarn 4 支持的参数，并发通过环境变量控制，避免 Yarn 1 专用 CLI 参数报错。
   run_koishi env \
     NODE_OPTIONS="--max-old-space-size=${NODE_OLD_SPACE_MB}" \
+    YARN_NETWORK_CONCURRENCY=4 \
     bash -c 'cd "$1" && shift && exec /usr/bin/yarn "$@"' _ "$dir" "$@"
 }
 
@@ -423,20 +426,22 @@ create_project
 # ---------------------------------------------------------------------------
 
 log "安装模板依赖（目录：$KOISHI_DIR）"
-run_koishi_yarn "$KOISHI_DIR" install --non-interactive --network-concurrency 4 --child-concurrency 1
+run_koishi_yarn "$KOISHI_DIR" install
 
-# 支持通过 PLUGIN_SPEC 指定本地 .tgz：先复制到 koishi 用户可读的位置并保留，
-# 这样 package.json 里的 file: 依赖以后仍可安装
+# 支持通过 PLUGIN_SPEC 指定本地 .tgz：先复制到项目目录并保留，
+# 这样 package.json 里的相对路径依赖以后仍可安装。
+# 注意 Yarn 4 的本地包语法是 `yarn add ./xxx.tgz`，不接受 Yarn 1 的 `file:` 前缀。
 PLUGIN_ADD_SPEC="$PLUGIN_SPEC"
 if [[ -f "$PLUGIN_SPEC" ]]; then
-  PLUGIN_TARBALL="$KOISHI_ROOT/.oni-plugin-$(basename "$PLUGIN_SPEC")"
+  PLUGIN_TARBALL_NAME=".oni-plugin-$(basename "$PLUGIN_SPEC")"
+  PLUGIN_TARBALL="$KOISHI_DIR/$PLUGIN_TARBALL_NAME"
   install -m 644 -o "$KOISHI_USER" -g "$KOISHI_GROUP" "$PLUGIN_SPEC" "$PLUGIN_TARBALL"
-  PLUGIN_ADD_SPEC="$PLUGIN_TARBALL"
+  PLUGIN_ADD_SPEC="./${PLUGIN_TARBALL_NAME}"
   log "使用本地插件包：$PLUGIN_SPEC（已复制到 $PLUGIN_TARBALL）"
 fi
 
 log "安装插件：yarn add $PLUGIN_ADD_SPEC"
-run_koishi_yarn "$KOISHI_DIR" add "$PLUGIN_ADD_SPEC" --non-interactive --network-concurrency 4 --child-concurrency 1
+run_koishi_yarn "$KOISHI_DIR" add "$PLUGIN_ADD_SPEC"
 
 if [[ ! -d "$KOISHI_DIR/node_modules/koishi-plugin-oni-sync-bot" ]]; then
   warn "node_modules 下未找到 koishi-plugin-oni-sync-bot，请检查 yarn add 输出"
@@ -449,7 +454,7 @@ if ! node -e '
   process.exit(deps["@koishijs/plugin-auth"] ? 0 : 1);
 ' "$KOISHI_DIR/package.json"; then
   log "补充安装 @koishijs/plugin-auth"
-  run_koishi_yarn "$KOISHI_DIR" add @koishijs/plugin-auth --non-interactive --network-concurrency 4 --child-concurrency 1
+  run_koishi_yarn "$KOISHI_DIR" add @koishijs/plugin-auth
 fi
 
 # ---------------------------------------------------------------------------
