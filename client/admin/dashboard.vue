@@ -535,7 +535,8 @@ onBeforeUnmount(() => {
   gap: 10px 14px;
   padding: 10px 12px;
   margin: 0;
-  background: var(--el-fill-color-lighter);
+  /* Koishi 暗色主题只覆盖了 --el-fill-color-light，未覆盖 -lighter（会变成白底白字） */
+  background: var(--el-fill-color-light);
   border-radius: 9px;
 
   div {
