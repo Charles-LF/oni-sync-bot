@@ -644,10 +644,12 @@ koishi reload caddy      # 热加载；koishi reload 会回退为重启
 | `ops/status` | 4 | 返回主机信息 + `koishi.service` / `caddy.service` 的 systemd 状态 |
 | `ops/action` | 4 | `{ service: "koishi" \| "caddy", action: "start" \| "stop" \| "restart" \| "reload" }` |
 
-- 只调用固定路径 `/usr/bin/systemctl`（可选 `sudo -n`），参数通过 `execFile` 逐个传入，不经过 shell
+- 只调用固定路径 `/usr/bin/systemctl`，参数通过 `execFile` 逐个传入，不经过 shell
+- `ops/status` 的 `systemctl show` 是只读查询，直接以 `koishi` 用户执行，不走 sudo，
+  避免面板每 10 秒轮询都在 `auth.log` 留下 PAM session 记录；`ops/action` 才使用 `sudo -n`
 - `reload` 映射为 `reload-or-restart`：Caddy 热重载，Koishi 没有 `ExecReload` 时由 systemd 回退为重启
 - 部署脚本 `/etc/sudoers.d/koishi-ops` 只放行两个 unit 的 `--no-block start/stop/restart/reload-or-restart`
-  与只读的 `show <unit>`
+  与只读的 `show <unit>`（后者用于兼容旧版本）
 
 ## 📦 项目结构
 

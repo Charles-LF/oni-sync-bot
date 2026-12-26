@@ -263,8 +263,11 @@ export class ServiceControl {
     return this.config.opsUseSudo !== false;
   }
 
-  private async runSystemctl(systemctlArgs: string[]): Promise<OpsExecResult> {
-    const command = buildSystemctlArgs(this.useSudo, systemctlArgs);
+  private async runSystemctl(
+    systemctlArgs: string[],
+    useSudo = this.useSudo,
+  ): Promise<OpsExecResult> {
+    const command = buildSystemctlArgs(useSudo, systemctlArgs);
     return this.exec(command.file, command.args, { timeout: 10000 });
   }
 
@@ -272,7 +275,10 @@ export class ServiceControl {
     const unit = this.unitOf(def);
     const base = parseServiceStatus(def, unit, "");
     try {
-      const { stdout } = await this.runSystemctl(["show", unit]);
+      // `systemctl show` 是只读查询，普通用户即可执行。
+      // 走 sudo 会让面板每 10 秒轮询都在 auth.log 留下 PAM session 记录；
+      // 只有真正修改服务状态的动作才需要 sudo 白名单。
+      const { stdout } = await this.runSystemctl(["show", unit], false);
       return parseServiceStatus(def, unit, stdout);
     } catch (error) {
       return { ...base, error: getErrorMessage(error) };

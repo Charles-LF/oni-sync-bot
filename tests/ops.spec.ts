@@ -90,7 +90,7 @@ describe("服务运维面板", () => {
   });
 
   it("status 汇总两个服务的 systemd 状态与主机信息", async () => {
-    const calls: string[][] = [];
+    const calls: Array<{ file: string; args: string[] }> = [];
     const control = new ServiceControl(
       {
         opsKoishiService: "koishi",
@@ -98,8 +98,8 @@ describe("服务运维面板", () => {
         opsUseSudo: true,
       } as any,
       {
-        exec: async (_file, args) => {
-          calls.push(args);
+        exec: async (file, args) => {
+          calls.push({ file, args });
           const unit = args[args.length - 1];
           if (unit === "koishi.service") {
             return {
@@ -136,6 +136,13 @@ describe("服务运维面板", () => {
     const result = await control.status();
     assert.equal(result.ok, true);
     assert.equal(calls.length, 2);
+    // 状态轮询不能走 sudo，否则 auth.log 会被 PAM session 记录刷屏
+    for (const call of calls) {
+      assert.equal(call.file, OPS_SYSTEMCTL);
+      assert.equal(call.args.length, 2);
+      assert.equal(call.args[0], "show");
+      assert.equal(call.args.includes("-n"), false);
+    }
     assert.equal(result.services.length, 2);
     const koishi = result.services.find((item) => item.key === "koishi")!;
     const caddy = result.services.find((item) => item.key === "caddy")!;
