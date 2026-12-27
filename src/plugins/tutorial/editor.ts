@@ -686,7 +686,7 @@ a:hover { text-decoration: underline; }
     <span class="crumb">知识库编辑器</span>
   </div>
   <div class="topbar-right">
-    <a class="nav-link" href="/tutorials" target="_blank" rel="noopener">知识库广场 ↗</a>
+    <a class="nav-link" href="/tutorial/kbs" target="_blank" rel="noopener">知识库广场 ↗</a>
     <a class="nav-link" href="/tutorial/messages">站内信${options.unreadMessages && options.unreadMessages > 0 ? ` <span class="nav-badge">${options.unreadMessages > 99 ? "99+" : options.unreadMessages}</span>` : ""}</a>
     ${options.isAdmin ? `<a class="nav-link" href="/tutorial/admin" target="_blank" rel="noopener">管理后台 ↗</a>` : ""}
     <form class="logout-form nav-link" method="post" action="/tutorial/logout"><button type="submit" class="logout-btn" title="退出当前账号">退出登录</button></form>
@@ -714,7 +714,7 @@ a:hover { text-decoration: underline; }
     </div>
     <div id="toc-tree" class="article-list toc-tree"></div>
     <div class="side-foot">
-      <a href="/tutorial/trash">个人回收站</a> · <a href="/tutorials" target="_blank" rel="noopener">知识库广场 ↗</a>
+      <a href="/tutorial/trash">个人回收站</a> · <a href="/tutorial/kbs" target="_blank" rel="noopener">知识库广场 ↗</a>
       <form class="side-logout" method="post" action="/tutorial/logout"><button type="submit">退出登录</button></form>
     </div>
   </aside>

@@ -67,7 +67,7 @@ export function buildListUrl(params: ListUrlParams = {}): string {
   if (params.author) query.set("author", params.author);
   if (params.page && params.page > 1) query.set("page", String(params.page));
   const text = query.toString();
-  return text ? `/tutorial/articles?${text}` : "/tutorial/articles";
+  return text ? `/tutorials?${text}` : "/tutorials";
 }
 
 export interface PageShellOptions {
@@ -1167,6 +1167,75 @@ body.lightbox-open { overflow: hidden; }
 .admin-badge-banned { background: var(--danger-soft); color: var(--danger); border: 1px solid #fecaca; }
 .admin-badge-published { background: var(--ok-soft); color: var(--ok); border: 1px solid #bbf7d0; }
 .admin-badge-draft { background: var(--warn-soft); color: var(--warn); border: 1px solid #fde68a; }
+.btn:disabled { opacity: 0.6; cursor: not-allowed; }
+/* 语雀导入 */
+.yuque-form { display: grid; gap: 14px; }
+.yuque-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.yuque-field { display: grid; gap: 5px; }
+.yuque-field label { font-size: 12px; color: var(--muted); }
+.yuque-textarea {
+  width: 100%;
+  min-height: 110px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fbfcfe;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.6;
+  resize: vertical;
+  outline: none;
+}
+.yuque-textarea:focus { border-color: var(--accent); background: var(--card); }
+.yuque-cookie { border: 1px dashed var(--border-strong); border-radius: 10px; padding: 10px 12px; background: #fbfcfe; }
+.yuque-cookie summary { cursor: pointer; color: var(--text-soft); font-size: 13px; }
+.yuque-cookie-help { margin: 8px 0 4px; color: var(--muted); font-size: 12px; line-height: 1.65; }
+.yuque-cookie-help p { margin: 0 0 5px; }
+.yuque-cookie-help code { padding: 1px 5px; border-radius: 5px; background: var(--bg-soft); color: var(--text); font-size: 11px; }
+.yuque-cookie .yuque-textarea { margin-top: 8px; min-height: 70px; }
+.yuque-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.yuque-status { font-size: 13px; color: var(--muted); }
+.yuque-status.ok { color: var(--ok); }
+.yuque-status.error { color: var(--danger); }
+.yuque-preview, .yuque-progress, .yuque-log { margin-top: 16px; }
+.yuque-preview {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 14px 16px;
+  background: #fbfcfe;
+  max-height: 360px;
+  overflow: auto;
+}
+.yuque-source-title { font-weight: 700; font-size: 14px; margin: 10px 0 6px; }
+.yuque-source-title:first-child { margin-top: 0; }
+.yuque-source-error { color: var(--danger); font-size: 13px; margin: 6px 0; }
+.yuque-doc-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 0;
+  border-bottom: 1px dashed var(--border);
+  font-size: 13px;
+}
+.yuque-doc-row:last-child { border-bottom: 0; }
+.yuque-doc-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.yuque-doc-meta { flex: 0 0 auto; color: var(--muted); font-size: 12px; display: flex; gap: 8px; align-items: center; }
+.yuque-progress { font-size: 13px; color: var(--text-soft); }
+.yuque-log {
+  max-height: 260px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: #0f172a;
+  color: #e2e8f0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
 /* 文章评论 */
 .comments-section {
   margin-top: 30px;
@@ -1336,6 +1405,7 @@ body.lightbox-open { overflow: hidden; }
   .kb-head-card, .admin-card, .messages-card { padding: 20px 16px 24px; }
   .doc-shell .article-layout { grid-template-columns: 1fr; }
   .comment-children { margin-left: 6px; padding-left: 8px; }
+  .yuque-row { grid-template-columns: 1fr; }
 }
 `;
 
@@ -1358,8 +1428,8 @@ ${options.extraHead ?? ""}
   <div class="site-header-inner">
     <a class="brand" href="/tutorials">缺氧<span>知识库</span></a>
     <nav class="site-nav">
-      <a href="/tutorials">知识库广场</a>
-      <a class="nav-secondary" href="/tutorial/articles">全部文章</a>
+      <a href="/tutorials">全部文章</a>
+      <a href="/tutorial/kbs">知识库</a>
       ${options.isAdmin ? `<a class="nav-secondary" href="/tutorial/admin">管理后台</a>` : ""}
       ${options.isAdmin ? `<a class="nav-secondary" href="/tutorial/admin/banned">封禁用户</a>` : ""}
       <a href="/tutorial/messages">站内信${options.unreadMessages && options.unreadMessages > 0 ? ` <span class="nav-badge">${options.unreadMessages > 99 ? "99+" : options.unreadMessages}</span>` : ""}</a>
@@ -1748,11 +1818,11 @@ ${result.page < result.totalPages ? `<a class="page-link" href="${escapeHtml(bui
     : `<span class="side-note">还没有作者</span>`;
 
   const body = `<section class="home-hero">
-  <div class="breadcrumb"><a href="/tutorials">← 返回知识库广场</a></div>
-  <h1>全部文章</h1>
+  <div class="breadcrumb"><a href="/tutorial/kbs">知识库广场 →</a></div>
+  <h1>缺氧教程</h1>
   <p>共 ${result.totalPublished} 篇已发布教程 · 支持搜索标题、标签和正文，也支持拼音与首字母</p>
   <div class="search-panel">
-    <form class="search-form" method="get" action="/tutorial/articles">
+    <form class="search-form" method="get" action="/tutorials">
       ${searchHidden.join("")}
       <div class="search-input-wrap">
         <span class="search-icon">🔍</span>
@@ -1773,7 +1843,7 @@ ${result.page < result.totalPages ? `<a class="page-link" href="${escapeHtml(bui
             : `共 <strong>${result.total}</strong> 篇教程`
         }
       </div>
-      <form class="sort-form" method="get" action="/tutorial/articles">
+      <form class="sort-form" method="get" action="/tutorials">
         ${sortHidden.join("")}
         <label class="feed-count" for="sort-select">排序</label>
         <select id="sort-select" class="select" name="sort" onchange="this.form.submit()">${sortSelect}</select>
@@ -1846,10 +1916,10 @@ function buildKbPlazaUrl(params: {
   if (params.order) query.set("order", params.order);
   if (params.page && params.page > 1) query.set("page", String(params.page));
   const text = query.toString();
-  return text ? `/tutorials?${text}` : "/tutorials";
+  return text ? `/tutorial/kbs?${text}` : "/tutorial/kbs";
 }
 
-/** 知识库广场首页 `/tutorials` */
+/** 知识库广场 `/tutorial/kbs` */
 export function renderKbPlazaPage(options: LibraryPlazaOptions): string {
   const searchHidden: string[] = [];
   if (options.sort !== "updated") {
@@ -1911,7 +1981,7 @@ export function renderKbPlazaPage(options: LibraryPlazaOptions): string {
       : `<div class="empty">
   <h2>${options.q ? `没有找到与「${escapeHtml(options.q)}」相关的知识库` : "还没有公开的知识库"}</h2>
   <p>${options.q ? "换个关键词试试，支持知识库名称、简介和作者。" : "登录后在编辑器里创建自己的知识库并发布文档吧。"}</p>
-  ${options.q ? `<a class="btn" href="/tutorials">查看全部知识库</a>` : `<a class="btn primary" href="/tutorial/login">写教程</a>`}
+  ${options.q ? `<a class="btn" href="/tutorial/kbs">查看全部知识库</a>` : `<a class="btn primary" href="/tutorial/login">写教程</a>`}
 </div>`;
 
   const paginationHtml =
@@ -1935,24 +2005,24 @@ ${options.page < options.totalPages ? `<a class="page-link" href="${escapeHtml(b
   <h1>缺氧知识库</h1>
   <p>像语雀一样整理你的缺氧经验：知识库 → 目录树 → 文档。当前共 ${options.total} 个公开知识库。</p>
   <div class="search-panel">
-    <form class="search-form" method="get" action="/tutorials">
+    <form class="search-form" method="get" action="/tutorial/kbs">
       ${searchHidden.join("")}
       <div class="search-input-wrap">
         <span class="search-icon">🔍</span>
         <input class="search-input" type="search" name="q" value="${escapeHtml(options.q)}" placeholder="搜索知识库名称、简介或作者" autocomplete="off">
       </div>
       <button class="btn primary" type="submit">搜索</button>
-      ${options.q ? `<a class="btn" href="/tutorials">清空</a>` : ""}
+      ${options.q ? `<a class="btn" href="/tutorial/kbs">清空</a>` : ""}
     </form>
   </div>
   <div class="kb-hero-actions">
     <a class="btn primary" href="/tutorial/login">创建我的知识库</a>
-    <a class="btn" href="/tutorial/articles">浏览全部文章</a>
+    <a class="btn" href="/tutorials">浏览全部文章</a>
   </div>
 </section>
 <div class="feed-toolbar">
   <div class="feed-count">${options.q ? `搜索「${escapeHtml(options.q)}」找到 <strong>${options.total}</strong> 个知识库` : `共 <strong>${options.total}</strong> 个知识库`}</div>
-  <form class="sort-form" method="get" action="/tutorials">
+  <form class="sort-form" method="get" action="/tutorial/kbs">
     ${sortHidden.join("")}
     <label class="feed-count" for="kb-sort-select">排序</label>
     <select id="kb-sort-select" class="select" name="sort" onchange="this.form.submit()">${sortSelect}</select>
@@ -2048,7 +2118,7 @@ export function renderKbPage(options: KbPageOptions): string {
         .join("")}</div>`
     : `<div class="empty"><h2>这个知识库还没有已发布文档</h2><p>等作者发布文档后，就会显示在这里。</p></div>`;
 
-  const body = `<a class="breadcrumb" href="/tutorials">← 返回知识库广场</a>
+  const body = `<a class="breadcrumb" href="/tutorial/kbs">← 返回知识库广场</a>
 <section class="kb-head-card">
   <h1>${escapeHtml(library.name)}</h1>
   ${library.description ? `<p class="kb-head-desc">${escapeHtml(library.description)}</p>` : ""}
@@ -2286,11 +2356,11 @@ export function renderArticlePage(
       : "";
   const topNav = library
     ? `<div class="doc-breadcrumb">
-  <a href="/tutorials">知识库广场</a><span>/</span>
+  <a href="/tutorial/kbs">知识库广场</a><span>/</span>
   <a href="/tutorial/kb/${encodeURIComponent(library.id)}">${escapeHtml(library.name)}</a><span>/</span>
   <span>${escapeHtml(tutorial.title)}</span>
 </div>`
-    : `<a class="breadcrumb" href="/tutorials">← 返回知识库广场</a>`;
+    : `<a class="breadcrumb" href="/tutorial/kbs">← 返回知识库广场</a>`;
 
   const adminButton = options.isAdmin
     ? `<button type="button" class="btn small danger" id="admin-unpublish-btn" data-slug="${escapeHtml(tutorial.slug)}" data-title="${escapeHtml(tutorial.title)}">管理员下架</button>`
@@ -2836,7 +2906,7 @@ export function renderMessagesPage(options: MessagesPageOptions): string {
     : `<div class="empty">
   <h2>站内信是空的</h2>
   <p>收到评论回复、文章下架或账号封禁通知时，会显示在这里。</p>
-  <a class="btn primary" href="/tutorials">去知识库广场看看</a>
+  <a class="btn primary" href="/tutorial/kbs">去知识库广场看看</a>
 </div>`;
 
   const body = `<section class="messages-card">
@@ -2928,7 +2998,7 @@ export function renderProfilePage(options: ProfilePageOptions): string {
   <div class="profile-actions">
     <a class="btn" href="/tutorial/edit">返回编辑器</a>
     <a class="btn" href="/tutorial/trash">个人回收站</a>
-    <a class="btn" href="/tutorials">知识库广场</a>
+    <a class="btn" href="/tutorial/kbs">知识库广场</a>
     <a class="btn" href="/tutorial/messages">站内信${options.unreadMessages && options.unreadMessages > 0 ? `（${options.unreadMessages}）` : ""}</a>
     ${options.isAdmin ? `<a class="btn" href="/tutorial/admin">管理后台</a><a class="btn" href="/tutorial/admin/banned">封禁用户</a>` : ""}
     <form class="logout-inline" method="post" action="/tutorial/logout"><button type="submit" class="btn danger">退出登录</button></form>
@@ -3324,7 +3394,8 @@ export function renderAdminPage(options: AdminPageOptions): string {
   <div class="admin-tabs">
     <a class="admin-tab active" href="/tutorial/admin">文章与用户</a>
     <a class="admin-tab" href="/tutorial/admin/banned">封禁用户（${options.totalBanned}）</a>
-    <a class="admin-tab" href="/tutorials">返回知识库广场</a>
+    <a class="admin-tab" href="/tutorial/admin/yuque">语雀导入</a>
+    <a class="admin-tab" href="/tutorial/kbs">返回知识库广场</a>
   </div>
   <section class="admin-section">
     <h2>文章管理</h2>
@@ -3531,7 +3602,8 @@ export function renderBannedPage(options: BannedPageOptions): string {
   <div class="admin-tabs">
     <a class="admin-tab" href="/tutorial/admin">文章与用户</a>
     <a class="admin-tab active" href="/tutorial/admin/banned">封禁用户（${options.items.length}）</a>
-    <a class="admin-tab" href="/tutorials">返回知识库广场</a>
+    <a class="admin-tab" href="/tutorial/admin/yuque">语雀导入</a>
+    <a class="admin-tab" href="/tutorial/kbs">返回知识库广场</a>
   </div>
   <div id="ban-status" class="profile-status"></div>
   <div id="banned-list" class="admin-list${options.items.length ? "" : " hidden"}">${rows}</div>
@@ -3592,6 +3664,423 @@ export function renderBannedPage(options: BannedPageOptions): string {
 
   return renderLayout({
     title: "封禁用户 - 管理后台",
+    body,
+    isAdmin: true,
+    unreadMessages: options.unreadMessages,
+    loggedIn: true,
+  });
+}
+
+export interface YuqueLibraryTarget {
+  id: string;
+  name: string;
+  owner: string;
+  ownerName: string;
+  groups: Array<{ id: string; title: string; path: string }>;
+}
+
+export interface YuqueImportPageOptions {
+  adminId: string;
+  libraries: YuqueLibraryTarget[];
+  defaultLibraryId?: string;
+  defaultGroupTitle?: string;
+  adminIds?: string[];
+  unreadMessages?: number;
+}
+
+/** 管理员语雀导入页 `/tutorial/admin/yuque` */
+export function renderYuqueImportPage(options: YuqueImportPageOptions): string {
+  const body = `<section class="admin-card">
+  <h1>语雀导入</h1>
+  <p class="muted">管理员：${escapeHtml(options.adminId)} · 公开语雀知识库不需要浏览器和 token；导入的文章统一保存为草稿，设置转载声明与原网址，平铺追加到所选分组。</p>
+  <div class="admin-tabs">
+    <a class="admin-tab" href="/tutorial/admin">文章与用户</a>
+    <a class="admin-tab" href="/tutorial/admin/banned">封禁用户</a>
+    <a class="admin-tab active" href="/tutorial/admin/yuque">语雀导入</a>
+    <a class="admin-tab" href="/tutorial/kbs">返回知识库广场</a>
+  </div>
+  <div class="yuque-form">
+    <div class="yuque-row">
+      <div class="yuque-field">
+        <label for="yuque-library">目标知识库</label>
+        <select id="yuque-library" class="select-input"></select>
+      </div>
+      <div class="yuque-field">
+        <label for="yuque-group">目标分组（平铺追加到该分组）</label>
+        <select id="yuque-group" class="select-input"></select>
+      </div>
+    </div>
+    <div class="yuque-field">
+      <label for="yuque-sources">语雀知识库地址（每行一个，可填写多个不同作者的知识库）</label>
+      <textarea id="yuque-sources" class="yuque-textarea" placeholder="https://www.yuque.com/yuqueyonghu13r9wj/vtg04u"></textarea>
+    </div>
+    <details class="yuque-cookie">
+      <summary>可选：语雀 Cookie（公开知识库留空即可；请求频繁被 400/500 或登录可见源时填写，仅本次使用不保存）</summary>
+      <div class="yuque-cookie-help">
+        <p><strong>Chrome / Edge 获取方式：</strong>登录语雀后按 <code>F12</code> 打开开发者工具 → 切到「网络 / Network」→ 刷新任意语雀页面 → 点一个 <code>yuque.com</code> 请求 → 在「请求标头 / Request Headers」中复制整行 <code>Cookie</code> 的值，粘贴到下面。</p>
+        <p>也可以：<code>F12</code> →「应用 / Application」→「Cookie」→ <code>https://www.yuque.com</code>，把所有 <code>name=value</code> 用分号连接复制。推荐用 Network 请求头方式，能包含 <code>HttpOnly</code> 的登录 / 风控 Cookie。</p>
+        <p><strong>如果 Network 里提示“临时标头已显示”/ 请求来自 Service Worker：</strong>勾选「禁用缓存」后按 <code>Ctrl+F5</code> 刷新，再选一个不是 Service Worker 的请求；最快也可以在 Console 里执行 <code>copy(document.cookie)</code>，剪贴板会得到 <code>yuque_ctoken=...; lang=zh-cn; ssxmod_itna=...</code> 这样的 Cookie 串（不含 HttpOnly，但公开文档通常够用）。</p>
+        <p>Cookie 只在本次导入请求中使用，不写入磁盘；导入完成后可直接清空输入框。</p>
+      </div>
+      <textarea id="yuque-cookies" class="yuque-textarea" placeholder="name1=value1; name2=value2; ..."></textarea>
+    </details>
+    <div class="yuque-actions">
+      <button type="button" id="yuque-preview-btn" class="btn primary">1. 预览文档</button>
+      <button type="button" id="yuque-import-btn" class="btn" disabled>2. 开始导入草稿</button>
+      <button type="button" id="yuque-stop-btn" class="btn danger hidden">停止</button>
+      <span id="yuque-status" class="yuque-status"></span>
+    </div>
+  </div>
+  <div id="yuque-preview" class="yuque-preview hidden"></div>
+  <div id="yuque-progress" class="yuque-progress hidden"></div>
+  <div id="yuque-log" class="yuque-log hidden"></div>
+</section>
+<script>
+(function () {
+  "use strict";
+  var TARGETS = ${safeJsonForScript(options.libraries)};
+  var DEFAULT_LIBRARY = ${safeJsonForScript(options.defaultLibraryId || "")};
+  var DEFAULT_GROUP_TITLE = ${safeJsonForScript(options.defaultGroupTitle || "转载文章")};
+  var els = {
+    library: document.getElementById("yuque-library"),
+    group: document.getElementById("yuque-group"),
+    sources: document.getElementById("yuque-sources"),
+    cookies: document.getElementById("yuque-cookies"),
+    previewBtn: document.getElementById("yuque-preview-btn"),
+    importBtn: document.getElementById("yuque-import-btn"),
+    stopBtn: document.getElementById("yuque-stop-btn"),
+    status: document.getElementById("yuque-status"),
+    preview: document.getElementById("yuque-preview"),
+    progress: document.getElementById("yuque-progress"),
+    log: document.getElementById("yuque-log")
+  };
+  if (!els.library || !els.group || !els.sources || !els.previewBtn || !els.importBtn || !els.status) return;
+  var previewState = null;
+  var importing = false;
+  var stopRequested = false;
+
+  function esc(value) {
+    return String(value == null ? "" : value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function setStatus(text, kind) {
+    els.status.textContent = text || "";
+    els.status.className = "yuque-status" + (kind ? " " + kind : "");
+  }
+
+  function appendLog(text) {
+    if (!els.log) return;
+    els.log.classList.remove("hidden");
+    els.log.textContent += (els.log.textContent ? "\\n" : "") + text;
+    els.log.scrollTop = els.log.scrollHeight;
+  }
+
+  function libraryById(id) {
+    for (var i = 0; i < TARGETS.length; i++) {
+      if (TARGETS[i].id === id) return TARGETS[i];
+    }
+    return null;
+  }
+
+  function fillGroups(preferredTitle) {
+    var library = libraryById(els.library.value);
+    els.group.textContent = "";
+    if (!library) return;
+    var groups = library.groups || [];
+    if (!groups.length) {
+      var empty = document.createElement("option");
+      empty.value = "";
+      empty.textContent = "该知识库还没有分组，请先在编辑器中创建";
+      els.group.appendChild(empty);
+      return;
+    }
+    var preferredId = "";
+    groups.forEach(function (group) {
+      var opt = document.createElement("option");
+      opt.value = group.id;
+      opt.textContent = group.path || group.title;
+      els.group.appendChild(opt);
+      if (!preferredId && group.title === (preferredTitle || DEFAULT_GROUP_TITLE)) {
+        preferredId = group.id;
+      }
+    });
+    els.group.value = preferredId || groups[0].id;
+  }
+
+  function initTargets() {
+    els.library.textContent = "";
+    TARGETS.forEach(function (library) {
+      var opt = document.createElement("option");
+      opt.value = library.id;
+      opt.textContent = library.name + "（" + library.id + "）";
+      els.library.appendChild(opt);
+    });
+    if (!TARGETS.length) {
+      var none = document.createElement("option");
+      none.value = "";
+      none.textContent = "暂无知识库";
+      els.library.appendChild(none);
+      return;
+    }
+    var hasDefault = DEFAULT_LIBRARY && libraryById(DEFAULT_LIBRARY);
+    els.library.value = hasDefault ? DEFAULT_LIBRARY : TARGETS[0].id;
+    fillGroups(DEFAULT_GROUP_TITLE);
+  }
+
+  function invalidatePreview() {
+    previewState = null;
+    els.importBtn.disabled = true;
+    if (els.preview) {
+      els.preview.classList.add("hidden");
+      els.preview.textContent = "";
+    }
+    if (els.progress) {
+      els.progress.classList.add("hidden");
+      els.progress.textContent = "";
+    }
+    if (els.log) {
+      els.log.classList.add("hidden");
+      els.log.textContent = "";
+    }
+  }
+
+  function getSources() {
+    var seen = {};
+    return String(els.sources.value || "")
+      .split(/\\r?\\n/)
+      .map(function (line) { return line.trim(); })
+      .filter(function (line) {
+        if (!line || line.startsWith("#") || seen[line]) return false;
+        seen[line] = true;
+        return true;
+      });
+  }
+
+  function getCookies() {
+    return els.cookies ? String(els.cookies.value || "").trim() : "";
+  }
+
+  function requestJson(url, body) {
+    return fetch(url, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (res.status === 401) {
+          window.location.href = "/tutorial/login";
+          throw new Error("登录已过期");
+        }
+        if (res.status === 403) throw new Error(data.error || "需要管理员权限");
+        if (!res.ok || data.ok === false) throw new Error(data.error || ("请求失败（" + res.status + "）"));
+        return data;
+      });
+    });
+  }
+
+  function renderPreview(data) {
+    var sources = data.sources || [];
+    var total = 0;
+    var importable = 0;
+    var html = "";
+    sources.forEach(function (source) {
+      if (source.error) {
+        html += '<div class="yuque-source-error">✗ ' + esc(source.url || "") + "：" + esc(source.error) + "</div>";
+        return;
+      }
+      var docs = source.docs || [];
+      html += '<div class="yuque-source-title">📚 ' + esc(source.bookName || source.url) + "（" + esc(source.sourceAuthor || source.namespace || "") + "）· " + docs.length + " 篇</div>";
+      docs.forEach(function (doc) {
+        total++;
+        var statusText = "新建草稿";
+        var statusClass = "admin-badge-draft";
+        if (doc.existing && doc.existing.published) {
+          statusText = "已发布，跳过";
+          statusClass = "admin-badge-published";
+        } else if (doc.existing) {
+          statusText = "已有草稿，将更新";
+          statusClass = "admin-badge-draft";
+          importable++;
+        } else {
+          importable++;
+        }
+        html += '<div class="yuque-doc-row"><span class="yuque-doc-title" title="' + esc(doc.title) + '">' + esc(doc.title) + '</span><span class="yuque-doc-meta"><span class="role-badge ' + statusClass + '">' + statusText + "</span></span></div>";
+      });
+    });
+    if (els.preview) {
+      els.preview.innerHTML = html || '<div class="side-note">没有可预览的文档</div>';
+      els.preview.classList.remove("hidden");
+    }
+    previewState = data;
+    els.importBtn.disabled = importable === 0;
+    setStatus("预览完成：共 " + total + " 篇，可导入 " + importable + " 篇", importable > 0 ? "ok" : "");
+  }
+
+  els.previewBtn.addEventListener("click", function () {
+    if (importing) return;
+    var sources = getSources();
+    var libraryId = els.library.value;
+    var groupId = els.group.value;
+    if (!libraryId) {
+      setStatus("请先选择目标知识库", "error");
+      return;
+    }
+    if (!groupId) {
+      setStatus("目标知识库没有分组，请先在编辑器中创建分组", "error");
+      return;
+    }
+    if (!sources.length) {
+      setStatus("请输入至少一个语雀知识库地址", "error");
+      els.sources.focus();
+      return;
+    }
+    invalidatePreview();
+    els.previewBtn.disabled = true;
+    setStatus("正在读取语雀目录…", "");
+    requestJson("/api/tutorial/admin/yuque/preview", {
+      sources: sources,
+      libraryId: libraryId,
+      groupId: groupId,
+      cookies: getCookies()
+    }).then(function (data) {
+      renderPreview(data);
+    }).catch(function (err) {
+      setStatus((err && err.message) || "预览失败", "error");
+    }).then(function () {
+      els.previewBtn.disabled = false;
+    });
+  });
+
+  els.importBtn.addEventListener("click", function () {
+    if (!previewState || importing) return;
+    var libraryId = els.library.value;
+    var groupId = els.group.value;
+    var cookies = getCookies();
+    var docs = [];
+    (previewState.sources || []).forEach(function (source) {
+      if (source.error) return;
+      (source.docs || []).forEach(function (doc) {
+        if (doc.existing && doc.existing.published) return;
+        docs.push(doc);
+      });
+    });
+    if (!docs.length) {
+      setStatus("没有需要导入的文档", "");
+      return;
+    }
+    importing = true;
+    stopRequested = false;
+    els.previewBtn.disabled = true;
+    els.importBtn.disabled = true;
+    els.stopBtn.classList.remove("hidden");
+    els.stopBtn.disabled = false;
+    els.log.textContent = "";
+    els.log.classList.remove("hidden");
+    if (els.progress) {
+      els.progress.classList.remove("hidden");
+      els.progress.textContent = "准备导入 0/" + docs.length;
+    }
+    var created = 0, updated = 0, skipped = 0, failed = 0;
+    var index = 0;
+
+    function finish() {
+      importing = false;
+      els.stopBtn.classList.add("hidden");
+      els.previewBtn.disabled = false;
+      els.importBtn.disabled = false;
+      var summary = "导入结束：新建 " + created + " 篇，更新 " + updated + " 篇，跳过 " + skipped + " 篇，失败 " + failed + " 篇";
+      if (els.progress) els.progress.textContent = summary;
+      setStatus(stopRequested ? "已停止。" + summary : summary, failed > 0 ? "error" : "ok");
+      appendLog("====== " + summary + " ======");
+      if (els.log) els.log.scrollTop = els.log.scrollHeight;
+    }
+
+    function next() {
+      if (stopRequested || index >= docs.length) {
+        finish();
+        return;
+      }
+      var doc = docs[index];
+      var current = index + 1;
+      if (els.progress) els.progress.textContent = "正在导入 " + current + "/" + docs.length + "：" + doc.title;
+      setStatus("正在导入 " + current + "/" + docs.length + "：" + doc.title, "");
+      appendLog("→ [" + current + "/" + docs.length + "] " + doc.title);
+      requestJson("/api/tutorial/admin/yuque/import-doc", {
+        doc: {
+          namespace: doc.namespace,
+          bookSlug: doc.bookSlug,
+          bookId: doc.bookId,
+          bookName: doc.bookName,
+          sourceAuthor: doc.sourceAuthor,
+          docSlug: doc.docSlug,
+          title: doc.title,
+          sourceUrl: doc.sourceUrl,
+          existingSlug: doc.existing ? doc.existing.slug : ""
+        },
+        libraryId: libraryId,
+        groupId: groupId,
+        cookies: cookies
+      }).then(function (data) {
+        if (data.action === "created") {
+          created++;
+          appendLog("   + 新建草稿 " + data.slug + "（" + (data.title || doc.title) + "）");
+        } else if (data.action === "updated") {
+          updated++;
+          appendLog("   ↻ 更新草稿 " + data.slug + "（" + (data.title || doc.title) + "）");
+        } else {
+          skipped++;
+          appendLog("   - 跳过 " + (data.slug || "") + "：" + (data.reason || "无需处理"));
+        }
+      }).catch(function (err) {
+        failed++;
+        appendLog("   ✗ 失败：" + ((err && err.message) || err));
+      }).then(function () {
+        index++;
+        if (stopRequested || index >= docs.length) {
+          finish();
+        } else {
+          // 语雀对高频请求敏感：逐篇间隔 1.8s 起并加随机抖动，服务端还有额外节流与重试
+          setTimeout(next, 1800 + Math.floor(Math.random() * 600));
+        }
+      });
+    }
+
+    next();
+  });
+
+  els.stopBtn.addEventListener("click", function () {
+    stopRequested = true;
+    els.stopBtn.disabled = true;
+    setStatus("正在停止（等待当前文档完成）…", "");
+  });
+
+  els.library.addEventListener("change", function () {
+    fillGroups(DEFAULT_GROUP_TITLE);
+    invalidatePreview();
+    setStatus("", "");
+  });
+  els.group.addEventListener("change", function () {
+    invalidatePreview();
+    setStatus("", "");
+  });
+  els.sources.addEventListener("input", function () {
+    invalidatePreview();
+    setStatus("", "");
+  });
+
+  initTargets();
+})();
+</script>`;
+
+  return renderLayout({
+    title: "语雀导入 - 管理后台",
+    description: "管理员语雀知识库导入",
     body,
     isAdmin: true,
     unreadMessages: options.unreadMessages,

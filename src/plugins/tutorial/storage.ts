@@ -192,6 +192,8 @@ export interface TutorialSaveInput {
   title?: string;
   tags?: unknown;
   body?: string;
+  origin?: unknown;
+  source?: unknown;
 }
 
 export interface TutorialCreateInput {
@@ -202,6 +204,8 @@ export interface TutorialCreateInput {
   body?: string;
   library?: unknown;
   parentId?: unknown;
+  origin?: unknown;
+  source?: unknown;
 }
 
 export interface LibraryWithStats extends KnowledgeBase {
@@ -350,6 +354,28 @@ function normalizeSource(value: unknown): string {
   return typeof value === "string"
     ? value.trim().slice(0, MAX_SOURCE_URL_LENGTH)
     : "";
+}
+
+function parseDeclaration(
+  originInput: unknown,
+  sourceInput: unknown,
+): { origin: TutorialOrigin; source: string } {
+  let origin: TutorialOrigin;
+  if (originInput === undefined || originInput === null || originInput === "") {
+    origin = "original";
+  } else if (originInput === "original" || originInput === "reprint") {
+    origin = originInput;
+  } else {
+    throw new TutorialError("invalid-input", "文章声明只能是原创或转载");
+  }
+  if (origin === "original") return { origin, source: "" };
+  if (!isValidSourceUrl(sourceInput)) {
+    throw new TutorialError(
+      "invalid-input",
+      "转载来源地址必须以 http:// 或 https:// 开头",
+    );
+  }
+  return { origin, source: normalizeSource(sourceInput) };
 }
 
 function basePublishBlockReason(
@@ -2565,6 +2591,7 @@ export class TutorialStorage {
 
     await this.ensureReady();
     const authorName = normalizeAuthorName(input.authorName, author);
+    const declaration = parseDeclaration(input.origin, input.source);
     const authorDir = await this.resolveAuthorDirRaw(author, authorName);
     const existing = await this.getLocations(true);
 
@@ -2612,8 +2639,8 @@ export class TutorialStorage {
         authorName,
         tags: normalizeTags(input.tags),
         published: false,
-        origin: "original",
-        source: "",
+        origin: declaration.origin,
+        source: declaration.source,
         library: library.id,
         takedown: null,
         created: now,
@@ -2706,6 +2733,22 @@ export class TutorialStorage {
           ? existing.authorName
           : providedName || existing?.authorName || author;
       const created = existing?.created ?? now;
+      let origin = existing?.origin ?? "original";
+      let source = existing?.source ?? "";
+      if (input.origin !== undefined || input.source !== undefined) {
+        if (existing?.published) {
+          throw new TutorialError(
+            "invalid-input",
+            "已发布文章请通过发布设置修改原创/转载声明",
+          );
+        }
+        const declaration = parseDeclaration(
+          input.origin ?? existing?.origin ?? "original",
+          input.source,
+        );
+        origin = declaration.origin;
+        source = declaration.source;
+      }
       const newLibrary = existing
         ? null
         : await this.ensureDefaultLibrary(author, authorName);
@@ -2715,7 +2758,9 @@ export class TutorialStorage {
         existing.title === title &&
         sameTags(existing.tags, tags) &&
         existing.body === body &&
-        existing.authorName === authorName
+        existing.authorName === authorName &&
+        existing.origin === origin &&
+        existing.source === source
       ) {
         return { tutorial: existing, created: false };
       }
@@ -2727,8 +2772,8 @@ export class TutorialStorage {
         authorName,
         tags,
         published: existing?.published ?? false,
-        origin: existing?.origin ?? "original",
-        source: existing?.source ?? "",
+        origin,
+        source,
         library: existing?.library ?? newLibrary?.id ?? "",
         takedown: existing?.takedown ?? null,
         created,

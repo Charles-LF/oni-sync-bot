@@ -33,10 +33,12 @@ import {
   renderProfilePage,
   renderTermsPage,
   renderTrashPage,
+  renderYuqueImportPage,
   type AdminArticleItem,
   type AdminUserItem,
   type LibraryPlazaItem,
   type TocItem,
+  type YuqueLibraryTarget,
 } from "./render";
 import {
   filterPublicToc,
@@ -55,6 +57,12 @@ import {
   TutorialError,
   type TutorialStorage,
 } from "./storage";
+import {
+  extractYuqueDocs,
+  fetchYuqueAuthorName,
+  fetchYuqueBook,
+  fetchYuqueDocMarkdown,
+} from "./yuque";
 
 /** 与 Koa Router 实际上下文结构兼容的最小类型（便于单测注入假对象） */
 export interface RouteContext {
@@ -321,6 +329,34 @@ function headingText(token: any): string {
     }
   }
   return text.trim();
+}
+
+function collectGroupTargets(
+  nodes: LibraryTocNode[],
+  prefix = "",
+  out: Array<{ id: string; title: string; path: string }> = [],
+): Array<{ id: string; title: string; path: string }> {
+  for (const node of nodes || []) {
+    if (node.type !== "group") continue;
+    const path = prefix ? `${prefix} / ${node.title}` : node.title;
+    out.push({ id: node.id, title: node.title, path });
+    collectGroupTargets(node.children || [], path, out);
+  }
+  return out;
+}
+
+function findTocGroupById(
+  nodes: LibraryTocNode[],
+  id: string,
+  depth = 1,
+): { group: Extract<LibraryTocNode, { type: "group" }>; depth: number } | null {
+  for (const node of nodes || []) {
+    if (node.type !== "group") continue;
+    if (node.id === id) return { group: node, depth };
+    const found = findTocGroupById(node.children || [], id, depth + 1);
+    if (found) return found;
+  }
+  return null;
 }
 
 /** 公开知识库目录：只保留已发布文档，并兜底补入未挂到目录树的文档 */
@@ -616,9 +652,9 @@ export function registerTutorialRoutes(
     return Number.isFinite(pageRaw) && pageRaw > 0 ? Math.floor(pageRaw) : 1;
   };
 
-  // 知识库广场首页
+  // 知识库广场
   router.get(
-    "/tutorials",
+    "/tutorial/kbs",
     wrapHtml(async (c) => {
       const q = queryString(c.query?.q).trim().slice(0, 100);
       const rawSort = queryString(c.query?.sort) || "updated";
@@ -721,36 +757,35 @@ export function registerTutorialRoutes(
     }),
   );
 
-  // 全部文章列表（保留原博客列表的搜索 / 排序 / 标签 / 作者功能）
-  router.get(
-    "/tutorial/articles",
-    wrapHtml(async (c) => {
-      const q = queryString(c.query?.q);
-      const sort = queryString(c.query?.sort);
-      const order = queryString(c.query?.order);
-      const tag = queryString(c.query?.tag);
-      const author = queryString(c.query?.author);
-      const result = await catalog.list({
-        q,
-        sort,
-        order,
-        tag,
-        author,
-        page: pageFor(c),
-        pageSize: pageSizeFor(),
-      });
-      sendHtml(
-        c,
-        200,
-        renderListPage(result, {
-          isAdmin: viewerIsAdmin(c),
-          adminIds: adminIdList,
-          unreadMessages: await unreadFor(c),
-          loggedIn: Boolean(currentSession(c)),
-        }),
-      );
-    }),
-  );
+  // 文章首页 `/tutorials`（并把旧路径 `/tutorial/articles` 保留为兼容别名）
+  const articleListHandler = wrapHtml(async (c) => {
+    const q = queryString(c.query?.q);
+    const sort = queryString(c.query?.sort);
+    const order = queryString(c.query?.order);
+    const tag = queryString(c.query?.tag);
+    const author = queryString(c.query?.author);
+    const result = await catalog.list({
+      q,
+      sort,
+      order,
+      tag,
+      author,
+      page: pageFor(c),
+      pageSize: pageSizeFor(),
+    });
+    sendHtml(
+      c,
+      200,
+      renderListPage(result, {
+        isAdmin: viewerIsAdmin(c),
+        adminIds: adminIdList,
+        unreadMessages: await unreadFor(c),
+        loggedIn: Boolean(currentSession(c)),
+      }),
+    );
+  });
+  router.get("/tutorials", articleListHandler);
+  router.get("/tutorial/articles", articleListHandler);
 
   // 知识库公开页：目录树 + 公开文档
   router.get(
@@ -1249,6 +1284,83 @@ export function registerTutorialRoutes(
   );
 
   // ------------------------------------------------------------ 管理后台
+
+  const parseCookiesInput = (value: unknown): string => {
+    if (typeof value !== "string") return "";
+    const text = value.trim();
+    if (!text) return "";
+    if (text.length > 20_000) {
+      throw new TutorialError("invalid-input", "Cookie 内容过长");
+    }
+    return text;
+  };
+
+  const resolveYuqueTarget = async (
+    libraryIdInput: unknown,
+    groupIdInput: unknown,
+  ) => {
+    const libraryId =
+      typeof libraryIdInput === "string" ? libraryIdInput.trim() : "";
+    if (!isValidLibraryId(libraryId)) {
+      throw new TutorialError("invalid-input", "无效的目标知识库");
+    }
+    const groupId =
+      typeof groupIdInput === "string" ? groupIdInput.trim() : "";
+    if (!groupId) {
+      throw new TutorialError("invalid-input", "请选择目标分组");
+    }
+    const library = await storage.getLibrary(libraryId);
+    if (!library) {
+      throw new TutorialError("not-found", "目标知识库不存在");
+    }
+    const found = findTocGroupById(library.toc, groupId);
+    if (!found) {
+      throw new TutorialError("invalid-input", "目标分组不存在，请重新选择");
+    }
+    if (found.depth >= 4) {
+      throw new TutorialError(
+        "invalid-input",
+        "目标分组层级过深（文档最多 4 层）",
+      );
+    }
+    return { library, group: found.group, groupDepth: found.depth };
+  };
+
+  router.get(
+    "/tutorial/admin/yuque",
+    wrapHtml(async (c) => {
+      const session = requireAdminPage(c);
+      if (!session) return;
+      const [libraries, unread] = await Promise.all([
+        storage.listLibraries(),
+        storage
+          .getUnreadMessageCount(session.userId)
+          .catch(() => 0),
+      ]);
+      const targets: YuqueLibraryTarget[] = libraries.map((library) => ({
+        id: library.id,
+        name: library.name,
+        owner: library.owner,
+        ownerName: library.ownerName,
+        groups: collectGroupTargets(library.toc),
+      }));
+      const defaultLibrary =
+        libraries.find((library) => library.id === "v1s7axx") ||
+        libraries[0];
+      sendHtml(
+        c,
+        200,
+        renderYuqueImportPage({
+          adminId: session.userId,
+          libraries: targets,
+          defaultLibraryId: defaultLibrary?.id || "",
+          defaultGroupTitle: "转载文章",
+          adminIds: adminIdList,
+          unreadMessages: unread,
+        }),
+      );
+    }),
+  );
 
   router.get(
     "/tutorial/admin",
@@ -1755,6 +1867,257 @@ export function registerTutorialRoutes(
   );
 
   // ------------------------------------------------------------ 管理员 API
+
+  // 语雀导入：预览目录（只读取语雀知识库目录，不抓正文）
+  router.post(
+    "/api/tutorial/admin/yuque/preview",
+    wrapApi(async (c) => {
+      const admin = requireAdminApi(c);
+      if (!admin) return;
+      const body = parseBody(c);
+      if (!body) {
+        sendJson(c, 400, { ok: false, error: "请求体必须是 JSON 对象" });
+        return;
+      }
+      let rawSources: string[] = [];
+      if (Array.isArray(body.sources)) {
+        rawSources = body.sources.map((item) => String(item ?? "").trim());
+      } else if (typeof body.sources === "string") {
+        rawSources = body.sources
+          .split(/\r?\n/)
+          .map((line) => line.trim());
+      }
+      const sources = [
+        ...new Set(rawSources.filter((line) => line && !line.startsWith("#"))),
+      ];
+      if (sources.length === 0) {
+        sendJson(c, 400, { ok: false, error: "请填写至少一个语雀知识库地址" });
+        return;
+      }
+      if (sources.length > 30) {
+        sendJson(c, 400, { ok: false, error: "一次最多预览 30 个知识库" });
+        return;
+      }
+      const cookies = parseCookiesInput(body.cookies);
+      const target = await resolveYuqueTarget(body.libraryId, body.groupId);
+      const tutorials = await storage.scanAll();
+      const existingBySource = new Map<string, (typeof tutorials)[number]>();
+      for (const tutorial of tutorials) {
+        if (!tutorial.source) continue;
+        const previous = existingBySource.get(tutorial.source);
+        if (!previous || (!previous.published && tutorial.published)) {
+          existingBySource.set(tutorial.source, tutorial);
+        }
+      }
+
+      const seenDocUrls = new Set<string>();
+      const sourceResults: any[] = [];
+      let totalDocs = 0;
+      for (const raw of sources) {
+        try {
+          const book = await fetchYuqueBook(raw, { cookies });
+          const sourceAuthor =
+            book.userName ||
+            (await fetchYuqueAuthorName(book.source.namespace, { cookies }));
+          const docs = extractYuqueDocs(book);
+          const docsOut: any[] = [];
+          for (const doc of docs) {
+            if (seenDocUrls.has(doc.sourceUrl)) continue;
+            seenDocUrls.add(doc.sourceUrl);
+            const existing = existingBySource.get(doc.sourceUrl);
+            docsOut.push({
+              docSlug: doc.docSlug,
+              title: doc.title,
+              sourceUrl: doc.sourceUrl,
+              level: doc.level,
+              namespace: book.source.namespace,
+              bookSlug: book.source.bookSlug,
+              bookId: book.bookId,
+              bookName: book.bookName,
+              sourceAuthor,
+              existing: existing
+                ? {
+                    slug: existing.slug,
+                    published: existing.published,
+                    library: existing.library,
+                  }
+                : null,
+            });
+          }
+          totalDocs += docsOut.length;
+          sourceResults.push({
+            url: raw,
+            namespace: book.source.namespace,
+            bookSlug: book.source.bookSlug,
+            bookId: book.bookId,
+            bookName: book.bookName,
+            sourceAuthor,
+            docCount: docsOut.length,
+            docs: docsOut,
+          });
+        } catch (error) {
+          sourceResults.push({
+            url: raw,
+            error: (error as Error)?.message || String(error),
+          });
+        }
+      }
+      sendJson(c, 200, {
+        ok: true,
+        library: { id: target.library.id, name: target.library.name },
+        group: { id: target.group.id, title: target.group.title },
+        totalDocs,
+        sources: sourceResults,
+      });
+    }),
+  );
+
+  // 语雀导入：读取单篇正文并保存为草稿（由管理页逐篇调用，便于显示进度/断点续跑）
+  router.post(
+    "/api/tutorial/admin/yuque/import-doc",
+    wrapApi(async (c) => {
+      const admin = requireAdminApi(c);
+      if (!admin) return;
+      const body = parseBody(c);
+      if (!body) {
+        sendJson(c, 400, { ok: false, error: "请求体必须是 JSON 对象" });
+        return;
+      }
+      const doc =
+        body.doc && typeof body.doc === "object" && !Array.isArray(body.doc)
+          ? (body.doc as Record<string, unknown>)
+          : {};
+      const docSlug =
+        typeof doc.docSlug === "string" ? doc.docSlug.trim() : "";
+      if (!/^[A-Za-z0-9_-]{1,120}$/.test(docSlug)) {
+        sendJson(c, 400, { ok: false, error: "无效的语雀文档标识" });
+        return;
+      }
+      const bookId = String(doc.bookId ?? "").trim();
+      if (!/^\d+$/.test(bookId)) {
+        sendJson(c, 400, { ok: false, error: "无效的语雀知识库 id" });
+        return;
+      }
+      const sourceUrl =
+        typeof doc.sourceUrl === "string" ? doc.sourceUrl.trim() : "";
+      if (
+        !/^https?:\/\//i.test(sourceUrl) ||
+        sourceUrl.length > 2000
+      ) {
+        sendJson(c, 400, { ok: false, error: "无效的原文地址" });
+        return;
+      }
+      const title = String(doc.title ?? "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 200);
+      if (!title) {
+        sendJson(c, 400, { ok: false, error: "缺少文档标题" });
+        return;
+      }
+      const existingSlug =
+        typeof doc.existingSlug === "string" ? doc.existingSlug.trim() : "";
+      const cookies = parseCookiesInput(body.cookies);
+      const target = await resolveYuqueTarget(body.libraryId, body.groupId);
+
+      let existing: Awaited<ReturnType<TutorialStorage["readBySlug"]>> = null;
+      if (existingSlug) {
+        if (!isValidSlug(existingSlug)) {
+          sendJson(c, 400, { ok: false, error: "无效的已有文章标识" });
+          return;
+        }
+        existing = await storage.readBySlug(existingSlug);
+        if (!existing) {
+          sendJson(c, 400, {
+            ok: false,
+            error: "已有草稿不存在，请重新预览后再导入",
+          });
+          return;
+        }
+        if (existing.source !== sourceUrl) {
+          sendJson(c, 400, {
+            ok: false,
+            error: "已有文章与原网址不匹配，请重新预览后再导入",
+          });
+          return;
+        }
+        if (existing.published) {
+          sendJson(c, 200, {
+            ok: true,
+            action: "skipped",
+            reason: "文章已发布，跳过",
+            slug: existing.slug,
+            title: existing.title,
+          });
+          return;
+        }
+        if (existing.library && existing.library !== target.library.id) {
+          sendJson(c, 200, {
+            ok: true,
+            action: "skipped",
+            reason: "同源文章在其它知识库，跳过",
+            slug: existing.slug,
+            title: existing.title,
+          });
+          return;
+        }
+      }
+
+      let markdown: string;
+      try {
+        markdown = await fetchYuqueDocMarkdown(bookId, docSlug, { cookies });
+      } catch (error) {
+        sendJson(c, 502, {
+          ok: false,
+          error: `读取语雀文档失败：${(error as Error)?.message || String(error)}`,
+        });
+        return;
+      }
+      if (Buffer.byteLength(markdown, "utf8") > 2 * 1024 * 1024) {
+        sendJson(c, 413, {
+          ok: false,
+          error: "语雀文档正文超过 2MB 限制，无法导入",
+        });
+        return;
+      }
+
+      if (existing) {
+        const saved = await storage.save({
+          slug: existing.slug,
+          author: existing.author,
+          authorName: existing.authorName,
+          title,
+          body: markdown,
+          origin: "reprint",
+          source: sourceUrl,
+        });
+        sendJson(c, 200, {
+          ok: true,
+          action: "updated",
+          slug: saved.tutorial.slug,
+          title: saved.tutorial.title,
+        });
+        return;
+      }
+
+      const created = await storage.create({
+        author: target.library.owner,
+        authorName: target.library.ownerName || target.library.owner,
+        title,
+        body: markdown,
+        library: target.library.id,
+        parentId: target.group.id,
+        origin: "reprint",
+        source: sourceUrl,
+      });
+      sendJson(c, 200, {
+        ok: true,
+        action: "created",
+        slug: created.slug,
+        title: created.title,
+      });
+    }),
+  );
 
   router.post(
     "/api/tutorial/admin/comments/delete",

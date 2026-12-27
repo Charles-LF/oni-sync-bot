@@ -108,7 +108,7 @@
 ### 📚 教程系统
 
 - **纯文件系统存储** — 数据位于 `data/tutorials/<作者目录>/<文章id>/index.md` 与 `assets/`；知识库目录树保存在 `data/tutorials/.libraries/<id>.json`，封禁记录保存在 `.bans.json`，不新增数据库表；旧版扁平 `<slug>.md` 与没有 `library` 字段的旧文章会自动迁移到作者默认知识库
-- **语雀式知识库** — 个人知识库（公开可读）：知识库 → 多层目录树（分组 / 文档可嵌套，最多 4 层，手动排序）→ 文档；`/tutorials` 为知识库广场，`/tutorial/kb/:id` 为知识库页，`/tutorial/articles` 为全部文章（保留搜索 / 排序 / 标签 / 作者 / 分页）；文章页左侧展示所属知识库目录树与上下篇
+- **语雀式知识库** — 个人知识库（公开可读）：知识库 → 多层目录树（分组 / 文档可嵌套，最多 4 层，手动排序）→ 文档；`/tutorials` 首页为文章列表（搜索 / 排序 / 标签 / 作者 / 分页），`/tutorial/kbs` 为知识库广场，`/tutorial/kb/:id` 为知识库页，`/tutorial/articles` 保留为旧地址兼容；文章页左侧展示所属知识库目录树与上下篇
 - **可视化编辑** — `/tutorial/edit` 使用 Vditor（CDN + SRI），默认所见即所得并保留分屏预览；支持知识库切换 / 新建 / 设置、目录整理（拖拽排序 / 拖入分组 / 拖到最外层，按钮上移 / 下移 / 嵌套 / 移出，新建分组可选父分组；目录节点上限 500，支持 30+ 个分组）、文档移动、自动保存、本地草稿、图片上传与浏览器端压缩、移动端抽屉侧栏、工具栏悬停提示
 - **语雀 Markdown 粘贴兼容** — 直接粘贴语雀 Markdown 时按 Markdown 解析（保留标题 / 段落 / 换行与图片）；外链图片自动加 `no-referrer`，绕过语雀图床的 Referer 防盗链，在编辑器与公开页均可显示
 - **设备码登录** — 登录页显示 8 位登录码，QQ 发送 `确认登录 <登录码>` 后按发送者 `userId` 签发 30 天 session；已登录时访问登录页会直接跳转编辑器；个人中心、编辑器与顶部导航支持退出登录（销毁服务端 session 并清除 cookie）
@@ -117,6 +117,7 @@
 - **发布校验** — 默认标题「未命名教程」或空正文不允许发布；已发布文章不能保存为空
 - **协议与声明** — `/tutorial/terms` 用户协议、`/tutorial/license` 授权协议（CC BY-NC 4.0）；发布时原创需勾选同意授权协议，转载需填写 `http://` / `https://` 来源地址；公开文章顶部展示原创 / 转载提示框，已发布文章可修改声明
 - **管理员与封禁** — `tutorialAdminIds` 配置管理员（网站内显示「管理员」标识）；管理员可在 `/tutorial/admin` 下架任意文章（填写原因，文章按作者下架处理；作者需在编辑器确认原因后才能重新发布）、封禁用户；封禁用户仍可创建/编辑草稿与下架文章，但不能发布或编辑已发布文章；`/tutorial/admin/banned` 单独查看封禁用户并解封
+- **管理员语雀导入** — `/tutorial/admin/yuque` 选择目标知识库与分组，填写多个公开语雀知识库地址后先预览再逐篇导入草稿；服务器直接解析语雀公开目录与 Markdown 接口，无需浏览器和 token，公开源不需要 Cookie（登录可见源可临时填 Cookie，不保存）；导入文章写入 `origin: reprint` + 原网址 `source`，平铺追加到所选分组，已有草稿更新、已发布文章跳过
 - **评论与站内信** — 登录用户可在已发布文章下评论并回复评论；文章作者、被回复者会收到站内信；管理员下架文章、封禁/解封用户也会发送站内信；`/tutorial/messages` 查看站内信与未读数量并标记已读；封禁用户不能发表评论；管理员可在文章页删除任意评论（连同其下回复）
 - **全站页脚** — 公开页与编辑器统一展示协议入口及备案号 `蜀ICP备2023018608号`
 
@@ -435,9 +436,10 @@ koishi reload caddy      # 热加载；koishi reload 会回退为重启
 | `/gg/:id`   | GET                | 跳转至 `main_site` 对应页面（标题自动编码，附带 `?variant=zh`） |
 | `/bw/:id`   | GET                | 跳转至 `bwiki_site` 对应页面                                |
 | `/ggwiki/*` | 任意（`server.use`）| 原样转发到 `main_site`，保留查询参数；带路径遍历与字符校验   |
-| `/tutorials` | GET               | 知识库广场（公开知识库卡片、搜索 / 排序 / 分页）            |
-| `/教程`、`/tutorial` | GET       | 302 跳转到知识库广场 `/tutorials`                          |
-| `/tutorial/articles` | GET        | 全部文章列表（搜索 / 排序 / 标签 / 作者 / 分页）            |
+| `/tutorials` | GET               | 首页文章列表（搜索 / 排序 / 标签 / 作者 / 分页）            |
+| `/教程`、`/tutorial` | GET       | 302 跳转到文章首页 `/tutorials`                            |
+| `/tutorial/kbs` | GET             | 知识库广场（公开知识库卡片、搜索 / 排序 / 分页）            |
+| `/tutorial/articles` | GET        | 旧文章列表地址兼容（同 `/tutorials`）                      |
 | `/tutorial/kb/:id` | GET             | 知识库公开页（目录树 + 已发布文档）                        |
 | `/tutorials/:id` | GET           | 文档公开页（知识库目录树 / Markdown / 目录 / 灯箱）        |
 | `/tutorials/:id/assets/:file` | GET | 教程图片（草稿仅作者可读；已发布公开并长缓存）            |
@@ -445,12 +447,14 @@ koishi reload caddy      # 热加载；koishi reload 会回退为重启
 | `/tutorial/license` | GET            | 授权协议页面（CC BY-NC 4.0）                               |
 | `/tutorial/login` | GET             | 设备码登录页 / 已登录自动跳转 `/tutorial/edit`             |
 | `/tutorial/login/status` | GET      | 登录页轮询：确认后签发 session                             |
-| `/tutorial/logout` | GET / POST     | 退出登录：销毁 session 并清除 cookie，跳转知识库广场       |
+| `/tutorial/logout` | GET / POST     | 退出登录：销毁 session 并清除 cookie，跳转文章首页         |
 | `/tutorial/edit` | GET              | 知识库编辑器（校验 cookie）                                |
 | `/tutorial/me` | GET                | 个人中心（查看 userId / 名称 / 管理员身份、上传头像）      |
 | `/tutorial/trash` | GET             | 个人回收站（5 天内可恢复）                                 |
 | `/tutorial/admin` | GET             | 管理后台（文章下架、用户封禁；需要管理员）                 |
 | `/tutorial/admin/banned` | GET      | 封禁用户列表与解封（需要管理员）                           |
+| `/tutorial/admin/yuque` | GET      | 管理员语雀导入页（预览 / 逐篇导入草稿）                    |
+| `/api/tutorial/admin/yuque/*` | POST | 语雀目录预览、单篇文档抓取并导入草稿（需要管理员）         |
 | `/tutorial/messages` | GET          | 站内信列表（需登录）                                       |
 | `/tutorial/messages/read` | GET     | 标记站内信已读并跳转（`?all=1` 全部已读）                  |
 | `/api/tutorial/*` | GET / POST      | 知识库 / 文档 / 评论回复 / 发布 / 声明 / 回收站 / 图片头像 / 管理员下架与封禁解封（均校验 cookie、作者归属或管理员身份） |
@@ -686,6 +690,7 @@ src/
 │   │   ├── router.ts         # 知识库广场 / 知识库 / 登录 / 编辑 / 管理后台 / API 路由
 │   │   ├── storage.ts        # 文章存储 / 知识库与目录树 / 评论 / 站内信 / 下架与封禁 / 原子写 / 回收站 / 历史版本 / 头像
 │   │   ├── libraries.ts      # 知识库与目录树数据模型、校验与树操作
+│   │   ├── yuque.ts          # 语雀公开知识库目录 / Markdown 读取（管理员导入）
 │   │   ├── search.ts         # 教程目录、搜索、排序与筛选缓存
 │   │   ├── markdown.ts       # 任务清单与代码块渲染规则
 │   │   ├── sanitize.ts       # 公开文章页原始 HTML 白名单过滤

@@ -12,6 +12,10 @@ import {
 import { TutorialCatalog } from "../src/plugins/tutorial/search";
 import { TutorialStorage } from "../src/plugins/tutorial/storage";
 
+// 测试里不等待语雀真实节流/退避，必要时由单测显式传入选项
+process.env.YUQUE_MIN_INTERVAL_MS = "0";
+process.env.YUQUE_RETRY_BASE_MS = "0";
+
 interface ResponseLike {
   status: number;
   headers: Record<string, string>;
@@ -233,8 +237,13 @@ describe("tutorial/router 公开博客", () => {
     });
     assert.ok(String(sortedPage2.body).includes("自动化入门"));
 
-    // 首页现在是知识库广场：展示已发布的知识库，而不是文章列表
-    const plaza = await ctx.call("GET", "/tutorials");
+    // 首页恢复文章列表；知识库广场在 /tutorial/kbs
+    const homeArticles = await ctx.call("GET", "/tutorials");
+    assert.equal(homeArticles.status, 200);
+    assert.ok(String(homeArticles.body).includes("post-card-link"));
+    assert.ok(String(homeArticles.body).includes("自动化入门"));
+    assert.ok(String(homeArticles.body).includes('action="/tutorials"'));
+    const plaza = await ctx.call("GET", "/tutorial/kbs");
     assert.equal(plaza.status, 200);
     const plazaHtml = String(plaza.body);
     assert.ok(plazaHtml.includes("缺氧知识库"));
@@ -1307,7 +1316,7 @@ describe("tutorial/router 知识库模式", () => {
     });
     assert.equal(forbiddenCreate.status, 403);
 
-    const plaza = await ctx.call("GET", "/tutorials");
+    const plaza = await ctx.call("GET", "/tutorial/kbs");
     assert.equal(plaza.status, 200);
     const plazaHtml = String(plaza.body);
     assert.ok(plazaHtml.includes("电力系统"));
@@ -1684,7 +1693,7 @@ describe("tutorial/router 管理员与封禁", () => {
       params: { slug: doc.slug },
     });
     assert.ok(String(article.body).includes("管理员"));
-    const plaza = await ctx.call("GET", "/tutorials");
+    const plaza = await ctx.call("GET", "/tutorial/kbs");
     assert.ok(String(plaza.body).includes("role-badge admin"));
 
     for (const [method, path, body] of [
@@ -1966,5 +1975,299 @@ describe("tutorial/router 管理员与封禁", () => {
     assert.notEqual(newCookie, cookie);
     const meAgain = await ctx.call("GET", "/tutorial/me", { cookie: newCookie });
     assert.equal(meAgain.status, 200);
+  });
+});
+
+describe("tutorial/router 管理员语雀导入", () => {
+  it("管理员导入页可预览语雀目录并逐篇导入为草稿，重复导入更新、已发布跳过", async () => {
+    const ctx = await setup({ adminIds: ["admin-1"] });
+    const adminCookie = await login(ctx, "admin-1", "Admin");
+    const userCookie = await login(ctx, "u1", "Dave");
+    const library = await ctx.storage.createLibrary("admin-1", "Admin", {
+      name: "Charles",
+    });
+    await ctx.storage.saveLibraryToc(library.id, "admin-1", [
+      {
+        id: "group-reprint",
+        type: "group",
+        title: "转载文章",
+        children: [],
+      },
+    ]);
+
+    const page = await ctx.call("GET", "/tutorial/admin/yuque", {
+      cookie: adminCookie,
+    });
+    assert.equal(page.status, 200);
+    const pageHtml = String(page.body);
+    assert.ok(pageHtml.includes("语雀导入"));
+    assert.ok(pageHtml.includes('id="yuque-library"'));
+    assert.ok(pageHtml.includes('id="yuque-group"'));
+    assert.ok(pageHtml.includes('id="yuque-sources"'));
+    assert.ok(pageHtml.includes("转载文章"));
+    assert.ok(pageHtml.includes(library.id));
+    const pageScripts = [...pageHtml.matchAll(/<script>\n([\s\S]*?)\n<\/script>/g)];
+    assert.ok(pageScripts.length >= 1);
+    for (const script of pageScripts) {
+      assert.doesNotThrow(() => new Function(script[1]), "语雀导入页脚本语法应正确");
+    }
+    assert.equal(
+      (await ctx.call("GET", "/tutorial/admin/yuque", { cookie: userCookie })).status,
+      403,
+    );
+    assert.equal((await ctx.call("GET", "/tutorial/admin/yuque")).status, 401);
+
+    const encodeAppData = (data: unknown) =>
+      `<!doctype html><html><body><script>window.appData = JSON.parse(decodeURIComponent("${encodeURIComponent(
+        JSON.stringify(data),
+      )}"));</script></body></html>`;
+    const kbHtml = encodeAppData({
+      book: {
+        id: 42098568,
+        slug: "book1",
+        name: "水星记",
+        toc: [
+          { type: "TITLE", title: "专题一" },
+          { type: "DOC", title: "文档 A", url: "doc-a", level: 1 },
+          { type: "DOC", title: "文档 B", url: "doc-b", level: 1 },
+        ],
+      },
+    });
+    const userHtml = encodeAppData({
+      user: { name: "随心" },
+      book: { id: 1, toc: [] },
+    });
+    let docABody = "## 文档 A\n\n正文 A <font style=\"background-color:#FBDE28;\">高亮</font>";
+    const docB = "## 文档 B\n\n正文 B";
+    const seenCookies: string[] = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: any, init: any) => {
+      const url = String(input);
+      const headers = { ...(init?.headers || {}) };
+      if (headers.Cookie) seenCookies.push(String(headers.Cookie));
+      if (url === "https://www.yuque.com/user1/book1") {
+        return new Response(kbHtml, { status: 200 });
+      }
+      if (url === "https://www.yuque.com/user1") {
+        return new Response(userHtml, { status: 200 });
+      }
+      if (url.startsWith("https://www.yuque.com/api/docs/doc-a?")) {
+        return new Response(JSON.stringify({ data: { sourcecode: docABody } }), {
+          status: 200,
+        });
+      }
+      if (url.startsWith("https://www.yuque.com/api/docs/doc-b?")) {
+        return new Response(JSON.stringify({ data: { sourcecode: docB } }), {
+          status: 200,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const unauth = await ctx.call("POST", "/api/tutorial/admin/yuque/preview", {
+        body: { sources: ["https://www.yuque.com/user1/book1"] },
+      });
+      assert.equal(unauth.status, 401);
+      const forbidden = await ctx.call("POST", "/api/tutorial/admin/yuque/preview", {
+        cookie: userCookie,
+        body: { sources: ["https://www.yuque.com/user1/book1"] },
+      });
+      assert.equal(forbidden.status, 403);
+
+      const noSources = await ctx.call("POST", "/api/tutorial/admin/yuque/preview", {
+        cookie: adminCookie,
+        body: { sources: [], libraryId: library.id, groupId: "group-reprint" },
+      });
+      assert.equal(noSources.status, 400);
+      const badGroup = await ctx.call("POST", "/api/tutorial/admin/yuque/preview", {
+        cookie: adminCookie,
+        body: {
+          sources: ["https://www.yuque.com/user1/book1"],
+          libraryId: library.id,
+          groupId: "missing-group",
+        },
+      });
+      assert.equal(badGroup.status, 400);
+
+      const preview = await ctx.call("POST", "/api/tutorial/admin/yuque/preview", {
+        cookie: adminCookie,
+        body: {
+          sources: ["https://www.yuque.com/user1/book1"],
+          libraryId: library.id,
+          groupId: "group-reprint",
+          cookies: "yuque=test-cookie",
+        },
+      });
+      assert.equal(preview.status, 200);
+      const previewData = JSON.parse(String(preview.body));
+      assert.equal(previewData.totalDocs, 2);
+      assert.equal(previewData.sources[0].bookName, "水星记");
+      assert.equal(previewData.sources[0].sourceAuthor, "随心");
+      assert.deepEqual(
+        previewData.sources[0].docs.map((doc: any) => doc.docSlug),
+        ["doc-a", "doc-b"],
+      );
+      assert.equal(previewData.sources[0].docs[0].existing, null);
+      const docA = previewData.sources[0].docs[0];
+      const docBItem = previewData.sources[0].docs[1];
+      assert.ok(seenCookies.includes("yuque=test-cookie"));
+
+      const created = await ctx.call("POST", "/api/tutorial/admin/yuque/import-doc", {
+        cookie: adminCookie,
+        body: {
+          doc: { ...docA, existingSlug: "" },
+          libraryId: library.id,
+          groupId: "group-reprint",
+          cookies: "yuque=test-cookie",
+        },
+      });
+      assert.equal(created.status, 200);
+      const createdData = JSON.parse(String(created.body));
+      assert.equal(createdData.action, "created");
+      const slugA = createdData.slug;
+      assert.match(slugA, /^[a-z0-9]{7}$/);
+      const tutorialA = await ctx.storage.readBySlug(slugA);
+      assert.ok(tutorialA);
+      assert.equal(tutorialA!.published, false);
+      assert.equal(tutorialA!.origin, "reprint");
+      assert.equal(tutorialA!.source, docA.sourceUrl);
+      assert.equal(tutorialA!.library, library.id);
+      assert.equal(tutorialA!.author, "admin-1");
+      assert.equal(tutorialA!.title, "文档 A");
+      assert.ok(tutorialA!.body.includes("正文 A"));
+      assert.ok(tutorialA!.body.includes('<font style="background-color:#FBDE28;">高亮</font>'));
+      let libNow = await ctx.storage.getLibrary(library.id);
+      let group = libNow!.toc.find(
+        (node: any) => node.type === "group" && node.id === "group-reprint",
+      ) as any;
+      assert.deepEqual(group.children.map((node: any) => node.slug), [slugA]);
+      assert.equal(
+        JSON.stringify(libNow!.toc).includes("TITLE") === false,
+        true,
+        "预览与导入目录都应是平铺文档",
+      );
+
+      // 修改正文后重新预览：识别已有草稿并更新，不重复创建
+      docABody = "## 文档 A\n\n正文 A2";
+      const previewAgain = JSON.parse(
+        String(
+          (
+            await ctx.call("POST", "/api/tutorial/admin/yuque/preview", {
+              cookie: adminCookie,
+              body: {
+                sources: ["https://www.yuque.com/user1/book1"],
+                libraryId: library.id,
+                groupId: "group-reprint",
+              },
+            })
+          ).body,
+        ),
+      );
+      assert.equal(previewAgain.sources[0].docs[0].existing.slug, slugA);
+      assert.equal(previewAgain.sources[0].docs[0].existing.published, false);
+      const updated = await ctx.call("POST", "/api/tutorial/admin/yuque/import-doc", {
+        cookie: adminCookie,
+        body: {
+          doc: { ...previewAgain.sources[0].docs[0], existingSlug: slugA },
+          libraryId: library.id,
+          groupId: "group-reprint",
+        },
+      });
+      assert.equal(updated.status, 200);
+      assert.equal(JSON.parse(String(updated.body)).action, "updated");
+      assert.ok((await ctx.storage.readBySlug(slugA))!.body.includes("正文 A2"));
+      libNow = await ctx.storage.getLibrary(library.id);
+      group = libNow!.toc.find(
+        (node: any) => node.type === "group" && node.id === "group-reprint",
+      ) as any;
+      assert.equal(group.children.length, 1);
+
+      // 已发布文章：预览标记已发布，导入时跳过
+      await ctx.storage.setPublished(slugA, "admin-1", true, {
+        origin: "reprint",
+        source: docA.sourceUrl,
+        requireDeclaration: true,
+      });
+      const previewPublished = JSON.parse(
+        String(
+          (
+            await ctx.call("POST", "/api/tutorial/admin/yuque/preview", {
+              cookie: adminCookie,
+              body: {
+                sources: ["https://www.yuque.com/user1/book1"],
+                libraryId: library.id,
+                groupId: "group-reprint",
+              },
+            })
+          ).body,
+        ),
+      );
+      assert.equal(previewPublished.sources[0].docs[0].existing.published, true);
+      docABody = "## 文档 A\n\n不应覆盖已发布内容";
+      const skipped = await ctx.call("POST", "/api/tutorial/admin/yuque/import-doc", {
+        cookie: adminCookie,
+        body: {
+          doc: { ...previewPublished.sources[0].docs[0], existingSlug: slugA },
+          libraryId: library.id,
+          groupId: "group-reprint",
+        },
+      });
+      assert.equal(skipped.status, 200);
+      assert.equal(JSON.parse(String(skipped.body)).action, "skipped");
+      assert.ok(!(await ctx.storage.readBySlug(slugA))!.body.includes("不应覆盖"));
+
+      // 导入第二篇新文档
+      const createdB = await ctx.call("POST", "/api/tutorial/admin/yuque/import-doc", {
+        cookie: adminCookie,
+        body: {
+          doc: { ...docBItem, existingSlug: "" },
+          libraryId: library.id,
+          groupId: "group-reprint",
+        },
+      });
+      assert.equal(createdB.status, 200);
+      assert.equal(JSON.parse(String(createdB.body)).action, "created");
+      libNow = await ctx.storage.getLibrary(library.id);
+      group = libNow!.toc.find(
+        (node: any) => node.type === "group" && node.id === "group-reprint",
+      ) as any;
+      assert.equal(group.children.length, 2);
+
+      // 参数校验与语雀读取失败
+      for (const badDoc of [
+        { ...docA, docSlug: "bad slug", existingSlug: "" },
+        { ...docA, bookId: "abc", existingSlug: "" },
+        { ...docA, sourceUrl: "javascript:alert(1)", existingSlug: "" },
+      ]) {
+        const bad = await ctx.call("POST", "/api/tutorial/admin/yuque/import-doc", {
+          cookie: adminCookie,
+          body: { doc: badDoc, libraryId: library.id, groupId: "group-reprint" },
+        });
+        assert.equal(bad.status, 400);
+      }
+      const missingDoc = await ctx.call("POST", "/api/tutorial/admin/yuque/import-doc", {
+        cookie: adminCookie,
+        body: {
+          doc: {
+            namespace: "user1",
+            bookSlug: "book1",
+            bookId: "42098568",
+            bookName: "水星记",
+            sourceAuthor: "随心",
+            docSlug: "doc-missing",
+            title: "不存在",
+            sourceUrl: "https://www.yuque.com/user1/book1/doc-missing",
+            existingSlug: "",
+          },
+          libraryId: library.id,
+          groupId: "group-reprint",
+        },
+      });
+      assert.equal(missingDoc.status, 502);
+      assert.ok(String(missingDoc.body).includes("读取语雀文档失败"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
