@@ -53,6 +53,26 @@ describe("tutorial/公开页 HTML 白名单", () => {
     assert.ok(!html.includes("onload"));
   });
 
+  it("语雀 Markdown 的标题、高亮与外链图片可正常渲染，外链图片不发送 Referer", () => {
+    const html = md.render(
+      [
+        '## <font style="color:#000000;background-color:#FBDE28;">作者：随心</font>',
+        '#### <font style="background-color:#FBDE28;">发布日期：2025年10月26日</font>',
+        "",
+        '<font style="color:#000000;background-color:#F1A2AB;">新手慎用。</font>',
+        "",
+        '<img src="https://cdn.nlark.com/yuque/0/2026/png/demo.png" width="660.8" height="550" crop="0,0,1,1" class="ne-image">',
+        "",
+        "![Markdown 外链图片](https://cdn.nlark.com/yuque/0/2026/png/demo2.png)",
+      ].join("\n"),
+    );
+    assert.ok(html.includes("<h2><font"));
+    assert.ok(html.includes("<h4><font"));
+    assert.ok(html.includes('<img src="https://cdn.nlark.com/yuque/0/2026/png/demo.png" width="661" height="550" referrerpolicy="no-referrer">'));
+    assert.ok(html.includes('src="https://cdn.nlark.com/yuque/0/2026/png/demo2.png"'));
+    assert.ok(html.includes('referrerpolicy="no-referrer"'));
+  });
+
   it("任务清单与代码块高亮仍正常", () => {
     const html = md.render(
       ["- [x] 完成", "- [ ] 未完成", "", "```js", "const n = 1; // hi", "```"].join("\n"),

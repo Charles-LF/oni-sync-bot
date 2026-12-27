@@ -56,6 +56,11 @@ export const MAX_TAGS = 20;
 export const MAX_TAG_LENGTH = 40;
 export const MAX_SOURCE_URL_LENGTH = 2000;
 export const MAX_MODERATION_REASON_LENGTH = 500;
+export const MAX_COMMENT_LENGTH = 2000;
+export const MAX_COMMENTS_PER_ARTICLE = 1000;
+export const MAX_MESSAGES_PER_USER = 300;
+export const MAX_MESSAGE_TITLE_LENGTH = 100;
+export const MAX_MESSAGE_CONTENT_LENGTH = 2000;
 export const ARTICLE_ID_LENGTH = 7;
 
 /** slug（文章 id）只允许小写字母、数字与连字符 */
@@ -116,6 +121,41 @@ export interface BanRecord {
   reason: string;
   bannedBy: string;
   bannedAt: string;
+}
+
+export interface ArticleComment {
+  id: string;
+  parentId: string | null;
+  author: string;
+  authorName: string;
+  content: string;
+  createdAt: string;
+}
+
+export type SiteMessageType =
+  | "comment"
+  | "reply"
+  | "ban"
+  | "unban"
+  | "takedown"
+  | "system";
+
+export interface SiteMessage {
+  id: string;
+  userId: string;
+  type: SiteMessageType;
+  title: string;
+  content: string;
+  link: string;
+  createdAt: string;
+  readAt: string;
+}
+
+export interface SiteMessageInput {
+  type?: SiteMessageType;
+  title: string;
+  content: string;
+  link?: string;
 }
 
 export interface TutorialMeta {
@@ -1704,6 +1744,354 @@ export class TutorialStorage {
       this.invalidateLocations();
       this.revision++;
       return next;
+    });
+  }
+
+  // ------------------------------------------------------------ 文章评论
+
+  private commentsFile(loc: ArticleLocation): string {
+    return join(loc.articleDir, ".comments.json");
+  }
+
+  private async readCommentsFile(file: string): Promise<ArticleComment[]> {
+    try {
+      const raw = await fs.readFile(file, "utf8");
+      const data = JSON.parse(raw) as unknown;
+      const list = Array.isArray(data)
+        ? data
+        : data && typeof data === "object" && Array.isArray((data as any).comments)
+          ? (data as any).comments
+          : [];
+      const comments: ArticleComment[] = [];
+      for (const item of list) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const record = item as Record<string, unknown>;
+        const id = typeof record.id === "string" ? record.id : "";
+        const content = typeof record.content === "string" ? record.content : "";
+        if (!id || !content) continue;
+        comments.push({
+          id,
+          parentId:
+            typeof record.parentId === "string" && record.parentId
+              ? record.parentId
+              : null,
+          author: typeof record.author === "string" ? record.author : "",
+          authorName:
+            typeof record.authorName === "string" ? record.authorName : "",
+          content,
+          createdAt:
+            typeof record.createdAt === "string" && record.createdAt
+              ? record.createdAt
+              : new Date().toISOString(),
+        });
+      }
+      return comments;
+    } catch {
+      return [];
+    }
+  }
+
+  private async writeCommentsFile(
+    file: string,
+    comments: ArticleComment[],
+  ): Promise<void> {
+    await this.atomicWritePath(file, JSON.stringify({ comments }, null, 2));
+  }
+
+  async listComments(slugInput: string): Promise<ArticleComment[]> {
+    const slug = assertSlug(slugInput);
+    await this.ensureReady();
+    const loc = await this.locate(slug);
+    if (!loc) return [];
+    return this.readCommentsFile(this.commentsFile(loc));
+  }
+
+  async addComment(
+    slugInput: string,
+    authorInput: string,
+    authorNameInput: string,
+    contentInput: unknown,
+    parentIdInput?: unknown,
+  ): Promise<{
+    comment: ArticleComment;
+    tutorial: Tutorial;
+    parent: ArticleComment | null;
+  }> {
+    const slug = assertSlug(slugInput);
+    const author = requireAuthor(authorInput);
+    const content =
+      typeof contentInput === "string"
+        ? contentInput.replace(/\r\n?/g, "\n").trim()
+        : "";
+    if (!content) {
+      throw new TutorialError("invalid-input", "评论内容不能为空");
+    }
+    if (content.length > MAX_COMMENT_LENGTH) {
+      throw new TutorialError(
+        "invalid-input",
+        `评论内容不能超过 ${MAX_COMMENT_LENGTH} 字`,
+      );
+    }
+    const parentId =
+      typeof parentIdInput === "string" ? parentIdInput.trim() : "";
+    await this.ensureReady();
+    return this.enqueue(`comments:${slug}`, async () => {
+      await this.ensureReady();
+      const ban = await this.getBan(author);
+      if (ban) {
+        throw new TutorialError(
+          "banned",
+          `账号已被封禁，无法发表评论：${ban.reason || "未填写原因"}`,
+        );
+      }
+      const loc = await this.locate(slug);
+      if (!loc) throw new TutorialError("not-found", "教程不存在");
+      const tutorial = await this.readLocation(loc);
+      if (!tutorial) throw new TutorialError("not-found", "教程不存在");
+      if (!tutorial.published || !isPublishable(tutorial)) {
+        throw new TutorialError("not-found", "教程不存在或尚未发布");
+      }
+      const file = this.commentsFile(loc);
+      const comments = await this.readCommentsFile(file);
+      let parent: ArticleComment | null = null;
+      if (parentId) {
+        parent = comments.find((item) => item.id === parentId) ?? null;
+        if (!parent) {
+          throw new TutorialError("invalid-input", "回复的评论不存在");
+        }
+      }
+      if (comments.length >= MAX_COMMENTS_PER_ARTICLE) {
+        throw new TutorialError("invalid-input", "这篇文章的评论数量已达上限");
+      }
+      const comment: ArticleComment = {
+        id: randomBytes(6).toString("hex"),
+        parentId: parent ? parent.id : null,
+        author,
+        authorName: normalizeAuthorName(authorNameInput, author),
+        content,
+        createdAt: new Date().toISOString(),
+      };
+      comments.push(comment);
+      await this.writeCommentsFile(file, comments);
+      return { comment, tutorial, parent };
+    });
+  }
+
+  /** 管理员删除评论：连同其下所有回复一起删除 */
+  async deleteComment(
+    slugInput: string,
+    commentIdInput: string,
+  ): Promise<{ removed: number; tutorial: Tutorial }> {
+    const slug = assertSlug(slugInput);
+    const commentId = String(commentIdInput ?? "").trim();
+    if (!commentId) {
+      throw new TutorialError("invalid-input", "缺少评论 ID");
+    }
+    await this.ensureReady();
+    return this.enqueue(`comments:${slug}`, async () => {
+      await this.ensureReady();
+      const loc = await this.locate(slug);
+      if (!loc) throw new TutorialError("not-found", "教程不存在");
+      const tutorial = await this.readLocation(loc);
+      if (!tutorial) throw new TutorialError("not-found", "教程不存在");
+      const file = this.commentsFile(loc);
+      const comments = await this.readCommentsFile(file);
+      if (!comments.some((item) => item.id === commentId)) {
+        throw new TutorialError("not-found", "评论不存在");
+      }
+      const removeIds = new Set<string>([commentId]);
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const comment of comments) {
+          if (
+            comment.parentId &&
+            removeIds.has(comment.parentId) &&
+            !removeIds.has(comment.id)
+          ) {
+            removeIds.add(comment.id);
+            changed = true;
+          }
+        }
+      }
+      const kept = comments.filter((item) => !removeIds.has(item.id));
+      await this.writeCommentsFile(file, kept);
+      return { removed: comments.length - kept.length, tutorial };
+    });
+  }
+
+  // ------------------------------------------------------------ 站内信
+
+  private messagesRoot(): string {
+    return resolve(this.dir, ".messages");
+  }
+
+  private messageFile(userId: string): string {
+    const hash = createHash("sha256")
+      .update(String(userId))
+      .digest("hex")
+      .slice(0, 32);
+    return join(this.messagesRoot(), `${hash}.json`);
+  }
+
+  private async readMessagesRaw(userId: string): Promise<SiteMessage[]> {
+    try {
+      const raw = await fs.readFile(this.messageFile(userId), "utf8");
+      const data = JSON.parse(raw) as any;
+      const list = Array.isArray(data)
+        ? data
+        : Array.isArray(data?.messages)
+          ? data.messages
+          : [];
+      const messages: SiteMessage[] = [];
+      for (const item of list) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const record = item as Record<string, unknown>;
+        const id = typeof record.id === "string" ? record.id : "";
+        const title = typeof record.title === "string" ? record.title : "";
+        if (!id || !title) continue;
+        const type = [
+          "comment",
+          "reply",
+          "ban",
+          "unban",
+          "takedown",
+          "system",
+        ].includes(String(record.type))
+          ? (record.type as SiteMessageType)
+          : "system";
+        messages.push({
+          id,
+          userId:
+            typeof record.userId === "string" ? record.userId : userId,
+          type,
+          title,
+          content: typeof record.content === "string" ? record.content : "",
+          link: typeof record.link === "string" ? record.link : "",
+          createdAt:
+            typeof record.createdAt === "string" && record.createdAt
+              ? record.createdAt
+              : new Date().toISOString(),
+          readAt: typeof record.readAt === "string" ? record.readAt : "",
+        });
+      }
+      return messages;
+    } catch {
+      return [];
+    }
+  }
+
+  private async writeMessagesRaw(
+    userId: string,
+    messages: SiteMessage[],
+  ): Promise<void> {
+    await fs.mkdir(this.messagesRoot(), { recursive: true });
+    await this.atomicWritePath(
+      this.messageFile(userId),
+      JSON.stringify({ userId, messages }, null, 2),
+    );
+  }
+
+  async addMessage(
+    userIdInput: string,
+    input: SiteMessageInput,
+  ): Promise<SiteMessage | null> {
+    const userId = String(userIdInput ?? "").trim();
+    if (!userId) return null;
+    const title = String(input.title ?? "").trim().slice(0, MAX_MESSAGE_TITLE_LENGTH);
+    const content = String(input.content ?? "")
+      .trim()
+      .slice(0, MAX_MESSAGE_CONTENT_LENGTH);
+    if (!title || !content) return null;
+    const allowedTypes: SiteMessageType[] = [
+      "comment",
+      "reply",
+      "ban",
+      "unban",
+      "takedown",
+      "system",
+    ];
+    const type = input.type && allowedTypes.includes(input.type)
+      ? input.type
+      : "system";
+    const rawLink = String(input.link ?? "").trim();
+    const link = /^\/(?!\/)/.test(rawLink) ? rawLink : "";
+    return this.enqueue(`msg:${userId}`, async () => {
+      const messages = await this.readMessagesRaw(userId);
+      const message: SiteMessage = {
+        id: randomBytes(6).toString("hex"),
+        userId,
+        type,
+        title,
+        content,
+        link,
+        createdAt: new Date().toISOString(),
+        readAt: "",
+      };
+      messages.push(message);
+      const kept =
+        messages.length > MAX_MESSAGES_PER_USER
+          ? messages.slice(messages.length - MAX_MESSAGES_PER_USER)
+          : messages;
+      await this.writeMessagesRaw(userId, kept);
+      return message;
+    });
+  }
+
+  async listMessages(
+    userIdInput: string,
+  ): Promise<{ items: SiteMessage[]; unread: number }> {
+    const userId = String(userIdInput ?? "").trim();
+    if (!userId) return { items: [], unread: 0 };
+    const messages = await this.readMessagesRaw(userId);
+    const sorted = [...messages].sort(
+      (a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0),
+    );
+    return {
+      items: sorted,
+      unread: sorted.filter((item) => !item.readAt).length,
+    };
+  }
+
+  async getUnreadMessageCount(userIdInput: string): Promise<number> {
+    const { unread } = await this.listMessages(userIdInput);
+    return unread;
+  }
+
+  async markMessageRead(
+    userIdInput: string,
+    messageIdInput: string,
+  ): Promise<SiteMessage | null> {
+    const userId = String(userIdInput ?? "").trim();
+    const messageId = String(messageIdInput ?? "").trim();
+    if (!userId || !messageId) return null;
+    return this.enqueue(`msg:${userId}`, async () => {
+      const messages = await this.readMessagesRaw(userId);
+      const target = messages.find((item) => item.id === messageId);
+      if (!target) return null;
+      if (!target.readAt) {
+        target.readAt = new Date().toISOString();
+        await this.writeMessagesRaw(userId, messages);
+      }
+      return target;
+    });
+  }
+
+  async markAllMessagesRead(userIdInput: string): Promise<number> {
+    const userId = String(userIdInput ?? "").trim();
+    if (!userId) return 0;
+    return this.enqueue(`msg:${userId}`, async () => {
+      const messages = await this.readMessagesRaw(userId);
+      const now = new Date().toISOString();
+      let changed = 0;
+      for (const message of messages) {
+        if (!message.readAt) {
+          message.readAt = now;
+          changed++;
+        }
+      }
+      if (changed > 0) await this.writeMessagesRaw(userId, messages);
+      return changed;
     });
   }
 

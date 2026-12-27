@@ -661,6 +661,10 @@ describe("tutorial/router 登录与编辑页", () => {
     assert.ok(html.includes("toolbar: ["), "应显式配置工具栏");
     assert.ok(!html.includes('name: "more"'), "应去掉默认「更多」菜单");
     assert.ok(html.includes("syncToolbarTitles"), "应给工具栏按钮补充悬停提示");
+    assert.ok(html.includes('name="referrer" content="no-referrer"'), "编辑器外链图片不发送 Referer");
+    assert.ok(html.includes("handleMarkdownPaste"), "应拦截 Markdown 粘贴并按 Markdown 解析");
+    assert.ok(html.includes("looksLikeMarkdown"));
+    assert.ok(html.includes("insertMD"));
     assert.ok(html.includes(".vditor-toolbar .vditor-tooltipped::after"), "工具栏提示不应再被裁剪");
     assert.ok(html.includes('mode: "wysiwyg"'), "编辑器默认应为所见即所得模式");
     assert.ok(!html.includes('mode: "ir"'));
@@ -1690,5 +1694,273 @@ describe("tutorial/router 管理员与封禁", () => {
       const res = await ctx.call(method, path, { body });
       assert.equal(res.status, 401, `${method} ${path} 应拒绝未登录`);
     }
+  });
+
+  it("站内信与评论：登录用户可评论和回复，作者/被回复者收到站内信并标为已读", async () => {
+    const ctx = await setup({ adminIds: ["admin-1"] });
+    const adminCookie = await login(ctx, "admin-1", "Admin");
+    const authorCookie = await login(ctx, "u1", "Dave");
+    const commenterCookie = await login(ctx, "u2", "Other");
+
+    const doc = JSON.parse(
+      String(
+        (
+          await ctx.call("POST", "/api/tutorial/create", {
+            cookie: authorCookie,
+            body: { title: "评论测试文章", body: "正文内容" },
+          })
+        ).body,
+      ),
+    ).tutorial;
+    await ctx.call("POST", "/api/tutorial/save", {
+      cookie: authorCookie,
+      body: { slug: doc.slug, title: "评论测试文章", body: "正文内容" },
+    });
+    await ctx.call("POST", "/api/tutorial/publish", {
+      cookie: authorCookie,
+      body: { slug: doc.slug, published: true, origin: "original", agreement: true },
+    });
+
+    const anonArticle = await ctx.call("GET", "/tutorials/:slug", {
+      params: { slug: doc.slug },
+    });
+    const anonHtml = String(anonArticle.body);
+    assert.ok(anonHtml.includes("comments-section"));
+    assert.ok(anonHtml.includes("登录后即可发表评论"));
+    assert.ok(!anonHtml.includes('id="comment-form"'));
+
+    const userArticle = await ctx.call("GET", "/tutorials/:slug", {
+      params: { slug: doc.slug },
+      cookie: commenterCookie,
+    });
+    assert.ok(String(userArticle.body).includes('id="comment-form"'));
+    const scripts = [
+      ...String(userArticle.body).matchAll(/<script>\n([\s\S]*?)\n<\/script>/g),
+    ];
+    for (const script of scripts) {
+      assert.doesNotThrow(() => new Function(script[1]), "文章评论脚本语法应正确");
+    }
+
+    const unauthComment = await ctx.call("POST", "/api/tutorial/comments", {
+      body: { slug: doc.slug, content: "未登录评论" },
+    });
+    assert.equal(unauthComment.status, 401);
+
+    const emptyComment = await ctx.call("POST", "/api/tutorial/comments", {
+      cookie: commenterCookie,
+      body: { slug: doc.slug, content: "   " },
+    });
+    assert.equal(emptyComment.status, 400);
+    assert.ok(String(emptyComment.body).includes("不能为空"));
+
+    const tooLong = await ctx.call("POST", "/api/tutorial/comments", {
+      cookie: commenterCookie,
+      body: { slug: doc.slug, content: "x".repeat(2001) },
+    });
+    assert.equal(tooLong.status, 400);
+
+    const commentRes = await ctx.call("POST", "/api/tutorial/comments", {
+      cookie: commenterCookie,
+      body: { slug: doc.slug, content: "<b>第一条评论</b>" },
+    });
+    assert.equal(commentRes.status, 200);
+    const comment = JSON.parse(String(commentRes.body)).comment;
+    assert.equal(comment.author, "u2");
+    assert.equal(comment.parentId, null);
+
+    const badParent = await ctx.call("POST", "/api/tutorial/comments", {
+      cookie: authorCookie,
+      body: { slug: doc.slug, content: "回复不存在", parentId: "not-exist" },
+    });
+    assert.equal(badParent.status, 400);
+
+    const articleAfterComment = await ctx.call("GET", "/tutorials/:slug", {
+      params: { slug: doc.slug },
+    });
+    const articleHtml = String(articleAfterComment.body);
+    assert.ok(articleHtml.includes("&lt;b&gt;第一条评论&lt;/b&gt;"));
+    assert.ok(!articleHtml.includes("<b>第一条评论</b>"));
+    assert.ok(articleHtml.includes("1 条"));
+    assert.ok(articleHtml.includes('class="comment-reply-btn"') === false, "未登录不显示回复按钮");
+
+    // 文章作者收到新评论站内信
+    const authorMessages = await ctx.call("GET", "/tutorial/messages", {
+      cookie: authorCookie,
+    });
+    assert.equal(authorMessages.status, 200);
+    const authorMsgHtml = String(authorMessages.body);
+    assert.ok(authorMsgHtml.includes("文章收到新评论"));
+    assert.ok(authorMsgHtml.includes("&lt;b&gt;第一条评论&lt;/b&gt;"));
+    assert.ok(authorMsgHtml.includes('class="nav-badge"'));
+    assert.ok(authorMsgHtml.includes("有 <strong>1</strong> 条未读"));
+    const readLink = authorMsgHtml.match(/href="(\/tutorial\/messages\/read\?id=[a-f0-9]+)"/);
+    assert.ok(readLink, "站内信应提供已读跳转链接");
+    const readRes = await ctx.call("GET", "/tutorial/messages/read", {
+      cookie: authorCookie,
+      query: { id: readLink![1].split("id=")[1] },
+    });
+    assert.equal(readRes.status, 302);
+    assert.equal(readRes.redirectTo, `/tutorials/${doc.slug}#comments`);
+    const authorMessagesRead = await ctx.call("GET", "/tutorial/messages", {
+      cookie: authorCookie,
+    });
+    assert.ok(String(authorMessagesRead.body).includes("全部已读"));
+    assert.ok(!String(authorMessagesRead.body).includes('class="nav-badge"'));
+
+    // 作者回复评论 -> 评论者收到回复站内信
+    const replyRes = await ctx.call("POST", "/api/tutorial/comments", {
+      cookie: authorCookie,
+      body: { slug: doc.slug, content: "作者回复内容", parentId: comment.id },
+    });
+    assert.equal(replyRes.status, 200);
+    const reply = JSON.parse(String(replyRes.body)).comment;
+    assert.equal(reply.parentId, comment.id);
+
+    const commenterArticle = await ctx.call("GET", "/tutorials/:slug", {
+      params: { slug: doc.slug },
+      cookie: commenterCookie,
+    });
+    const commenterHtml = String(commenterArticle.body);
+    assert.ok(commenterHtml.includes("作者回复内容"));
+    assert.ok(commenterHtml.includes('class="comment-reply-btn"'));
+    assert.ok(commenterHtml.includes("comment-children"));
+
+    const commenterMessages = await ctx.call("GET", "/tutorial/messages", {
+      cookie: commenterCookie,
+    });
+    const commenterMsgHtml = String(commenterMessages.body);
+    assert.ok(commenterMsgHtml.includes("收到新回复"));
+    assert.ok(commenterMsgHtml.includes("《评论测试文章》"));
+    assert.ok(commenterMsgHtml.includes("有 <strong>1</strong> 条未读"));
+
+    // 全部标为已读
+    const readAll = await ctx.call("GET", "/tutorial/messages/read", {
+      cookie: commenterCookie,
+      query: { all: "1" },
+    });
+    assert.equal(readAll.status, 302);
+    assert.equal(readAll.redirectTo, "/tutorial/messages");
+    const commenterAfter = await ctx.call("GET", "/tutorial/messages", {
+      cookie: commenterCookie,
+    });
+    assert.ok(String(commenterAfter.body).includes("全部已读"));
+
+    // 管理员可删除评论（含其下回复），普通用户不可删除
+    const adminView = await ctx.call("GET", "/tutorials/:slug", {
+      params: { slug: doc.slug },
+      cookie: adminCookie,
+    });
+    assert.ok(String(adminView.body).includes("comment-delete-btn"));
+    const deleteDenied = await ctx.call(
+      "POST",
+      "/api/tutorial/admin/comments/delete",
+      {
+        cookie: commenterCookie,
+        body: { slug: doc.slug, commentId: comment.id },
+      },
+    );
+    assert.equal(deleteDenied.status, 403);
+    const deleteMissing = await ctx.call(
+      "POST",
+      "/api/tutorial/admin/comments/delete",
+      {
+        cookie: adminCookie,
+        body: { slug: doc.slug, commentId: "not-exist" },
+      },
+    );
+    assert.equal(deleteMissing.status, 404);
+    const deletedComment = await ctx.call(
+      "POST",
+      "/api/tutorial/admin/comments/delete",
+      {
+        cookie: adminCookie,
+        body: { slug: doc.slug, commentId: comment.id },
+      },
+    );
+    assert.equal(deletedComment.status, 200);
+    assert.equal(JSON.parse(String(deletedComment.body)).removed, 2);
+    const afterDeleteArticle = await ctx.call("GET", "/tutorials/:slug", {
+      params: { slug: doc.slug },
+    });
+    const afterDeleteHtml = String(afterDeleteArticle.body);
+    assert.ok(!afterDeleteHtml.includes("第一条评论"));
+    assert.ok(!afterDeleteHtml.includes("作者回复内容"));
+    assert.ok(afterDeleteHtml.includes("0 条"));
+
+    // 封禁用户不能评论，并收到封禁站内信
+    const ban = await ctx.call("POST", "/api/tutorial/admin/ban", {
+      cookie: adminCookie,
+      body: { userId: "u2", reason: "评论违规" },
+    });
+    assert.equal(ban.status, 200);
+    const bannedComment = await ctx.call("POST", "/api/tutorial/comments", {
+      cookie: commenterCookie,
+      body: { slug: doc.slug, content: "封禁后评论" },
+    });
+    assert.equal(bannedComment.status, 403);
+    const bannedCommentJson = JSON.parse(String(bannedComment.body));
+    assert.equal(bannedCommentJson.code, "banned");
+    assert.ok(String(bannedCommentJson.error).includes("评论违规"));
+
+    const bannedArticle = await ctx.call("GET", "/tutorials/:slug", {
+      params: { slug: doc.slug },
+      cookie: commenterCookie,
+    });
+    assert.ok(String(bannedArticle.body).includes("账号已被封禁，无法发表评论"));
+    assert.ok(!String(bannedArticle.body).includes('id="comment-form"'));
+
+    const bannedMessages = await ctx.call("GET", "/tutorial/messages", {
+      cookie: commenterCookie,
+    });
+    const bannedMsgHtml = String(bannedMessages.body);
+    assert.ok(bannedMsgHtml.includes("账号已被封禁"));
+    assert.ok(bannedMsgHtml.includes("评论违规"));
+
+    // 未登录访问站内信会跳到登录页
+    const anonMessages = await ctx.call("GET", "/tutorial/messages");
+    assert.equal(anonMessages.status, 401);
+    assert.ok(String(anonMessages.body).includes("登录"));
+  });
+
+  it("退出登录：页面提供退出按钮，销毁服务端 session 并清除 cookie", async () => {
+    const ctx = await setup();
+    const cookie = await login(ctx, "u1", "Dave");
+
+    const me = await ctx.call("GET", "/tutorial/me", { cookie });
+    assert.equal(me.status, 200);
+    const meHtml = String(me.body);
+    assert.ok(meHtml.includes('action="/tutorial/logout"'));
+    assert.ok(meHtml.includes("退出登录"));
+    const edit = await ctx.call("GET", "/tutorial/edit", { cookie });
+    assert.ok(String(edit.body).includes('action="/tutorial/logout"'));
+    assert.ok(String(edit.body).includes("退出登录"));
+    const home = await ctx.call("GET", "/tutorials", { cookie });
+    assert.ok(String(home.body).includes('action="/tutorial/logout"'));
+
+    const logout = await ctx.call("POST", "/tutorial/logout", { cookie });
+    assert.equal(logout.status, 302);
+    assert.equal(logout.redirectTo, "/tutorials");
+    const setCookie = logout.headers["set-cookie"] || "";
+    assert.ok(setCookie.includes("oni_tutorial_session=;"));
+    assert.ok(setCookie.includes("Max-Age=0"));
+    assert.ok(setCookie.includes("Path=/"));
+    assert.ok(setCookie.includes("HttpOnly"));
+    assert.ok(setCookie.includes("SameSite=Lax"));
+    assert.ok(setCookie.includes("Secure"));
+
+    const afterMe = await ctx.call("GET", "/tutorial/me", { cookie });
+    assert.equal(afterMe.status, 401);
+    const afterApi = await ctx.call("GET", "/api/tutorial/list", { cookie });
+    assert.equal(afterApi.status, 401);
+    const anonHome = await ctx.call("GET", "/tutorials");
+    assert.ok(!String(anonHome.body).includes('action="/tutorial/logout"'));
+
+    // 无 cookie 退出也正常跳转；重新登录可获取新的有效 session
+    const logoutAgain = await ctx.call("POST", "/tutorial/logout");
+    assert.equal(logoutAgain.status, 302);
+    const newCookie = await login(ctx, "u1", "Dave");
+    assert.notEqual(newCookie, cookie);
+    const meAgain = await ctx.call("GET", "/tutorial/me", { cookie: newCookie });
+    assert.equal(meAgain.status, 200);
   });
 });

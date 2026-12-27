@@ -25,6 +25,7 @@ export interface EditorPageOptions {
   maxImageSize?: number;
   isAdmin?: boolean;
   ban?: BanRecord | null;
+  unreadMessages?: number;
 }
 
 function safeJson(value: unknown): string {
@@ -46,6 +47,7 @@ export function renderEditorPage(options: EditorPageOptions): string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
 <title>教程编辑器 - 缺氧教程</title>
 <link rel="stylesheet" href="${VEDITOR_BASE}/dist/index.css" integrity="${VEDITOR_CSS_SRI}" crossorigin="anonymous">
 <style>
@@ -412,6 +414,44 @@ a:hover { text-decoration: underline; }
   font-weight: 600;
   white-space: nowrap;
 }
+.nav-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  margin-left: 3px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  vertical-align: 1px;
+}
+.logout-form { display: inline-flex; margin: 0; }
+.logout-btn {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--text-soft);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.logout-btn:hover { color: var(--danger); }
+.side-logout { display: block; margin-top: 6px; }
+.side-logout button {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.side-logout button:hover { color: var(--danger); }
 .kb-toolbar {
   display: flex;
   align-items: center;
@@ -614,7 +654,9 @@ a:hover { text-decoration: underline; }
   </div>
   <div class="topbar-right">
     <a class="nav-link" href="/tutorials" target="_blank" rel="noopener">知识库广场 ↗</a>
+    <a class="nav-link" href="/tutorial/messages">站内信${options.unreadMessages && options.unreadMessages > 0 ? ` <span class="nav-badge">${options.unreadMessages > 99 ? "99+" : options.unreadMessages}</span>` : ""}</a>
     ${options.isAdmin ? `<a class="nav-link" href="/tutorial/admin" target="_blank" rel="noopener">管理后台 ↗</a>` : ""}
+    <form class="logout-form nav-link" method="post" action="/tutorial/logout"><button type="submit" class="logout-btn" title="退出当前账号">退出登录</button></form>
     <a class="user-chip" href="/tutorial/me" title="个人中心：查看 ID / 修改头像">
       <span class="avatar" id="user-avatar"></span>
       <span id="user-name"></span>
@@ -640,6 +682,7 @@ a:hover { text-decoration: underline; }
     <div id="toc-tree" class="article-list toc-tree"></div>
     <div class="side-foot">
       <a href="/tutorial/trash">个人回收站</a> · <a href="/tutorials" target="_blank" rel="noopener">知识库广场 ↗</a>
+      <form class="side-logout" method="post" action="/tutorial/logout"><button type="submit">退出登录</button></form>
     </div>
   </aside>
   <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
@@ -1089,6 +1132,54 @@ a:hover { text-decoration: underline; }
       tags: els.tags.value.split(/[,，]/).map(function (item) { return item.trim(); }).filter(Boolean),
       body: getBody()
     };
+  }
+
+  function looksLikeMarkdown(text) {
+    var value = String(text || "");
+    if (!value.trim()) return false;
+    var lines = value.split(/\\r?\\n/);
+    if (lines.length > 1) {
+      for (var i = 0; i < lines.length; i++) {
+        var line = lines[i].replace(/^\\s+/, "");
+        if (/^#{1,6}\\s/.test(line) || /^[-*+]\\s/.test(line) || /^\\d+\\.\\s/.test(line) || /^>\\s/.test(line) || /^\\x60{3}/.test(line) || /^~~~/.test(line) || /^---\\s*$/.test(line)) return true;
+      }
+    }
+    if (/!\\[[^\\]]*\\]\\([^)]+\\)/.test(value)) return true;
+    if (/\\[[^\\]]+\\]\\(https?:[^)]+\\)/.test(value)) return true;
+    if (/<(?:img|font|p|div|table|h[1-6])\\b/i.test(value)) return true;
+    return false;
+  }
+
+  function handleMarkdownPaste(event) {
+    if (!state.vditor) return;
+    var clipboard = event.clipboardData;
+    if (!clipboard) return;
+    var files = clipboard.files;
+    if (files && files.length > 0) return;
+    var text = "";
+    try {
+      text = clipboard.getData("text/plain") || "";
+    } catch (e) {
+      return;
+    }
+    if (!looksLikeMarkdown(text)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    try {
+      if (typeof state.vditor.insertMD === "function") {
+        state.vditor.insertMD(text);
+      } else if (typeof state.vditor.insertValue === "function") {
+        state.vditor.insertValue(text);
+      }
+      setTimeout(function () {
+        if (state.current) {
+          state.dirty = true;
+          onInput();
+        }
+      }, 0);
+    } catch (err) {
+      showNotice("粘贴 Markdown 失败：" + ((err && err.message) || "请重试"));
+    }
   }
 
   function countWords(text) {
@@ -2610,6 +2701,9 @@ a:hover { text-decoration: underline; }
 
   renderBanState();
   renderTocEditButton();
+  if (els.vditorHost) {
+    els.vditorHost.addEventListener("paste", handleMarkdownPaste, true);
+  }
   els.title.addEventListener("input", onInput);
   els.tags.addEventListener("input", onInput);
   els.fallback.addEventListener("input", onInput);

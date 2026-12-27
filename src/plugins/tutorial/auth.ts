@@ -461,6 +461,16 @@ export function buildSessionCookie(
   return buildHttpOnlyCookie(SESSION_COOKIE, token, options, SESSION_TTL_MS);
 }
 
+/** 退出登录：立即过期 session cookie */
+export function buildClearSessionCookie(
+  options: { secure?: boolean } = {},
+): string {
+  return buildHttpOnlyCookie(SESSION_COOKIE, "", {
+    secure: options.secure,
+    maxAgeMs: 0,
+  });
+}
+
 /** 登录页浏览器绑定 cookie：把登录码和首次打开登录页的浏览器绑定起来 */
 export function buildLoginBrowserCookie(
   browserId: string,

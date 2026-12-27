@@ -210,6 +210,7 @@ function sanitizeTag(
   const attrText = opening[2].replace(/\/\s*$/, "");
   const attrs: string[] = [];
   const seen = new Set<string>();
+  let imgSrc = "";
   const attrRe = /([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
   let match: RegExpExecArray | null;
   while ((match = attrRe.exec(attrText)) !== null) {
@@ -232,6 +233,7 @@ function sanitizeTag(
       value = sanitizeUrl(rawValue, true);
     } else if (name === "src") {
       value = sanitizeUrl(rawValue, false);
+      if (tag === "img") imgSrc = value;
     } else if (name === "style") {
       value = sanitizeStyle(rawValue);
     } else if (name === "class") {
@@ -239,9 +241,14 @@ function sanitizeTag(
     } else if (name === "color") {
       value = isSafeColor(rawValue) ? rawValue.trim() : "";
     } else if (name === "width" || name === "height") {
-      value = /^\d+(?:\.\d+)?%?$/.test(rawValue.trim())
-        ? rawValue.trim()
-        : "";
+      const raw = rawValue.trim();
+      if (/^\d+(?:\.\d+)?%$/.test(raw)) {
+        value = raw;
+      } else if (/^\d+(?:\.\d+)?$/.test(raw)) {
+        value = String(Math.max(0, Math.round(Number(raw))));
+      } else {
+        value = "";
+      }
     } else if (name === "colspan" || name === "rowspan") {
       value = /^\d{1,3}$/.test(rawValue.trim()) ? rawValue.trim() : "";
     } else if (name === "align") {
@@ -255,6 +262,10 @@ function sanitizeTag(
     if (!value) continue;
     seen.add(name);
     attrs.push(`${name}="${escapeAttr(value)}"`);
+  }
+  // 语雀图床会按 Referer 防盗链拒绝外站引用；不发送 Referer 即可正常显示
+  if (tag === "img" && /^https?:\/\//i.test(imgSrc)) {
+    attrs.push('referrerpolicy="no-referrer"');
   }
   return `<${tag}${attrs.length ? ` ${attrs.join(" ")}` : ""}>`;
 }

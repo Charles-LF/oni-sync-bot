@@ -7,6 +7,7 @@ import { logger } from "../../utils/tools";
 import { siteUrl } from "../../utils/format";
 import { createTutorialMarkdown } from "./markdown";
 import {
+  buildClearSessionCookie,
   buildLoginBrowserCookie,
   buildSessionCookie,
   LOGIN_BROWSER_COOKIE,
@@ -28,6 +29,7 @@ import {
   renderListPage,
   renderLoginGuidePage,
   renderMessagePage,
+  renderMessagesPage,
   renderProfilePage,
   renderTermsPage,
   renderTrashPage,
@@ -481,6 +483,30 @@ export function registerTutorialRoutes(
   const viewerIsAdmin = (c: RouteContext): boolean =>
     isAdminUser(currentSession(c)?.userId);
 
+  const unreadFor = async (c: RouteContext): Promise<number> => {
+    const session = currentSession(c);
+    if (!session) return 0;
+    return storage.getUnreadMessageCount(session.userId).catch(() => 0);
+  };
+
+  const sendSiteMessage = async (
+    userId: string,
+    input: {
+      type: "comment" | "reply" | "ban" | "unban" | "takedown" | "system";
+      title: string;
+      content: string;
+      link?: string;
+    },
+  ): Promise<void> => {
+    try {
+      await storage.addMessage(userId, input);
+    } catch (error) {
+      logger.warn(
+        `[教程] 写入站内信失败（${userId}）：${(error as Error).message}`,
+      );
+    }
+  };
+
   const requireAdminApi = (c: RouteContext): SessionRecord | null => {
     const session = currentSession(c);
     if (!session) {
@@ -688,6 +714,8 @@ export function registerTutorialRoutes(
           items: paged,
           isAdmin: viewerIsAdmin(c),
           adminIds: adminIdList,
+          unreadMessages: await unreadFor(c),
+          loggedIn: Boolean(currentSession(c)),
         }),
       );
     }),
@@ -717,6 +745,8 @@ export function registerTutorialRoutes(
         renderListPage(result, {
           isAdmin: viewerIsAdmin(c),
           adminIds: adminIdList,
+          unreadMessages: await unreadFor(c),
+          loggedIn: Boolean(currentSession(c)),
         }),
       );
     }),
@@ -763,6 +793,12 @@ export function registerTutorialRoutes(
           isOwner: session?.userId === library.owner,
           isAdmin: isAdminUser(session?.userId),
           adminIds: adminIdList,
+          unreadMessages: session
+            ? await storage
+                .getUnreadMessageCount(session.userId)
+                .catch(() => 0)
+            : 0,
+          loggedIn: Boolean(session),
         }),
       );
     }),
@@ -907,6 +943,25 @@ export function registerTutorialRoutes(
         )
         .slice(0, 3)
         .map((item) => item.card);
+      const session = currentSession(c);
+      const [comments, ban, profile] = await Promise.all([
+        storage.listComments(slug),
+        session ? storage.getBan(session.userId) : Promise.resolve(null),
+        session
+          ? storage.getProfileByUser(session.userId).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      const viewer = session
+        ? {
+            loggedIn: true,
+            userId: session.userId,
+            displayName:
+              profile?.authorName ||
+              session.displayName ||
+              session.userId,
+            bannedReason: ban?.reason || "",
+          }
+        : { loggedIn: false };
       sendHtml(
         c,
         200,
@@ -919,8 +974,15 @@ export function registerTutorialRoutes(
           library,
           libraryToc,
           libraryCards,
-          isAdmin: viewerIsAdmin(c),
+          comments,
+          viewer,
+          isAdmin: isAdminUser(session?.userId),
           adminIds: adminIdList,
+          unreadMessages: session
+            ? await storage
+                .getUnreadMessageCount(session.userId)
+                .catch(() => 0)
+            : 0,
         }),
       );
     }),
@@ -956,6 +1018,23 @@ export function registerTutorialRoutes(
       );
     }),
   );
+
+  // 退出登录：销毁服务端 session 并立即过期 cookie
+  const logoutHandler = async (c: RouteContext): Promise<void> => {
+    const token = parseCookie(
+      headerValue(c.headers, "cookie"),
+      SESSION_COOKIE,
+    );
+    if (token) auth.destroySession(token);
+    c.set(
+      "Set-Cookie",
+      buildClearSessionCookie({ secure: isSecureRequest(c) }),
+    );
+    c.set("Cache-Control", "no-store");
+    c.redirect("/tutorials");
+  };
+  router.post("/tutorial/logout", wrapHtml(logoutHandler));
+  router.get("/tutorial/logout", wrapHtml(logoutHandler));
 
   // 设备码页面轮询：确认成功后在这里签发 session（必须是生成登录码的同一浏览器）
   router.get(
@@ -1012,9 +1091,10 @@ export function registerTutorialRoutes(
         );
         return;
       }
-      const [profile, ban] = await Promise.all([
+      const [profile, ban, unread] = await Promise.all([
         storage.getProfileByUser(session.userId),
         storage.getBan(session.userId),
+        storage.getUnreadMessageCount(session.userId).catch(() => 0),
       ]);
       sendHtml(
         c,
@@ -1027,6 +1107,7 @@ export function registerTutorialRoutes(
           maxImageSize: storage.maxImageBytes,
           isAdmin: isAdminUser(session.userId),
           ban,
+          unreadMessages: unread,
         }),
         "no-store",
       );
@@ -1046,7 +1127,10 @@ export function registerTutorialRoutes(
         );
         return;
       }
-      const profile = await storage.getProfileByUser(session.userId);
+      const [profile, unread] = await Promise.all([
+        storage.getProfileByUser(session.userId),
+        storage.getUnreadMessageCount(session.userId).catch(() => 0),
+      ]);
       sendHtml(
         c,
         200,
@@ -1057,6 +1141,7 @@ export function registerTutorialRoutes(
           avatarUrl: buildAvatarUrl(profile),
           maxImageSize: storage.maxImageBytes,
           isAdmin: isAdminUser(session.userId),
+          unreadMessages: unread,
         }),
         "no-store",
       );
@@ -1076,8 +1161,11 @@ export function registerTutorialRoutes(
         );
         return;
       }
-      const profile = await storage.getProfileByUser(session.userId);
-      const items = await storage.listTrash(session.userId);
+      const [profile, items, unread] = await Promise.all([
+        storage.getProfileByUser(session.userId),
+        storage.listTrash(session.userId),
+        storage.getUnreadMessageCount(session.userId).catch(() => 0),
+      ]);
       sendHtml(
         c,
         200,
@@ -1088,9 +1176,75 @@ export function registerTutorialRoutes(
           avatarUrl: buildAvatarUrl(profile),
           items,
           retentionDays: TRASH_RETENTION_DAYS,
+          unreadMessages: unread,
         }),
         "no-store",
       );
+    }),
+  );
+
+  // ------------------------------------------------------------ 站内信
+
+  router.get(
+    "/tutorial/messages",
+    wrapHtml(async (c) => {
+      const session = currentSession(c);
+      if (!session) {
+        sendHtml(
+          c,
+          401,
+          renderLoginGuidePage({ message: "需要先登录后查看站内信" }),
+          "no-store",
+        );
+        return;
+      }
+      const [profile, data] = await Promise.all([
+        storage.getProfileByUser(session.userId).catch(() => null),
+        storage.listMessages(session.userId),
+      ]);
+      sendHtml(
+        c,
+        200,
+        renderMessagesPage({
+          userId: session.userId,
+          displayName:
+            profile?.authorName || session.displayName || session.userId,
+          messages: data.items,
+          unread: data.unread,
+          isAdmin: isAdminUser(session.userId),
+          adminIds: adminIdList,
+        }),
+        "no-store",
+      );
+    }),
+  );
+
+  // 点击站内信标记已读并跳转到对应页面；?all=1 全部标为已读
+  router.get(
+    "/tutorial/messages/read",
+    wrapHtml(async (c) => {
+      const session = currentSession(c);
+      if (!session) {
+        c.set("Cache-Control", "no-store");
+        c.redirect("/tutorial/login");
+        return;
+      }
+      let link = "/tutorial/messages";
+      if (queryString(c.query?.all) === "1") {
+        await storage.markAllMessagesRead(session.userId);
+      } else {
+        const id = queryString(c.query?.id);
+        const message = await storage.markMessageRead(session.userId, id);
+        if (
+          message?.link &&
+          message.link.startsWith("/") &&
+          !message.link.startsWith("//")
+        ) {
+          link = message.link;
+        }
+      }
+      c.set("Cache-Control", "no-store");
+      c.redirect(link);
     }),
   );
 
@@ -1166,6 +1320,9 @@ export function registerTutorialRoutes(
           users,
           totalBanned: bans.length,
           adminIds: adminIdList,
+          unreadMessages: await storage
+            .getUnreadMessageCount(session.userId)
+            .catch(() => 0),
         }),
       );
     }),
@@ -1180,7 +1337,13 @@ export function registerTutorialRoutes(
       sendHtml(
         c,
         200,
-        renderBannedPage({ adminId: session.userId, items }),
+        renderBannedPage({
+          adminId: session.userId,
+          items,
+          unreadMessages: await storage
+            .getUnreadMessageCount(session.userId)
+            .catch(() => 0),
+        }),
       );
     }),
   );
@@ -1367,6 +1530,84 @@ export function registerTutorialRoutes(
     }),
   );
 
+  // 文章评论 / 回复（登录用户；封禁用户不可评论）
+  router.post(
+    "/api/tutorial/comments",
+    wrapApi(async (c) => {
+      const session = requireApiSession(c);
+      if (!session) return;
+      const body = parseBody(c);
+      if (!body) {
+        sendJson(c, 400, { ok: false, error: "请求体必须是 JSON 对象" });
+        return;
+      }
+      const slug = typeof body.slug === "string" ? body.slug.trim() : "";
+      if (!isValidSlug(slug)) {
+        sendJson(c, 400, {
+          ok: false,
+          error: "无效的文章标识：仅允许小写字母、数字和连字符",
+        });
+        return;
+      }
+      if (
+        body.parentId !== undefined &&
+        body.parentId !== null &&
+        typeof body.parentId !== "string"
+      ) {
+        sendJson(c, 400, { ok: false, error: "parentId 必须是字符串" });
+        return;
+      }
+      const profile = await storage
+        .getProfileByUser(session.userId)
+        .catch(() => null);
+      const authorName =
+        profile?.authorName || session.displayName || session.userId;
+      const result = await storage.addComment(
+        slug,
+        session.userId,
+        authorName,
+        body.content,
+        body.parentId,
+      );
+      const { comment, tutorial, parent } = result;
+      const excerpt =
+        comment.content.length > 120
+          ? `${comment.content.slice(0, 120)}…`
+          : comment.content;
+      const link = `/tutorials/${encodeURIComponent(slug)}#comments`;
+      const notified = new Set<string>();
+      if (
+        parent &&
+        parent.author &&
+        parent.author !== session.userId
+      ) {
+        notified.add(parent.author);
+        await sendSiteMessage(parent.author, {
+          type: "reply",
+          title: "收到新回复",
+          content: `${authorName} 回复了你在《${tutorial.title}》下的评论：\n${excerpt}`,
+          link,
+        });
+      }
+      if (
+        tutorial.author &&
+        tutorial.author !== session.userId &&
+        !notified.has(tutorial.author)
+      ) {
+        notified.add(tutorial.author);
+        await sendSiteMessage(tutorial.author, {
+          type: parent ? "reply" : "comment",
+          title: parent ? "文章评论收到新回复" : "文章收到新评论",
+          content: `${authorName} 在《${tutorial.title}》下${
+            parent ? "回复了评论" : "发表了评论"
+          }：\n${excerpt}`,
+          link,
+        });
+      }
+      sendJson(c, 200, { ok: true, comment });
+    }),
+  );
+
   // 作者确认管理员下架原因
   router.post(
     "/api/tutorial/takedown/ack",
@@ -1516,6 +1757,35 @@ export function registerTutorialRoutes(
   // ------------------------------------------------------------ 管理员 API
 
   router.post(
+    "/api/tutorial/admin/comments/delete",
+    wrapApi(async (c) => {
+      const admin = requireAdminApi(c);
+      if (!admin) return;
+      const body = parseBody(c);
+      if (!body) {
+        sendJson(c, 400, { ok: false, error: "请求体必须是 JSON 对象" });
+        return;
+      }
+      const slug = typeof body.slug === "string" ? body.slug.trim() : "";
+      if (!isValidSlug(slug)) {
+        sendJson(c, 400, {
+          ok: false,
+          error: "无效的文章标识：仅允许小写字母、数字和连字符",
+        });
+        return;
+      }
+      const commentId =
+        typeof body.commentId === "string" ? body.commentId.trim() : "";
+      if (!commentId) {
+        sendJson(c, 400, { ok: false, error: "缺少评论 ID" });
+        return;
+      }
+      const result = await storage.deleteComment(slug, commentId);
+      sendJson(c, 200, { ok: true, removed: result.removed, slug });
+    }),
+  );
+
+  router.post(
     "/api/tutorial/admin/unpublish",
     wrapApi(async (c) => {
       const admin = requireAdminApi(c);
@@ -1538,6 +1808,14 @@ export function registerTutorialRoutes(
         admin.userId,
         body.reason,
       );
+      await sendSiteMessage(tutorial.author, {
+        type: "takedown",
+        title: "文章已被管理员下架",
+        content: `《${tutorial.title}》已被管理员下架，原因：${
+          tutorial.takedown?.reason || "未填写原因"
+        }\n请到编辑器阅读并确认下架原因后再重新发布。`,
+        link: `/tutorial/edit#${tutorial.slug}`,
+      });
       sendJson(c, 200, { ok: true, tutorial: toMeta(tutorial) });
     }),
   );
@@ -1568,6 +1846,12 @@ export function registerTutorialRoutes(
         body.reason,
         typeof body.displayName === "string" ? body.displayName : undefined,
       );
+      await sendSiteMessage(targetUserId, {
+        type: "ban",
+        title: "账号已被封禁",
+        content: `原因：${ban.reason}\n封禁期间不能发布文章，已发布文章已锁定编辑；仍可创建和编辑草稿。`,
+        link: "/tutorial/edit",
+      });
       sendJson(c, 200, { ok: true, ban });
     }),
   );
@@ -1589,6 +1873,14 @@ export function registerTutorialRoutes(
         return;
       }
       const removed = await storage.unbanUser(targetUserId);
+      if (removed) {
+        await sendSiteMessage(targetUserId, {
+          type: "unban",
+          title: "账号已解封",
+          content: "你的账号已解除封禁，现在可以正常发布文章了。",
+          link: "/tutorial/edit",
+        });
+      }
       sendJson(c, 200, { ok: true, removed });
     }),
   );

@@ -7,7 +7,9 @@ import type {
 } from "./search";
 import {
   isValidSourceUrl,
+  type ArticleComment,
   type BanRecord,
+  type SiteMessage,
   type TrashEntry,
   type Tutorial,
 } from "./storage";
@@ -75,6 +77,10 @@ export interface PageShellOptions {
   extraHead?: string;
   /** 当前查看者是否为教程管理员（用于显示管理入口） */
   isAdmin?: boolean;
+  /** 当前登录用户的未读站内信数量 */
+  unreadMessages?: number;
+  /** 当前是否已登录 */
+  loggedIn?: boolean;
 }
 
 const PUBLIC_STYLES = `
@@ -164,6 +170,36 @@ img { max-width: 100%; }
   background: var(--card);
   color: var(--text);
 }
+.nav-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  margin-left: 2px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  vertical-align: 1px;
+}
+.logout-form { display: inline-flex; margin: 0; }
+.nav-logout {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--text-soft);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.nav-logout:hover { color: var(--danger); text-decoration: none; }
+.logout-inline { display: inline-flex; margin: 0; }
 .container { max-width: 1120px; margin: 0 auto; padding: 30px 22px 70px; }
 .home-hero { margin-bottom: 26px; }
 .home-hero h1 {
@@ -595,7 +631,7 @@ img { max-width: 100%; }
   overflow-x: auto;
 }
 .markdown-body pre code { background: transparent; color: inherit; padding: 0; }
-.markdown-body img { max-width: 100%; border-radius: 10px; display: block; margin: 1em auto; cursor: zoom-in; }
+.markdown-body img { max-width: 100%; height: auto; border-radius: 10px; display: block; margin: 1em auto; cursor: zoom-in; }
 .markdown-body img:hover { box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16); }
 /* 图片灯箱 */
 .lightbox {
@@ -1131,6 +1167,133 @@ body.lightbox-open { overflow: hidden; }
 .admin-badge-banned { background: var(--danger-soft); color: var(--danger); border: 1px solid #fecaca; }
 .admin-badge-published { background: var(--ok-soft); color: var(--ok); border: 1px solid #bbf7d0; }
 .admin-badge-draft { background: var(--warn-soft); color: var(--warn); border: 1px solid #fde68a; }
+/* 文章评论 */
+.comments-section {
+  margin-top: 30px;
+  padding-top: 24px;
+  border-top: 1px solid var(--border);
+}
+.comments-section h2 { margin: 0 0 16px; font-size: 20px; display: flex; align-items: baseline; gap: 8px; }
+.comments-count { font-size: 13px; font-weight: 400; color: var(--muted); }
+.comment-list { display: grid; gap: 14px; margin-bottom: 20px; }
+.comment-item {
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: #fbfcfe;
+}
+.comment-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 7px; }
+.comment-author { font-size: 13px; font-weight: 600; color: var(--text); }
+.comment-time { color: var(--muted); font-size: 12px; }
+.comment-actions { margin-left: auto; display: flex; gap: 6px; align-items: center; }
+.comment-reply-btn, .comment-delete-btn {
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--card);
+  color: var(--text-soft);
+  font-size: 12px;
+  cursor: pointer;
+}
+.comment-reply-btn:hover { border-color: var(--accent); color: var(--accent); }
+.comment-delete-btn { color: var(--danger); border-color: #fecaca; }
+.comment-delete-btn:hover { background: var(--danger-soft); }
+.comment-body { color: var(--text-soft); font-size: 14px; line-height: 1.7; white-space: pre-wrap; word-break: break-word; }
+.comment-children { margin: 12px 0 0 16px; padding-left: 12px; border-left: 2px solid var(--border); display: grid; gap: 10px; }
+.comment-children .comment-item { background: var(--card); }
+.comment-form {
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: #fbfcfe;
+}
+.comment-form textarea {
+  width: 100%;
+  min-height: 96px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  resize: vertical;
+  background: var(--card);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.65;
+  outline: none;
+}
+.comment-form textarea:focus { border-color: var(--accent); }
+.comment-form-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+.comment-error { color: var(--danger); font-size: 13px; }
+.comment-reply-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent-dark);
+  font-size: 13px;
+}
+.comment-reply-hint button { border: 0; background: transparent; color: var(--accent-dark); cursor: pointer; font-size: 12px; text-decoration: underline; }
+.comments-login {
+  padding: 16px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  text-align: center;
+  color: var(--muted);
+  font-size: 14px;
+}
+.comments-login p { margin: 0 0 10px; }
+/* 站内信 */
+.messages-card {
+  max-width: 820px;
+  margin: 0 auto;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 26px 28px 30px;
+  box-shadow: var(--shadow);
+}
+.messages-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin-bottom: 18px; }
+.messages-head h1 { margin: 0 0 6px; font-size: 26px; }
+.messages-head p { margin: 0; color: var(--muted); font-size: 13px; }
+.message-list { display: grid; gap: 10px; }
+.message-item {
+  display: flex;
+  gap: 12px;
+  padding: 13px 15px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: #fbfcfe;
+  color: var(--text);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.message-item:hover { border-color: var(--accent); text-decoration: none; }
+.message-item.unread { background: #f0f7ff; border-color: #bfdbfe; }
+.message-icon {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--bg-soft);
+  color: var(--text-soft);
+  white-space: nowrap;
+}
+.message-icon.comment, .message-icon.reply { background: var(--accent-soft); color: var(--accent-dark); }
+.message-icon.ban { background: var(--danger-soft); color: var(--danger); }
+.message-icon.unban { background: var(--ok-soft); color: var(--ok); }
+.message-icon.takedown { background: var(--warn-soft); color: var(--warn); }
+.message-body { min-width: 0; flex: 1; display: grid; gap: 4px; }
+.message-title { font-size: 14px; font-weight: 600; line-height: 1.5; }
+.message-content { color: var(--text-soft); font-size: 13px; line-height: 1.65; white-space: pre-wrap; word-break: break-word; }
+.message-time { color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 8px; }
+.unread-dot { color: var(--danger); font-weight: 600; }
 @media (max-width: 960px) {
   .kb-layout, .doc-shell { grid-template-columns: 1fr; }
   .kb-tree-card { position: static; }
@@ -1170,8 +1333,9 @@ body.lightbox-open { overflow: hidden; }
   .legal-card h1 { font-size: 25px; }
   .kb-grid { grid-template-columns: 1fr; }
   .kb-hero { padding: 22px 18px; }
-  .kb-head-card, .admin-card { padding: 20px 16px 24px; }
+  .kb-head-card, .admin-card, .messages-card { padding: 20px 16px 24px; }
   .doc-shell .article-layout { grid-template-columns: 1fr; }
+  .comment-children { margin-left: 6px; padding-left: 8px; }
 }
 `;
 
@@ -1195,11 +1359,17 @@ ${options.extraHead ?? ""}
     <a class="brand" href="/tutorials">缺氧<span>知识库</span></a>
     <nav class="site-nav">
       <a href="/tutorials">知识库广场</a>
-      <a href="/tutorial/articles">全部文章</a>
+      <a class="nav-secondary" href="/tutorial/articles">全部文章</a>
       ${options.isAdmin ? `<a class="nav-secondary" href="/tutorial/admin">管理后台</a>` : ""}
       ${options.isAdmin ? `<a class="nav-secondary" href="/tutorial/admin/banned">封禁用户</a>` : ""}
+      <a href="/tutorial/messages">站内信${options.unreadMessages && options.unreadMessages > 0 ? ` <span class="nav-badge">${options.unreadMessages > 99 ? "99+" : options.unreadMessages}</span>` : ""}</a>
       <a href="/tutorial/me">个人中心</a>
       <a class="nav-cta" href="/tutorial/login">写教程</a>
+      ${
+        options.loggedIn
+          ? `<form class="logout-form nav-secondary" method="post" action="/tutorial/logout"><button type="submit" class="nav-logout" title="退出当前账号">退出</button></form>`
+          : ""
+      }
     </nav>
   </div>
 </header>
@@ -1333,6 +1503,8 @@ export function renderLicensePage(): string {
 export interface PublicRenderOptions {
   isAdmin?: boolean;
   adminIds?: string[];
+  unreadMessages?: number;
+  loggedIn?: boolean;
 }
 
 function adminIdSet(adminIds?: string[]): Set<string> {
@@ -1635,6 +1807,8 @@ ${result.page < result.totalPages ? `<a class="page-link" href="${escapeHtml(bui
     description: "缺氧社区教程集合",
     body,
     isAdmin: options.isAdmin,
+    unreadMessages: options.unreadMessages,
+    loggedIn: options.loggedIn,
   });
 }
 
@@ -1794,6 +1968,8 @@ ${paginationHtml}`;
     description: "缺氧社区知识库与教程集合",
     body,
     isAdmin: options.isAdmin,
+    unreadMessages: options.unreadMessages,
+    loggedIn: options.loggedIn,
   });
 }
 
@@ -1899,7 +2075,16 @@ export function renderKbPage(options: KbPageOptions): string {
     description: library.description || `${library.name} 知识库`,
     body,
     isAdmin: options.isAdmin,
+    unreadMessages: options.unreadMessages,
+    loggedIn: options.loggedIn,
   });
+}
+
+export interface ArticleViewer {
+  loggedIn: boolean;
+  userId?: string;
+  displayName?: string;
+  bannedReason?: string;
 }
 
 export interface ArticlePageOptions extends PublicRenderOptions {
@@ -1911,6 +2096,108 @@ export interface ArticlePageOptions extends PublicRenderOptions {
   library?: KnowledgeBase | null;
   libraryToc?: LibraryTocNode[];
   libraryCards?: TutorialCard[];
+  comments?: ArticleComment[];
+  viewer?: ArticleViewer;
+}
+
+function renderCommentsSection(
+  tutorial: Tutorial,
+  options: ArticlePageOptions,
+): string {
+  const comments = [...(options.comments ?? [])].sort(
+    (a, b) => (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0),
+  );
+  const byId = new Map(comments.map((comment) => [comment.id, comment]));
+  const childrenByParent = new Map<string, ArticleComment[]>();
+  const roots: ArticleComment[] = [];
+  for (const comment of comments) {
+    const parentId =
+      comment.parentId &&
+      comment.parentId !== comment.id &&
+      byId.has(comment.parentId)
+        ? comment.parentId
+        : null;
+    if (parentId) {
+      const list = childrenByParent.get(parentId) ?? [];
+      list.push(comment);
+      childrenByParent.set(parentId, list);
+    } else {
+      roots.push(comment);
+    }
+  }
+  const viewer = options.viewer ?? { loggedIn: false };
+  const canReply = Boolean(viewer.loggedIn && !viewer.bannedReason);
+
+  const renderNode = (comment: ArticleComment, visited: Set<string>): string => {
+    if (visited.has(comment.id)) return "";
+    visited.add(comment.id);
+    const author = displayName(comment.authorName || comment.author);
+    const children = childrenByParent.get(comment.id) ?? [];
+    const childrenHtml = children
+      .map((child) => renderNode(child, visited))
+      .join("");
+    return `<article class="comment-item" id="comment-${escapeHtml(comment.id)}" data-comment-id="${escapeHtml(comment.id)}">
+  <div class="comment-head">
+    ${renderAvatar(author, "", "sm")}
+    <span class="comment-author">${escapeHtml(author)}${renderRoleBadge(comment.author, options.adminIds)}</span>
+    <span class="comment-time">${escapeHtml(formatWikiTime(comment.createdAt))}</span>
+    ${
+      canReply || options.isAdmin
+        ? `<span class="comment-actions">${
+            canReply
+              ? `<button type="button" class="comment-reply-btn" data-id="${escapeHtml(comment.id)}" data-author="${escapeHtml(author)}">回复</button>`
+              : ""
+          }${
+            options.isAdmin
+              ? `<button type="button" class="comment-delete-btn" data-id="${escapeHtml(comment.id)}" data-author="${escapeHtml(author)}">删除</button>`
+              : ""
+          }</span>`
+        : ""
+    }
+  </div>
+  <div class="comment-body">${escapeHtml(comment.content)}</div>
+  ${childrenHtml ? `<div class="comment-children">${childrenHtml}</div>` : ""}
+</article>`;
+  };
+
+  const visited = new Set<string>();
+  const listHtml = roots.length
+    ? `<div class="comment-list">${roots
+        .map((comment) => renderNode(comment, visited))
+        .join("")}</div>`
+    : `<p class="side-note">还没有评论，来发表第一条吧。</p>`;
+
+  let formHtml = "";
+  if (!viewer.loggedIn) {
+    formHtml = `<div class="comments-login">
+  <p>登录后即可发表评论或回复。</p>
+  <a class="btn small primary" href="/tutorial/login">去登录</a>
+</div>`;
+  } else if (viewer.bannedReason) {
+    formHtml = `<div class="comments-login">
+  <p>账号已被封禁，无法发表评论：${escapeHtml(viewer.bannedReason)}</p>
+</div>`;
+  } else {
+    formHtml = `<form class="comment-form" id="comment-form">
+  <input type="hidden" id="comment-parent-id" value="">
+  <div id="comment-reply-hint" class="comment-reply-hint hidden">
+    <span id="comment-reply-text"></span>
+    <button type="button" id="comment-reply-cancel">取消回复</button>
+  </div>
+  <textarea id="comment-content" maxlength="2000" rows="4" placeholder="写下你的评论或回复…"></textarea>
+  <div class="comment-form-foot">
+    <span id="comment-error" class="comment-error"></span>
+    <span class="moderation-hint">登录用户可评论 / 回复，最多 2000 字</span>
+    <button type="submit" class="btn small primary" id="comment-submit">发表评论</button>
+  </div>
+</form>`;
+  }
+
+  return `<section class="comments-section" id="comments">
+  <h2>评论 <span class="comments-count">${comments.length} 条</span></h2>
+  ${listHtml}
+  ${formHtml}
+</section>`;
 }
 
 function renderDeclarationNotice(tutorial: Tutorial): string {
@@ -2034,6 +2321,7 @@ export function renderArticlePage(
           : ""
       }
       <div class="markdown-body">${contentHtml}</div>
+      ${renderCommentsSection(tutorial, options)}
     </article>
     ${prevNextHtml}
     ${relatedHtml}
@@ -2060,6 +2348,110 @@ export function renderArticlePage(
   <div>${topNav}${articleLayoutHtml}</div>
 </div>`
       : `${topNav}${articleLayoutHtml}`;
+
+  const commentScript =
+    options.viewer?.loggedIn && !options.viewer.bannedReason
+      ? `<script>
+(function () {
+  "use strict";
+  var form = document.getElementById("comment-form");
+  if (!form) return;
+  var SLUG = ${safeJsonForScript(tutorial.slug)};
+  var parentInput = document.getElementById("comment-parent-id");
+  var content = document.getElementById("comment-content");
+  var submit = document.getElementById("comment-submit");
+  var errorEl = document.getElementById("comment-error");
+  var hint = document.getElementById("comment-reply-hint");
+  var hintText = document.getElementById("comment-reply-text");
+  var cancelReply = document.getElementById("comment-reply-cancel");
+  function setReply(id, author) {
+    if (!parentInput || !hint || !hintText) return;
+    parentInput.value = id || "";
+    if (id) {
+      hintText.textContent = "正在回复 " + (author || "该用户");
+      hint.classList.remove("hidden");
+    } else {
+      hint.classList.add("hidden");
+      hintText.textContent = "";
+    }
+  }
+  var replyButtons = document.querySelectorAll(".comment-reply-btn");
+  for (var i = 0; i < replyButtons.length; i++) {
+    (function (btn) {
+      btn.addEventListener("click", function () {
+        setReply(btn.getAttribute("data-id") || "", btn.getAttribute("data-author") || "");
+        if (content) content.focus();
+      });
+    })(replyButtons[i]);
+  }
+  if (cancelReply) cancelReply.addEventListener("click", function () { setReply("", ""); });
+  var deleteButtons = document.querySelectorAll(".comment-delete-btn");
+  for (var j = 0; j < deleteButtons.length; j++) {
+    (function (btn) {
+      btn.addEventListener("click", function () {
+        var commentId = btn.getAttribute("data-id") || "";
+        var commentAuthor = btn.getAttribute("data-author") || "该用户";
+        if (!commentId) return;
+        if (!window.confirm("确定删除 " + commentAuthor + " 的这条评论及其回复吗？")) return;
+        btn.disabled = true;
+        fetch("/api/tutorial/admin/comments/delete", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ slug: SLUG, commentId: commentId })
+        }).then(function (res) {
+          return res.json().catch(function () { return {}; }).then(function (data) {
+            if (res.status === 401) { window.location.href = "/tutorial/login"; throw new Error("登录已过期"); }
+            if (res.status === 403) throw new Error(data.error || "没有管理员权限");
+            if (!res.ok || data.ok === false) throw new Error(data.error || ("删除失败（" + res.status + "）"));
+            return data;
+          });
+        }).then(function () {
+          window.location.hash = "comments";
+          window.location.reload();
+        }).catch(function (err) {
+          if (errorEl) errorEl.textContent = (err && err.message) || "删除失败";
+          btn.disabled = false;
+        });
+      });
+    })(deleteButtons[j]);
+  }
+  form.addEventListener("submit", function (event) {
+    event.preventDefault();
+    if (!content || !submit) return;
+    var text = content.value.trim();
+    if (!text) { if (errorEl) errorEl.textContent = "请填写评论内容"; content.focus(); return; }
+    if (errorEl) errorEl.textContent = "";
+    submit.disabled = true;
+    submit.textContent = "发送中…";
+    fetch("/api/tutorial/comments", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        slug: SLUG,
+        content: text,
+        parentId: parentInput && parentInput.value ? parentInput.value : undefined
+      })
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (res.status === 401) { window.location.href = "/tutorial/login"; throw new Error("请先登录"); }
+        if (res.status === 403 && data.code === "banned") throw new Error(data.error || "账号已被封禁");
+        if (!res.ok || data.ok === false) throw new Error(data.error || ("发送失败（" + res.status + "）"));
+        return data;
+      });
+    }).then(function () {
+      window.location.hash = "comments";
+      window.location.reload();
+    }).catch(function (err) {
+      if (errorEl) errorEl.textContent = (err && err.message) || "发送失败，请重试";
+      submit.disabled = false;
+      submit.textContent = "发表评论";
+    });
+  });
+})();
+</script>`
+      : "";
 
   const adminModalHtml = options.isAdmin
     ? `<div id="admin-modal" class="admin-modal hidden" role="dialog" aria-modal="true" aria-labelledby="admin-modal-title">
@@ -2227,6 +2619,7 @@ export function renderArticlePage(
   }
 })();
 </script>
+${commentScript}
 ${adminModalHtml}`;
 
   return renderLayout({
@@ -2234,6 +2627,8 @@ ${adminModalHtml}`;
     description: tutorial.title,
     body,
     isAdmin: options.isAdmin,
+    unreadMessages: options.unreadMessages,
+    loggedIn: options.viewer?.loggedIn,
   });
 }
 
@@ -2405,12 +2800,77 @@ export function renderLoginGuidePage(options: LoginGuideOptions = {}): string {
   });
 }
 
+export interface MessagesPageOptions extends PublicRenderOptions {
+  userId: string;
+  displayName: string;
+  messages: SiteMessage[];
+  unread: number;
+}
+
+const MESSAGE_TYPE_LABELS: Record<string, string> = {
+  comment: "评论",
+  reply: "回复",
+  ban: "封禁",
+  unban: "解封",
+  takedown: "下架",
+  system: "系统",
+};
+
+/** 站内信列表 `/tutorial/messages` */
+export function renderMessagesPage(options: MessagesPageOptions): string {
+  const rows = options.messages.length
+    ? `<div class="message-list">${options.messages
+        .map((message) => {
+          const typeLabel = MESSAGE_TYPE_LABELS[message.type] ?? "系统";
+          const unread = !message.readAt;
+          return `<a class="message-item${unread ? " unread" : ""}" href="/tutorial/messages/read?id=${encodeURIComponent(message.id)}">
+  <span class="message-icon ${escapeHtml(message.type)}">${escapeHtml(typeLabel)}</span>
+  <span class="message-body">
+    <span class="message-title">${escapeHtml(message.title)}${unread ? ' <span class="unread-dot">未读</span>' : ""}</span>
+    <span class="message-content">${escapeHtml(message.content)}</span>
+    <span class="message-time">${escapeHtml(formatWikiTime(message.createdAt))}</span>
+  </span>
+</a>`;
+        })
+        .join("")}</div>`
+    : `<div class="empty">
+  <h2>站内信是空的</h2>
+  <p>收到评论回复、文章下架或账号封禁通知时，会显示在这里。</p>
+  <a class="btn primary" href="/tutorials">去知识库广场看看</a>
+</div>`;
+
+  const body = `<section class="messages-card">
+  <div class="messages-head">
+    <div>
+      <h1>站内信</h1>
+      <p>${escapeHtml(options.displayName)} · ${options.unread > 0 ? `有 <strong>${options.unread}</strong> 条未读` : "全部已读"}</p>
+    </div>
+    <div class="guide-actions">
+      ${options.unread > 0 ? `<a class="btn small" href="/tutorial/messages/read?all=1">全部标为已读</a>` : ""}
+      <a class="btn small" href="/tutorial/edit">返回编辑器</a>
+      <a class="btn small" href="/tutorial/me">个人中心</a>
+    </div>
+  </div>
+  ${rows}
+</section>`;
+
+  return renderLayout({
+    title: "站内信 - 缺氧教程",
+    description: "站内信与通知",
+    body,
+    isAdmin: options.isAdmin,
+    unreadMessages: options.unread,
+    loggedIn: true,
+  });
+}
+
 export interface ProfilePageOptions {
   userId: string;
   displayName: string;
   avatarUrl?: string;
   maxImageSize?: number;
   isAdmin?: boolean;
+  unreadMessages?: number;
 }
 
 /** 个人中心：查看自己的 ID / 名称并上传头像 */
@@ -2469,7 +2929,9 @@ export function renderProfilePage(options: ProfilePageOptions): string {
     <a class="btn" href="/tutorial/edit">返回编辑器</a>
     <a class="btn" href="/tutorial/trash">个人回收站</a>
     <a class="btn" href="/tutorials">知识库广场</a>
+    <a class="btn" href="/tutorial/messages">站内信${options.unreadMessages && options.unreadMessages > 0 ? `（${options.unreadMessages}）` : ""}</a>
     ${options.isAdmin ? `<a class="btn" href="/tutorial/admin">管理后台</a><a class="btn" href="/tutorial/admin/banned">封禁用户</a>` : ""}
+    <form class="logout-inline" method="post" action="/tutorial/logout"><button type="submit" class="btn danger">退出登录</button></form>
   </div>
 </section>
 <script>
@@ -2658,6 +3120,8 @@ export function renderProfilePage(options: ProfilePageOptions): string {
     title: "个人中心 - 缺氧教程",
     body,
     isAdmin: options.isAdmin,
+    unreadMessages: options.unreadMessages,
+    loggedIn: true,
   });
 }
 
@@ -2667,6 +3131,7 @@ export interface TrashPageOptions {
   avatarUrl?: string;
   items: TrashEntry[];
   retentionDays: number;
+  unreadMessages?: number;
 }
 
 function formatRemaining(ms: number): string {
@@ -2772,6 +3237,8 @@ export function renderTrashPage(options: TrashPageOptions): string {
   return renderLayout({
     title: "个人回收站 - 缺氧教程",
     body,
+    unreadMessages: options.unreadMessages,
+    loggedIn: true,
   });
 }
 
@@ -2800,6 +3267,7 @@ export interface AdminPageOptions {
   users: AdminUserItem[];
   totalBanned: number;
   adminIds?: string[];
+  unreadMessages?: number;
 }
 
 /** 管理员后台 `/tutorial/admin`：文章下架与用户封禁 */
@@ -3023,12 +3491,15 @@ export function renderAdminPage(options: AdminPageOptions): string {
     title: "管理后台 - 缺氧教程",
     body,
     isAdmin: true,
+    unreadMessages: options.unreadMessages,
+    loggedIn: true,
   });
 }
 
 export interface BannedPageOptions {
   adminId: string;
   items: BanRecord[];
+  unreadMessages?: number;
 }
 
 /** 封禁用户列表 `/tutorial/admin/banned`：查看原因并解封 */
@@ -3123,5 +3594,7 @@ export function renderBannedPage(options: BannedPageOptions): string {
     title: "封禁用户 - 管理后台",
     body,
     isAdmin: true,
+    unreadMessages: options.unreadMessages,
+    loggedIn: true,
   });
 }

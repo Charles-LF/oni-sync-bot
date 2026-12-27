@@ -80,6 +80,20 @@ export function createTutorialMarkdown() {
   md.renderer.rules.task_checkbox = (tokens: any[], idx: number) =>
     tokens[idx].content;
 
+  // Markdown 图片语法：外链图片不发送 Referer（兼容语雀等防盗链图床）
+  const defaultImageRule =
+    md.renderer.rules.image ??
+    ((tokens, idx, options, _env, self) =>
+      self.renderToken(tokens, idx, options));
+  md.renderer.rules.image = (tokens, idx, options, env, self) => {
+    const token = tokens[idx];
+    const src = String(token.attrGet("src") ?? "");
+    if (/^https?:\/\//i.test(src)) {
+      token.attrSet("referrerpolicy", "no-referrer");
+    }
+    return defaultImageRule(tokens, idx, options, env, self);
+  };
+
   md.renderer.rules.fence = (tokens: any[], idx: number) => {
     const token = tokens[idx];
     const info = String(token.info ?? "").trim();
