@@ -1363,6 +1363,10 @@ describe("tutorial/router 知识库模式", () => {
     assert.ok(editorHtml.includes("toc-edit-btn"));
     assert.ok(editorHtml.includes("kb-modal"));
     assert.ok(editorHtml.includes("group-modal"));
+    assert.ok(editorHtml.includes("group-parent-select"), "新建分组可选择所属父分组");
+    assert.ok(editorHtml.includes("onTocDragStart"), "目录整理应支持拖动");
+    assert.ok(editorHtml.includes("toc-drag-handle"));
+    assert.ok(editorHtml.includes("toc-root-drop"), "支持拖到最外层");
     const editorScript = /<script>\n([\s\S]*?)\n<\/script>/.exec(editorHtml);
     assert.ok(editorScript);
     assert.doesNotThrow(() => new Function(editorScript![1]), "知识库编辑器脚本语法应正确");

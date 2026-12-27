@@ -514,17 +514,40 @@ a:hover { text-decoration: underline; }
 .toc-doc-badge.published { background: var(--ok-soft); color: var(--ok); }
 .toc-doc-badge.draft { background: var(--warn-soft); color: var(--warn); }
 .toc-doc-badge.takedown { background: var(--danger-soft); color: var(--danger); }
+.toc-manage-hint {
+  padding: 2px 6px 8px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.55;
+}
 .toc-manage-row {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 4px 6px;
+  padding: 5px 6px;
   margin: 2px 0;
   border-radius: 8px;
   background: #fbfcfe;
   border: 1px solid var(--border);
+  transition: background 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
 }
+.toc-manage-row[draggable="true"] { cursor: grab; }
+.toc-manage-row.dragging { opacity: 0.45; }
+.toc-manage-row.drop-before { box-shadow: 0 -2px 0 0 var(--accent); }
+.toc-manage-row.drop-after { box-shadow: 0 2px 0 0 var(--accent); }
+.toc-manage-row.drop-inside { border-color: var(--accent); background: var(--accent-soft); }
 .toc-manage-row.group-row { background: #f8fafc; font-weight: 600; }
+.toc-drag-handle {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1;
+  letter-spacing: -2px;
+  padding: 0 2px;
+  user-select: none;
+  cursor: grab;
+}
+.toc-manage-icon { flex: 0 0 auto; font-size: 11px; opacity: 0.65; }
 .toc-manage-title {
   flex: 1;
   min-width: 0;
@@ -536,20 +559,30 @@ a:hover { text-decoration: underline; }
 }
 .toc-manage-controls { display: flex; gap: 2px; flex: 0 0 auto; }
 .toc-move-btn {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--card);
   color: var(--text-soft);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1;
   cursor: pointer;
 }
 .toc-move-btn:hover { border-color: var(--accent); color: var(--accent); }
 .toc-move-btn.danger:hover { border-color: var(--danger); color: var(--danger); }
 .toc-manage-children { margin-left: 13px; padding-left: 7px; border-left: 1px dashed var(--border); }
+.toc-root-drop {
+  margin-top: 8px;
+  padding: 7px 8px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 11px;
+  text-align: center;
+}
+.toc-root-drop.drop-inside { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-dark); }
 .inline-select {
   height: 26px;
   max-width: 130px;
@@ -809,7 +842,11 @@ a:hover { text-decoration: underline; }
   <div class="modal-backdrop" id="group-modal-backdrop"></div>
   <div class="modal-card">
     <h2 id="group-modal-title">新建分组</h2>
-    <p class="modal-hint">分组用于在目录树中归类文档，可在「整理目录」中调整层级和顺序。</p>
+    <p class="modal-hint">分组用于在目录树中归类文档，可在「整理目录」中拖动调整层级和顺序。</p>
+    <div class="modal-field" id="group-parent-field">
+      <label for="group-parent-select">所属分组</label>
+      <select id="group-parent-select" class="select-input"></select>
+    </div>
     <div class="modal-field">
       <label for="group-name-input">分组名称</label>
       <input id="group-name-input" type="text" maxlength="80" placeholder="例如：基础篇" autocomplete="off">
@@ -877,6 +914,8 @@ a:hover { text-decoration: underline; }
     kbModalEditId: "",
     groupModalMode: "create",
     groupModalId: "",
+    groupModalParentId: "",
+    dragNodeId: "",
     ban: INITIAL_BAN
   };
 
@@ -949,6 +988,8 @@ a:hover { text-decoration: underline; }
     groupModal: $("group-modal"),
     groupModalBackdrop: $("group-modal-backdrop"),
     groupModalTitle: $("group-modal-title"),
+    groupParentField: $("group-parent-field"),
+    groupParentSelect: $("group-parent-select"),
     groupNameInput: $("group-name-input"),
     groupModalError: $("group-modal-error"),
     groupModalCancel: $("group-modal-cancel"),
@@ -1407,22 +1448,36 @@ a:hover { text-decoration: underline; }
     btn.className = "toc-move-btn" + (danger ? " danger" : "");
     btn.textContent = text;
     btn.title = title;
+    btn.draggable = false;
     btn.addEventListener("click", onClick);
     return btn;
   }
 
   function renderManageNodes(parent, nodes, docsBySlug) {
-    (nodes || []).forEach(function (node, index) {
+    (nodes || []).forEach(function (node) {
       var row = document.createElement("div");
       row.className = "toc-manage-row" + (node.type === "group" ? " group-row" : "");
       row.setAttribute("data-node-id", node.id);
+      row.setAttribute("data-node-type", node.type);
+      row.draggable = true;
+      var handle = document.createElement("span");
+      handle.className = "toc-drag-handle";
+      handle.textContent = "⋮⋮";
+      handle.title = "按住拖动排序，拖到分组上可移入";
+      row.appendChild(handle);
+      var icon = document.createElement("span");
+      icon.className = "toc-manage-icon";
+      icon.textContent = node.type === "group" ? "📁" : "📄";
+      row.appendChild(icon);
       var title = document.createElement("span");
       title.className = "toc-manage-title";
       if (node.type === "group") {
         title.textContent = node.title;
+        title.title = node.title;
       } else {
         var item = docsBySlug[node.slug];
         title.textContent = item ? (item.title || item.slug) : node.slug;
+        title.title = title.textContent;
       }
       row.appendChild(title);
       var controls = document.createElement("span");
@@ -1471,6 +1526,10 @@ a:hover { text-decoration: underline; }
     state.list.forEach(function (item) { docsBySlug[item.slug] = item; });
     if (state.editingToc) {
       if (!state.tocDraft) state.tocDraft = cloneToc(lib.toc);
+      var manageHint = document.createElement("div");
+      manageHint.className = "toc-manage-hint";
+      manageHint.textContent = "按住 ⋮⋮ 拖动排序；拖到分组上移入，拖到底部移到最外层；也可以使用按钮。";
+      els.list.appendChild(manageHint);
       if (!state.tocDraft.length) {
         var emptyManage = document.createElement("div");
         emptyManage.className = "list-empty";
@@ -1479,6 +1538,11 @@ a:hover { text-decoration: underline; }
         return;
       }
       renderManageNodes(els.list, state.tocDraft, docsBySlug);
+      var rootDrop = document.createElement("div");
+      rootDrop.className = "toc-root-drop";
+      rootDrop.setAttribute("data-root-drop", "1");
+      rootDrop.textContent = "拖到这里移到最外层末尾";
+      els.list.appendChild(rootDrop);
       return;
     }
     var keyword = state.listSearch.trim().toLowerCase();
@@ -1730,22 +1794,53 @@ a:hover { text-decoration: underline; }
     els.groupModalError.classList.remove("hidden");
   }
 
-  function openGroupModal(mode, id) {
+  function collectGroupOptions(nodes, depth, out) {
+    (nodes || []).forEach(function (node) {
+      if (node.type !== "group") return;
+      var indent = "";
+      for (var i = 0; i < depth; i++) indent += "　";
+      out.push({ id: node.id, label: indent + "📁 " + node.title });
+      collectGroupOptions(node.children || [], depth + 1, out);
+    });
+  }
+
+  function populateGroupParentSelect(selectedId) {
+    els.groupParentSelect.textContent = "";
+    var rootOpt = document.createElement("option");
+    rootOpt.value = "";
+    rootOpt.textContent = "顶层目录";
+    els.groupParentSelect.appendChild(rootOpt);
+    var options = [];
+    collectGroupOptions(state.tocDraft || [], 0, options);
+    options.forEach(function (opt) {
+      var el = document.createElement("option");
+      el.value = opt.id;
+      el.textContent = opt.label;
+      els.groupParentSelect.appendChild(el);
+    });
+    els.groupParentSelect.value = selectedId && findTocNode(state.tocDraft || [], selectedId) ? selectedId : "";
+  }
+
+  function openGroupModal(mode, id, parentId) {
     if (state.unauthorized) return;
     var lib = currentLibrary();
     if (!lib) return;
     if (!state.editingToc) state.tocDraft = cloneToc(lib.toc);
     state.groupModalMode = mode;
     state.groupModalId = id || "";
+    state.groupModalParentId = parentId || "";
     setGroupModalError("");
     if (mode === "rename") {
       var node = state.tocDraft ? findTocNode(state.tocDraft, id) : null;
       if (!node || node.type !== "group") return;
       els.groupModalTitle.textContent = "重命名分组";
       els.groupNameInput.value = node.title || "";
+      els.groupParentField.classList.add("hidden");
     } else {
       els.groupModalTitle.textContent = "新建分组";
       els.groupNameInput.value = "";
+      els.groupParentField.classList.remove("hidden");
+      populateGroupParentSelect(parentId || "");
     }
     els.groupModal.classList.remove("hidden");
     setTimeout(function () { els.groupNameInput.focus(); }, 30);
@@ -1774,10 +1869,161 @@ a:hover { text-decoration: underline; }
       }
       node.title = name;
     } else {
-      state.tocDraft.push({ id: makeNodeId(), type: "group", title: name, children: [] });
+      var parentId = els.groupParentSelect ? els.groupParentSelect.value : "";
+      var newGroup = { id: makeNodeId(), type: "group", title: name, children: [] };
+      if (parentId) {
+        var parent = findTocNode(state.tocDraft, parentId);
+        if (!parent || parent.type !== "group") {
+          setGroupModalError("所属分组不存在，请重新选择");
+          return;
+        }
+        parent.children = parent.children || [];
+        parent.children.push(newGroup);
+        if (maxTocDepth(state.tocDraft) > 4) {
+          parent.children.pop();
+          setGroupModalError("目录最多支持 4 层，不能继续嵌套分组");
+          return;
+        }
+      } else {
+        state.tocDraft.push(newGroup);
+      }
     }
     closeGroupModal();
     persistTocDraft();
+  }
+
+  function nodeContainsId(node, id) {
+    if (!node || node.type !== "group") return false;
+    var children = node.children || [];
+    for (var i = 0; i < children.length; i++) {
+      if (children[i].id === id || nodeContainsId(children[i], id)) return true;
+    }
+    return false;
+  }
+
+  function clearTocDropClasses() {
+    var items = els.list.querySelectorAll(".toc-manage-row, .toc-root-drop");
+    for (var i = 0; i < items.length; i++) {
+      items[i].classList.remove("drop-before", "drop-after", "drop-inside");
+    }
+  }
+
+  function dropTocNode(draggedId, targetId, position) {
+    if (!state.tocDraft || !draggedId || !targetId || draggedId === targetId) return;
+    var dragged = findTocNode(state.tocDraft, draggedId);
+    var target = findTocNode(state.tocDraft, targetId);
+    if (!dragged || !target) return;
+    if (dragged.type === "group" && nodeContainsId(dragged, targetId)) {
+      showNotice("不能移动到自己的子分组中");
+      return;
+    }
+    if (position === "inside" && target.type !== "group") {
+      showNotice("只能移入分组");
+      return;
+    }
+    var backup = cloneToc(state.tocDraft);
+    var sourcePath = findTocPath(state.tocDraft, draggedId);
+    if (!sourcePath) return;
+    sourcePath.list.splice(sourcePath.index, 1);
+    var targetPath = findTocPath(state.tocDraft, targetId);
+    if (!targetPath) {
+      state.tocDraft = backup;
+      renderTree();
+      return;
+    }
+    if (position === "inside") {
+      targetPath.node.children = targetPath.node.children || [];
+      targetPath.node.children.push(dragged);
+    } else {
+      var insertIndex = targetPath.index + (position === "after" ? 1 : 0);
+      targetPath.list.splice(insertIndex, 0, dragged);
+    }
+    if (maxTocDepth(state.tocDraft) > 4) {
+      state.tocDraft = backup;
+      showNotice("目录最多支持 4 层");
+      renderTree();
+      return;
+    }
+    persistTocDraft();
+  }
+
+  function dropTocToRootEnd(draggedId) {
+    if (!state.tocDraft || !draggedId) return;
+    var path = findTocPath(state.tocDraft, draggedId);
+    if (!path) return;
+    var node = path.list.splice(path.index, 1)[0];
+    state.tocDraft.push(node);
+    persistTocDraft();
+  }
+
+  function onTocDragStart(event) {
+    if (!state.editingToc) return;
+    var row = event.target && event.target.closest ? event.target.closest(".toc-manage-row") : null;
+    if (!row) return;
+    var id = row.getAttribute("data-node-id") || "";
+    if (!id || !findTocNode(state.tocDraft || [], id)) return;
+    state.dragNodeId = id;
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = "move";
+      try { event.dataTransfer.setData("text/plain", id); } catch (e) {}
+    }
+    setTimeout(function () {
+      if (row.parentNode) row.classList.add("dragging");
+    }, 0);
+  }
+
+  function onTocDragOver(event) {
+    if (!state.editingToc || !state.dragNodeId) return;
+    var el = event.target && event.target.closest ? event.target.closest(".toc-manage-row, .toc-root-drop") : null;
+    if (!el) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+    clearTocDropClasses();
+    if (el.classList.contains("toc-root-drop")) {
+      el.classList.add("drop-inside");
+      return;
+    }
+    var targetId = el.getAttribute("data-node-id") || "";
+    if (!targetId || targetId === state.dragNodeId) return;
+    var dragged = findTocNode(state.tocDraft || [], state.dragNodeId);
+    if (dragged && dragged.type === "group" && nodeContainsId(dragged, targetId)) return;
+    var target = findTocNode(state.tocDraft || [], targetId);
+    if (!target) return;
+    var rect = el.getBoundingClientRect();
+    var ratio = rect.height > 0 ? (event.clientY - rect.top) / rect.height : 0.5;
+    var position;
+    if (target.type === "group") {
+      if (ratio < 0.25) position = "before";
+      else if (ratio > 0.75) position = "after";
+      else position = "inside";
+    } else {
+      position = ratio < 0.5 ? "before" : "after";
+    }
+    el.classList.add(position === "inside" ? "drop-inside" : position === "before" ? "drop-before" : "drop-after");
+  }
+
+  function onTocDrop(event) {
+    if (!state.editingToc || !state.dragNodeId) return;
+    var el = event.target && event.target.closest ? event.target.closest(".toc-manage-row, .toc-root-drop") : null;
+    if (!el) return;
+    event.preventDefault();
+    var draggedId = state.dragNodeId;
+    if (el.classList.contains("toc-root-drop")) {
+      dropTocToRootEnd(draggedId);
+    } else {
+      var targetId = el.getAttribute("data-node-id") || "";
+      var position = el.classList.contains("drop-inside") ? "inside" : el.classList.contains("drop-before") ? "before" : el.classList.contains("drop-after") ? "after" : "";
+      if (targetId && position) dropTocNode(draggedId, targetId, position);
+    }
+    state.dragNodeId = "";
+    clearTocDropClasses();
+  }
+
+  function onTocDragEnd() {
+    state.dragNodeId = "";
+    clearTocDropClasses();
+    var rows = els.list.querySelectorAll(".dragging");
+    for (var i = 0; i < rows.length; i++) rows[i].classList.remove("dragging");
   }
 
   function showBanModal(customText) {
@@ -2678,6 +2924,8 @@ a:hover { text-decoration: underline; }
   function toggleTocEditing() {
     if (!currentLibrary()) return;
     state.editingToc = !state.editingToc;
+    state.dragNodeId = "";
+    clearTocDropClasses();
     if (state.editingToc) {
       state.tocDraft = cloneToc(currentLibrary().toc);
       els.listSearch.value = "";
@@ -2745,6 +2993,10 @@ a:hover { text-decoration: underline; }
     state.listSearch = els.listSearch.value || "";
     renderTree();
   });
+  els.list.addEventListener("dragstart", onTocDragStart);
+  els.list.addEventListener("dragover", onTocDragOver);
+  els.list.addEventListener("drop", onTocDrop);
+  els.list.addEventListener("dragend", onTocDragEnd);
   window.addEventListener("beforeunload", beaconSave);
   window.addEventListener("pagehide", beaconSave);
   window.addEventListener("resize", function () {

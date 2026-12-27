@@ -952,6 +952,21 @@ describe("tutorial/storage 知识库与目录树", () => {
     assert.equal(aAfter?.library, libs[0].id);
   });
 
+  it("单个知识库支持创建 30 个及以上分组（目录节点上限 500）", async () => {
+    const { storage } = await newStorage();
+    const lib = await storage.createLibrary("u1", "Dave", { name: "多分组" });
+    const toc = Array.from({ length: 30 }, (_, index) => ({
+      id: `group-${index}`,
+      type: "group" as const,
+      title: `分组 ${index + 1}`,
+      children: [],
+    }));
+    const saved = await storage.saveLibraryToc(lib.id, "u1", toc);
+    assert.equal(saved.toc.length, 30);
+    assert.equal(saved.toc[29].type, "group");
+    assert.equal(saved.toc[29].title, "分组 30");
+  });
+
   it("用户只能管理自己的知识库，默认知识库不可删除", async () => {
     const { storage } = await newStorage();
     const own = await storage.ensureDefaultLibrary("u1", "Dave");
