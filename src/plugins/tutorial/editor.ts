@@ -9,6 +9,8 @@
  *   navigator.sendBeacon 兜底；同时写 localStorage 草稿，断网/误关后可恢复。
  */
 
+import type { BanRecord } from "./storage";
+
 const VEDITOR_VERSION = "3.10.9";
 const VEDITOR_BASE = `https://cdn.jsdelivr.net/npm/vditor@${VEDITOR_VERSION}`;
 const VEDITOR_JS_SRI =
@@ -21,6 +23,8 @@ export interface EditorPageOptions {
   displayName?: string;
   avatarUrl?: string;
   maxImageSize?: number;
+  isAdmin?: boolean;
+  ban?: BanRecord | null;
 }
 
 function safeJson(value: unknown): string {
@@ -397,6 +401,160 @@ a:hover { text-decoration: underline; }
 }
 .editor-footer a { color: var(--muted); }
 .editor-footer a:hover { color: var(--accent); }
+/* 知识库 / 目录树 */
+.user-role {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #fde68a;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.kb-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.kb-toolbar .select-input { flex: 1; min-width: 0; }
+.kb-actions {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 6px;
+}
+.kb-actions .btn { padding: 0 10px; }
+.kb-actions .btn.primary { grid-column: 1 / -1; }
+.toc-tree { padding: 0 10px 12px; }
+.toc-group { margin: 2px 0; }
+.toc-group > summary {
+  cursor: pointer;
+  list-style: none;
+  padding: 6px 8px;
+  border-radius: 9px;
+  color: var(--text-soft);
+  font-size: 13px;
+  font-weight: 600;
+  user-select: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.toc-group > summary::-webkit-details-marker { display: none; }
+.toc-group > summary::before {
+  content: "▸";
+  color: var(--muted);
+  font-size: 11px;
+  transition: transform 0.12s ease;
+}
+.toc-group[open] > summary::before { transform: rotate(90deg); }
+.toc-group > summary:hover { background: var(--bg-soft); }
+.toc-group-count { color: var(--muted); font-size: 11px; font-weight: 400; }
+.toc-group-children {
+  margin-left: 12px;
+  padding-left: 8px;
+  border-left: 1px dashed var(--border);
+}
+.toc-doc-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.toc-doc-main { min-width: 0; flex: 1; }
+.toc-doc-item .item-title { margin-bottom: 3px; }
+.toc-doc-badge {
+  flex: 0 0 auto;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  line-height: 1.5;
+}
+.toc-doc-badge.published { background: var(--ok-soft); color: var(--ok); }
+.toc-doc-badge.draft { background: var(--warn-soft); color: var(--warn); }
+.toc-doc-badge.takedown { background: var(--danger-soft); color: var(--danger); }
+.toc-manage-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  margin: 2px 0;
+  border-radius: 8px;
+  background: #fbfcfe;
+  border: 1px solid var(--border);
+}
+.toc-manage-row.group-row { background: #f8fafc; font-weight: 600; }
+.toc-manage-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text);
+}
+.toc-manage-controls { display: flex; gap: 2px; flex: 0 0 auto; }
+.toc-move-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--text-soft);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+.toc-move-btn:hover { border-color: var(--accent); color: var(--accent); }
+.toc-move-btn.danger:hover { border-color: var(--danger); color: var(--danger); }
+.toc-manage-children { margin-left: 13px; padding-left: 7px; border-left: 1px dashed var(--border); }
+.inline-select {
+  height: 26px;
+  max-width: 130px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: #fbfcfe;
+  color: var(--text-soft);
+  font-size: 12px;
+  outline: none;
+}
+.inline-select:focus { border-color: var(--accent); }
+/* 下架 / 封禁提示 */
+.moderation-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 11px 14px;
+  border-radius: 11px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.moderation-banner strong { display: block; font-size: 14px; }
+.moderation-banner p { margin: 3px 0 0; }
+.moderation-banner.ban { background: var(--danger-soft); color: var(--danger); border: 1px solid #fecaca; }
+.moderation-banner.takedown { background: var(--warn-soft); color: var(--warn); border: 1px solid #fde68a; }
+.moderation-hint { color: inherit; opacity: 0.85; font-size: 12px; }
+.modal-field { display: grid; gap: 5px; margin-bottom: 12px; }
+.modal-field label { font-size: 12px; color: var(--muted); }
+.modal-field input, .modal-field textarea {
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fbfcfe;
+  color: var(--text);
+  font: inherit;
+  outline: none;
+}
+.modal-field textarea { min-height: 88px; resize: vertical; }
+.modal-field input:focus, .modal-field textarea:focus { border-color: var(--accent); background: var(--card); }
+.modal-actions-spacer { flex: 1; }
+.ban-reason-text { white-space: pre-wrap; word-break: break-word; }
 @media (max-width: 900px) {
   .mobile-only { display: inline-flex; }
   .editor-layout { flex: 1; min-height: 0; }
@@ -450,40 +608,54 @@ a:hover { text-decoration: underline; }
 <body>
 <header class="topbar">
   <div class="brandline">
-    <a class="brand" href="/tutorials">缺氧<span>教程</span></a>
-    <button type="button" id="sidebar-toggle" class="btn tiny mobile-only" aria-label="打开我的教程列表" aria-expanded="false">☰ 教程</button>
-    <span class="crumb">教程编辑器</span>
+    <a class="brand" href="/tutorials">缺氧<span>知识库</span></a>
+    <button type="button" id="sidebar-toggle" class="btn tiny mobile-only" aria-label="打开知识库目录" aria-expanded="false">☰ 目录</button>
+    <span class="crumb">知识库编辑器</span>
   </div>
   <div class="topbar-right">
-    <a class="nav-link" href="/tutorials" target="_blank" rel="noopener">教程广场 ↗</a>
+    <a class="nav-link" href="/tutorials" target="_blank" rel="noopener">知识库广场 ↗</a>
+    ${options.isAdmin ? `<a class="nav-link" href="/tutorial/admin" target="_blank" rel="noopener">管理后台 ↗</a>` : ""}
     <a class="user-chip" href="/tutorial/me" title="个人中心：查看 ID / 修改头像">
       <span class="avatar" id="user-avatar"></span>
       <span id="user-name"></span>
+      <span id="user-role" class="user-role${options.isAdmin ? "" : " hidden"}">管理员</span>
     </a>
   </div>
 </header>
 <div class="editor-layout">
   <aside class="sidebar" id="sidebar">
     <div class="side-head">
-      <input id="list-search" class="search-input" type="search" placeholder="搜索我的教程…" autocomplete="off">
-      <select id="list-sort" class="select-input" aria-label="文章列表排序">
-        <option value="updated">最近更新</option>
-        <option value="created">最近创建</option>
-        <option value="title">标题 A-Z</option>
-      </select>
-      <button type="button" id="new-btn" class="btn primary block">＋ 新建教程</button>
+      <div class="kb-toolbar">
+        <select id="kb-select" class="select-input" aria-label="切换知识库"></select>
+        <button type="button" id="kb-settings-btn" class="btn tiny" title="编辑当前知识库">设置</button>
+        <button type="button" id="kb-new-btn" class="btn tiny primary" title="新建知识库">＋</button>
+      </div>
+      <div class="kb-actions">
+        <button type="button" id="new-btn" class="btn primary block">＋ 新建文档</button>
+        <button type="button" id="new-group-btn" class="btn">＋ 分组</button>
+        <button type="button" id="toc-edit-btn" class="btn">整理目录</button>
+      </div>
+      <input id="list-search" class="search-input" type="search" placeholder="搜索当前知识库文档…" autocomplete="off">
     </div>
-    <div id="article-list" class="article-list"></div>
+    <div id="toc-tree" class="article-list toc-tree"></div>
     <div class="side-foot">
-      <a href="/tutorial/trash">个人回收站</a> · <a href="/tutorials" target="_blank" rel="noopener">查看教程广场 ↗</a>
+      <a href="/tutorial/trash">个人回收站</a> · <a href="/tutorials" target="_blank" rel="noopener">知识库广场 ↗</a>
     </div>
   </aside>
   <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
   <section class="main">
+    <div id="ban-banner" class="moderation-banner ban hidden">
+      <div>
+        <strong>账号已被封禁，暂时不能发布文章</strong>
+        <p id="ban-banner-reason"></p>
+        <p class="moderation-hint">你仍可以创建和编辑草稿；已发布文章已锁定编辑，可先自行下架后再编辑草稿（封禁期间仍不能重新发布）。</p>
+      </div>
+    </div>
     <div id="empty-state" class="empty-state hidden">
       <h2 id="empty-title"></h2>
       <p id="empty-desc"></p>
-      <button type="button" id="empty-new-btn" class="btn primary hidden">＋ 新建教程</button>
+      <button type="button" id="empty-new-btn" class="btn primary hidden">＋ 新建文档</button>
+      <button type="button" id="empty-kb-btn" class="btn hidden">＋ 新建知识库</button>
       <a id="empty-link" class="btn primary hidden" href="/tutorial/login">查看登录说明</a>
     </div>
     <div id="workspace" class="workspace hidden">
@@ -493,6 +665,10 @@ a:hover { text-decoration: underline; }
           <div class="field tags-field">
             <label for="tags-input">标签</label>
             <input id="tags-input" type="text" placeholder="用逗号分隔，如：新手, 电力" autocomplete="off">
+          </div>
+          <div class="field kb-field">
+            <label for="doc-library-select">知识库</label>
+            <select id="doc-library-select" class="inline-select" aria-label="所属知识库"></select>
           </div>
           <div class="field slug-field">
             <label>链接</label>
@@ -510,6 +686,14 @@ a:hover { text-decoration: underline; }
             <button type="button" id="publish-btn" class="btn">发布</button>
           </div>
         </div>
+      </div>
+      <div id="takedown-banner" class="moderation-banner takedown hidden">
+        <div>
+          <strong>文章已被管理员下架</strong>
+          <p id="takedown-reason"></p>
+          <p class="moderation-hint">请先阅读并确认下架原因，确认后才能重新发布。</p>
+        </div>
+        <button type="button" id="takedown-ack-btn" class="btn primary">我已阅读并确认</button>
       </div>
       <div id="notice" class="notice hidden"></div>
       <div class="editor-card">
@@ -543,6 +727,57 @@ a:hover { text-decoration: underline; }
     </div>
   </div>
 </div>
+<div id="ban-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="ban-modal-title">
+  <div class="modal-backdrop" id="ban-modal-backdrop"></div>
+  <div class="modal-card">
+    <h2 id="ban-modal-title">账号已被封禁</h2>
+    <p class="modal-hint">封禁期间不能发布文章，但可以创建和编辑草稿；已发布文章已锁定编辑。</p>
+    <div class="moderation-banner ban">
+      <div><strong>封禁原因</strong><p id="ban-modal-reason" class="ban-reason-text"></p></div>
+    </div>
+    <div class="modal-actions">
+      <button type="button" id="ban-modal-close" class="btn primary">我知道了</button>
+    </div>
+  </div>
+</div>
+<div id="kb-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="kb-modal-title">
+  <div class="modal-backdrop" id="kb-modal-backdrop"></div>
+  <div class="modal-card">
+    <h2 id="kb-modal-title">新建知识库</h2>
+    <p class="modal-hint">知识库用于组织你的文档，可创建目录分组并手动整理顺序。</p>
+    <div class="modal-field">
+      <label for="kb-name-input">知识库名称</label>
+      <input id="kb-name-input" type="text" maxlength="80" placeholder="例如：新手入门 / 电力系统" autocomplete="off">
+    </div>
+    <div class="modal-field">
+      <label for="kb-desc-input">简介（可选）</label>
+      <textarea id="kb-desc-input" maxlength="500" placeholder="简单介绍一下这个知识库的内容"></textarea>
+    </div>
+    <div id="kb-modal-error" class="modal-error hidden"></div>
+    <div class="modal-actions">
+      <button type="button" id="kb-modal-delete" class="btn danger hidden">删除知识库</button>
+      <span class="modal-actions-spacer"></span>
+      <button type="button" id="kb-modal-cancel" class="btn">取消</button>
+      <button type="button" id="kb-modal-save" class="btn primary">保存</button>
+    </div>
+  </div>
+</div>
+<div id="group-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="group-modal-title">
+  <div class="modal-backdrop" id="group-modal-backdrop"></div>
+  <div class="modal-card">
+    <h2 id="group-modal-title">新建分组</h2>
+    <p class="modal-hint">分组用于在目录树中归类文档，可在「整理目录」中调整层级和顺序。</p>
+    <div class="modal-field">
+      <label for="group-name-input">分组名称</label>
+      <input id="group-name-input" type="text" maxlength="80" placeholder="例如：基础篇" autocomplete="off">
+    </div>
+    <div id="group-modal-error" class="modal-error hidden"></div>
+    <div class="modal-actions">
+      <button type="button" id="group-modal-cancel" class="btn">取消</button>
+      <button type="button" id="group-modal-save" class="btn primary">保存</button>
+    </div>
+  </div>
+</div>
 <footer class="editor-footer">
   <a href="/tutorial/terms" target="_blank" rel="noopener">用户协议</a>
   <span>·</span>
@@ -557,20 +792,30 @@ a:hover { text-decoration: underline; }
     userId: ${safeJson(userId)},
     displayName: ${safeJson(displayName)},
     avatarUrl: ${safeJson(avatarUrl)},
-    maxImageSize: ${maxImageSize}
+    maxImageSize: ${maxImageSize},
+    isAdmin: ${options.isAdmin ? "true" : "false"},
+    ban: ${safeJson(options.ban ?? null)}
   };
   var USER_ID = window.__TUTORIAL_USER__.userId || "";
   var DISPLAY_NAME = window.__TUTORIAL_USER__.displayName || USER_ID || "匿名";
   var AVATAR_URL = window.__TUTORIAL_USER__.avatarUrl || "";
   var MAX_IMAGE_SIZE = window.__TUTORIAL_USER__.maxImageSize || (2 * 1024 * 1024);
+  var IS_ADMIN = !!window.__TUTORIAL_USER__.isAdmin;
+  var INITIAL_BAN = window.__TUTORIAL_USER__.ban || null;
   var VEDITOR_BASE = "${VEDITOR_BASE}";
   var VEDITOR_JS_SRI = "${VEDITOR_JS_SRI}";
   var IMAGE_ACCEPT = "image/png,image/jpeg,image/gif,image/webp,image/avif";
 
   var state = {
     list: [],
+    libraries: [],
+    currentLibraryId: "",
+    editingToc: false,
+    tocDraft: null,
+    tocSaving: false,
+    tocDirty: false,
+    collapsedGroups: {},
     listSearch: "",
-    listSort: "updated",
     current: null,
     dirty: false,
     saving: false,
@@ -584,28 +829,40 @@ a:hover { text-decoration: underline; }
     statusKind: "saved",
     unauthorized: false,
     uploadExtra: { slug: "" },
-    publishMode: "publish"
+    publishMode: "publish",
+    kbModalMode: "create",
+    kbModalEditId: "",
+    groupModalMode: "create",
+    groupModalId: "",
+    ban: INITIAL_BAN
   };
 
   function $(id) { return document.getElementById(id); }
   var els = {
     userAvatar: $("user-avatar"),
     userName: $("user-name"),
-    listSearch: $("list-search"),
-    listSort: $("list-sort"),
+    userRole: $("user-role"),
+    kbSelect: $("kb-select"),
+    kbSettingsBtn: $("kb-settings-btn"),
+    kbNewBtn: $("kb-new-btn"),
     newBtn: $("new-btn"),
-    list: $("article-list"),
+    newGroupBtn: $("new-group-btn"),
+    tocEditBtn: $("toc-edit-btn"),
+    listSearch: $("list-search"),
+    list: $("toc-tree"),
     emptyState: $("empty-state"),
     emptyTitle: $("empty-title"),
     emptyDesc: $("empty-desc"),
     emptyLink: $("empty-link"),
     emptyNewBtn: $("empty-new-btn"),
+    emptyKbBtn: $("empty-kb-btn"),
     sidebar: $("sidebar"),
     sidebarToggle: $("sidebar-toggle"),
     sidebarBackdrop: $("sidebar-backdrop"),
     workspace: $("workspace"),
     title: $("title-input"),
     tags: $("tags-input"),
+    docLibrarySelect: $("doc-library-select"),
     slugLabel: $("slug-label"),
     copyLink: $("copy-link"),
     stats: $("stats"),
@@ -615,6 +872,11 @@ a:hover { text-decoration: underline; }
     deleteBtn: $("delete-btn"),
     publishBtn: $("publish-btn"),
     notice: $("notice"),
+    takedownBanner: $("takedown-banner"),
+    takedownReason: $("takedown-reason"),
+    takedownAckBtn: $("takedown-ack-btn"),
+    banBanner: $("ban-banner"),
+    banBannerReason: $("ban-banner-reason"),
     vditorHost: $("vditor"),
     fallback: $("fallback-editor"),
     publishModal: $("publish-modal"),
@@ -627,7 +889,27 @@ a:hover { text-decoration: underline; }
     publishSource: $("publish-source"),
     publishModalError: $("publish-modal-error"),
     publishModalCancel: $("publish-modal-cancel"),
-    publishModalConfirm: $("publish-modal-confirm")
+    publishModalConfirm: $("publish-modal-confirm"),
+    banModal: $("ban-modal"),
+    banModalBackdrop: $("ban-modal-backdrop"),
+    banModalReason: $("ban-modal-reason"),
+    banModalClose: $("ban-modal-close"),
+    kbModal: $("kb-modal"),
+    kbModalBackdrop: $("kb-modal-backdrop"),
+    kbModalTitle: $("kb-modal-title"),
+    kbNameInput: $("kb-name-input"),
+    kbDescInput: $("kb-desc-input"),
+    kbModalError: $("kb-modal-error"),
+    kbModalDelete: $("kb-modal-delete"),
+    kbModalCancel: $("kb-modal-cancel"),
+    kbModalSave: $("kb-modal-save"),
+    groupModal: $("group-modal"),
+    groupModalBackdrop: $("group-modal-backdrop"),
+    groupModalTitle: $("group-modal-title"),
+    groupNameInput: $("group-name-input"),
+    groupModalError: $("group-modal-error"),
+    groupModalCancel: $("group-modal-cancel"),
+    groupModalSave: $("group-modal-save")
   };
 
   els.userName.textContent = DISPLAY_NAME;
@@ -670,7 +952,7 @@ a:hover { text-decoration: underline; }
     }, 8000);
   }
 
-  function showEmpty(title, desc, link, showCreate) {
+  function showEmpty(title, desc, link, showCreate, showCreateKb) {
     els.emptyTitle.textContent = title;
     els.emptyDesc.textContent = desc;
     if (link && link.href) {
@@ -684,6 +966,11 @@ a:hover { text-decoration: underline; }
       els.emptyNewBtn.classList.remove("hidden");
     } else {
       els.emptyNewBtn.classList.add("hidden");
+    }
+    if (showCreateKb && !state.unauthorized) {
+      els.emptyKbBtn.classList.remove("hidden");
+    } else {
+      els.emptyKbBtn.classList.add("hidden");
     }
     els.emptyState.classList.remove("hidden");
     els.workspace.classList.add("hidden");
@@ -740,7 +1027,9 @@ a:hover { text-decoration: underline; }
           throw err;
         }
         if (!res.ok || data.ok === false) {
-          throw new Error(data.error || ("请求失败（" + res.status + "）"));
+          var err = new Error(data.error || ("请求失败（" + res.status + "）"));
+          err.code = data.code || "";
+          throw err;
         }
         return data;
       });
@@ -814,55 +1103,765 @@ a:hover { text-decoration: underline; }
     els.stats.textContent = words + " 字 · 约 " + minutes + " 分钟";
   }
 
-  function visibleList() {
-    var keyword = state.listSearch.trim().toLowerCase();
-    var items = state.list.filter(function (item) {
-      if (!keyword) return true;
-      var haystack = ((item.title || "") + " " + item.slug + " " + (item.tags || []).join(" ") + " " + (item.authorName || "")).toLowerCase();
-      return haystack.indexOf(keyword) !== -1;
-    });
-    items.sort(function (a, b) {
-      if (state.listSort === "title") return String(a.title || "").localeCompare(String(b.title || ""), "zh-Hans-CN");
-      if (state.listSort === "created") return (Date.parse(b.created) || 0) - (Date.parse(a.created) || 0);
-      return (Date.parse(b.updated) || 0) - (Date.parse(a.updated) || 0);
-    });
-    return items;
+  function cloneToc(toc) {
+    try { return JSON.parse(JSON.stringify(toc || [])); } catch (e) { return []; }
   }
 
-  function renderList() {
+  function flattenTocDocs(toc) {
+    var docs = [];
+    function visit(nodes) {
+      (nodes || []).forEach(function (node) {
+        if (node.type === "doc") docs.push(node);
+        else visit(node.children || []);
+      });
+    }
+    visit(toc);
+    return docs;
+  }
+
+  function countTocDocs(nodes) {
+    var count = 0;
+    function visit(list) {
+      (list || []).forEach(function (node) {
+        if (node.type === "doc") count++;
+        else visit(node.children || []);
+      });
+    }
+    visit(nodes);
+    return count;
+  }
+
+  function maxTocDepth(toc) {
+    var max = 0;
+    function visit(nodes, depth) {
+      (nodes || []).forEach(function (node) {
+        if (depth > max) max = depth;
+        if (node.type === "group") visit(node.children || [], depth + 1);
+      });
+    }
+    visit(toc || [], 1);
+    return max;
+  }
+
+  function makeNodeId() {
+    return "n" + Date.now().toString(36) + Math.floor(Math.random() * 1e9).toString(36);
+  }
+
+  function findTocNode(nodes, id) {
+    for (var i = 0; i < (nodes || []).length; i++) {
+      var node = nodes[i];
+      if (node.id === id) return node;
+      if (node.type === "group") {
+        var found = findTocNode(node.children || [], id);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
+  function findTocPath(nodes, id, parentGroup, outerList, outerIndex) {
+    for (var i = 0; i < (nodes || []).length; i++) {
+      var node = nodes[i];
+      if (node.id === id) {
+        return {
+          list: nodes,
+          index: i,
+          node: node,
+          parentGroup: parentGroup || null,
+          outerList: outerList || null,
+          outerIndex: typeof outerIndex === "number" ? outerIndex : -1
+        };
+      }
+      if (node.type === "group") {
+        var found = findTocPath(node.children || [], id, node, nodes, i);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
+  function findLibrary(id) {
+    for (var i = 0; i < state.libraries.length; i++) {
+      if (state.libraries[i].id === id) return state.libraries[i];
+    }
+    return null;
+  }
+
+  function currentLibrary() {
+    return findLibrary(state.currentLibraryId) || state.libraries[0] || null;
+  }
+
+  function syncCurrentLibrary() {
+    if (!findLibrary(state.currentLibraryId)) {
+      state.currentLibraryId = state.libraries.length ? state.libraries[0].id : "";
+    }
+    var lib = currentLibrary();
+    if (!state.editingToc) state.tocDraft = lib ? cloneToc(lib.toc) : null;
+    return lib;
+  }
+
+  function docMatchesSearch(item, keyword) {
+    var haystack = ((item.title || "") + " " + item.slug + " " + (item.tags || []).join(" ")).toLowerCase();
+    return haystack.indexOf(keyword) !== -1;
+  }
+
+  function filterTocNodes(nodes, keyword, docsBySlug) {
+    var result = [];
+    (nodes || []).forEach(function (node) {
+      if (node.type === "doc") {
+        var item = docsBySlug[node.slug];
+        if (item && docMatchesSearch(item, keyword)) result.push(node);
+      } else {
+        var children = filterTocNodes(node.children || [], keyword, docsBySlug);
+        if (children.length > 0) {
+          result.push({ id: node.id, type: "group", title: node.title, children: children });
+        }
+      }
+    });
+    return result;
+  }
+
+  function renderLibrarySelect() {
+    els.kbSelect.textContent = "";
+    state.libraries.forEach(function (lib) {
+      var opt = document.createElement("option");
+      opt.value = lib.id;
+      opt.textContent = lib.name + (lib.isDefault ? "（默认）" : "");
+      els.kbSelect.appendChild(opt);
+    });
+    if (currentLibrary()) els.kbSelect.value = state.currentLibraryId;
+  }
+
+  function renderDocLibrarySelect() {
+    els.docLibrarySelect.textContent = "";
+    state.libraries.forEach(function (lib) {
+      var opt = document.createElement("option");
+      opt.value = lib.id;
+      opt.textContent = lib.name;
+      els.docLibrarySelect.appendChild(opt);
+    });
+    if (state.current && findLibrary(state.current.library)) {
+      els.docLibrarySelect.value = state.current.library;
+    }
+  }
+
+  function renderDocItem(item) {
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "article-item toc-doc-item" + (state.current && state.current.slug === item.slug ? " active" : "");
+    btn.setAttribute("data-slug", item.slug);
+    btn.addEventListener("click", function () { closeSidebar(); void openArticle(item.slug); });
+
+    var main = document.createElement("div");
+    main.className = "toc-doc-main";
+    var title = document.createElement("div");
+    title.className = "item-title";
+    title.textContent = item.title || item.slug;
+
+    var meta = document.createElement("div");
+    meta.className = "item-meta";
+    var badge = document.createElement("span");
+    badge.className = "toc-doc-badge " + (item.published ? "published" : "draft");
+    badge.textContent = item.published ? "已发布" : "草稿";
+    var time = document.createElement("span");
+    time.textContent = formatShortTime(item.updated);
+    meta.appendChild(badge);
+    if (item.takedown && !item.takedown.acknowledgedAt) {
+      var td = document.createElement("span");
+      td.className = "toc-doc-badge takedown";
+      td.textContent = "待确认";
+      meta.appendChild(td);
+    }
+    meta.appendChild(time);
+    main.appendChild(title);
+    main.appendChild(meta);
+    btn.appendChild(main);
+    return btn;
+  }
+
+  function renderNormalNodes(parent, nodes, keyword, docsBySlug) {
+    (nodes || []).forEach(function (node) {
+      if (node.type === "doc") {
+        var item = docsBySlug[node.slug];
+        if (item) parent.appendChild(renderDocItem(item));
+        return;
+      }
+      var details = document.createElement("details");
+      details.className = "toc-group";
+      details.setAttribute("data-group-id", node.id);
+      if (!state.collapsedGroups[node.id]) details.open = true;
+      details.addEventListener("toggle", function () {
+        state.collapsedGroups[node.id] = !details.open;
+      });
+      var summary = document.createElement("summary");
+      var titleSpan = document.createElement("span");
+      titleSpan.textContent = node.title;
+      summary.appendChild(titleSpan);
+      var countSpan = document.createElement("span");
+      countSpan.className = "toc-group-count";
+      countSpan.textContent = String(countTocDocs(node.children || []));
+      summary.appendChild(countSpan);
+      details.appendChild(summary);
+      var childrenEl = document.createElement("div");
+      childrenEl.className = "toc-group-children";
+      renderNormalNodes(childrenEl, node.children || [], keyword, docsBySlug);
+      details.appendChild(childrenEl);
+      parent.appendChild(details);
+    });
+  }
+
+  function makeMoveButton(text, title, onClick, danger) {
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "toc-move-btn" + (danger ? " danger" : "");
+    btn.textContent = text;
+    btn.title = title;
+    btn.addEventListener("click", onClick);
+    return btn;
+  }
+
+  function renderManageNodes(parent, nodes, docsBySlug) {
+    (nodes || []).forEach(function (node, index) {
+      var row = document.createElement("div");
+      row.className = "toc-manage-row" + (node.type === "group" ? " group-row" : "");
+      row.setAttribute("data-node-id", node.id);
+      var title = document.createElement("span");
+      title.className = "toc-manage-title";
+      if (node.type === "group") {
+        title.textContent = node.title;
+      } else {
+        var item = docsBySlug[node.slug];
+        title.textContent = item ? (item.title || item.slug) : node.slug;
+      }
+      row.appendChild(title);
+      var controls = document.createElement("span");
+      controls.className = "toc-manage-controls";
+      controls.appendChild(makeMoveButton("↑", "上移", function () { moveTocNode(node.id, -1); }));
+      controls.appendChild(makeMoveButton("↓", "下移", function () { moveTocNode(node.id, 1); }));
+      controls.appendChild(makeMoveButton("→", "移入上一个分组（降级）", function () { indentTocNode(node.id); }));
+      controls.appendChild(makeMoveButton("←", "移出分组（升级）", function () { outdentTocNode(node.id); }));
+      if (node.type === "group") {
+        controls.appendChild(makeMoveButton("改", "重命名分组", function () { openGroupModal("rename", node.id); }));
+        controls.appendChild(makeMoveButton("删", "删除分组（组内文档移到上一层）", function () { deleteTocGroup(node.id); }, true));
+      } else {
+        controls.appendChild(makeMoveButton("开", "打开文档", function () {
+          state.editingToc = false;
+          renderTocEditButton();
+          void openArticle(node.slug);
+        }));
+      }
+      row.appendChild(controls);
+      parent.appendChild(row);
+      if (node.type === "group") {
+        var childWrap = document.createElement("div");
+        childWrap.className = "toc-manage-children";
+        renderManageNodes(childWrap, node.children || [], docsBySlug);
+        parent.appendChild(childWrap);
+      }
+    });
+  }
+
+  function renderTocEditButton() {
+    els.tocEditBtn.textContent = state.editingToc ? "完成整理" : "整理目录";
+    els.tocEditBtn.classList.toggle("primary", state.editingToc);
+  }
+
+  function renderTree() {
     els.list.textContent = "";
-    var items = visibleList();
-    if (!items.length) {
+    var lib = currentLibrary();
+    if (!lib) {
+      var noLib = document.createElement("div");
+      noLib.className = "list-empty";
+      noLib.textContent = "还没有知识库";
+      els.list.appendChild(noLib);
+      return;
+    }
+    var docsBySlug = {};
+    state.list.forEach(function (item) { docsBySlug[item.slug] = item; });
+    if (state.editingToc) {
+      if (!state.tocDraft) state.tocDraft = cloneToc(lib.toc);
+      if (!state.tocDraft.length) {
+        var emptyManage = document.createElement("div");
+        emptyManage.className = "list-empty";
+        emptyManage.textContent = "当前知识库还没有文档或分组";
+        els.list.appendChild(emptyManage);
+        return;
+      }
+      renderManageNodes(els.list, state.tocDraft, docsBySlug);
+      return;
+    }
+    var keyword = state.listSearch.trim().toLowerCase();
+    var toc = keyword ? filterTocNodes(lib.toc, keyword, docsBySlug) : (lib.toc || []);
+    if (!toc.length) {
       var hint = document.createElement("div");
       hint.className = "list-empty";
-      hint.textContent = state.list.length ? "没有匹配的教程" : "还没有教程";
+      hint.textContent = keyword ? "没有匹配的文档" : "这个知识库还没有文档";
       els.list.appendChild(hint);
       return;
     }
-    items.forEach(function (item) {
-      var btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "article-item" + (state.current && state.current.slug === item.slug ? " active" : "");
-      btn.setAttribute("data-slug", item.slug);
-      btn.addEventListener("click", function () { closeSidebar(); void openArticle(item.slug); });
+    renderNormalNodes(els.list, toc, keyword, docsBySlug);
+  }
 
-      var title = document.createElement("div");
-      title.className = "item-title";
-      title.textContent = item.title || item.slug;
+  function renderList() {
+    renderTree();
+  }
 
-      var meta = document.createElement("div");
-      meta.className = "item-meta";
-      var badge = document.createElement("span");
-      badge.className = "badge " + (item.published ? "published" : "draft");
-      badge.textContent = item.published ? "已发布" : "草稿";
-      var time = document.createElement("span");
-      time.textContent = formatShortTime(item.updated);
-      meta.appendChild(badge);
-      meta.appendChild(time);
+  function persistTocDraft() {
+    var lib = currentLibrary();
+    if (!lib || !state.tocDraft) return;
+    lib.toc = cloneToc(state.tocDraft);
+    state.tocDirty = true;
+    renderTree();
+    flushTocSave();
+  }
 
-      btn.appendChild(title);
-      btn.appendChild(meta);
-      els.list.appendChild(btn);
+  function flushTocSave() {
+    if (state.tocSaving || !state.tocDirty) return;
+    var lib = currentLibrary();
+    if (!lib) return;
+    state.tocSaving = true;
+    state.tocDirty = false;
+    var snapshot = cloneToc(lib.toc);
+    api("/api/tutorial/libraries/toc", {
+      method: "POST",
+      body: { id: lib.id, toc: snapshot }
+    }).then(function (data) {
+      if (data.library) lib.updatedAt = data.library.updatedAt;
+    }).catch(function (err) {
+      if (err && err.unauthorized) return;
+      state.tocDirty = false;
+      state.editingToc = false;
+      renderTocEditButton();
+      showNotice("目录保存失败：" + ((err && err.message) || "请重试"));
+      void loadLibraries();
+    }).then(function () {
+      state.tocSaving = false;
+      if (state.tocDirty) flushTocSave();
+    });
+  }
+
+  function moveTocNode(id, delta) {
+    if (!state.tocDraft) return;
+    var path = findTocPath(state.tocDraft, id);
+    if (!path) return;
+    var target = path.index + delta;
+    if (target < 0 || target >= path.list.length) return;
+    var temp = path.list[path.index];
+    path.list[path.index] = path.list[target];
+    path.list[target] = temp;
+    persistTocDraft();
+  }
+
+  function indentTocNode(id) {
+    if (!state.tocDraft) return;
+    var path = findTocPath(state.tocDraft, id);
+    if (!path || path.index <= 0) {
+      showNotice("前面没有分组可以移入");
+      return;
+    }
+    var prev = path.list[path.index - 1];
+    if (prev.type !== "group") {
+      showNotice("只能移入前一个分组");
+      return;
+    }
+    var node = path.list.splice(path.index, 1)[0];
+    prev.children = prev.children || [];
+    prev.children.push(node);
+    if (maxTocDepth(state.tocDraft) > 4) {
+      prev.children.pop();
+      path.list.splice(path.index, 0, node);
+      showNotice("目录最多支持 4 层");
+      return;
+    }
+    persistTocDraft();
+  }
+
+  function outdentTocNode(id) {
+    if (!state.tocDraft) return;
+    var path = findTocPath(state.tocDraft, id);
+    if (!path || !path.parentGroup || !path.outerList) {
+      showNotice("已经在最外层");
+      return;
+    }
+    var node = path.list.splice(path.index, 1)[0];
+    var parentIndex = path.outerList.indexOf(path.parentGroup);
+    if (parentIndex < 0) parentIndex = path.outerIndex;
+    path.outerList.splice(parentIndex + 1, 0, node);
+    persistTocDraft();
+  }
+
+  function deleteTocGroup(id) {
+    if (!state.tocDraft) return;
+    var path = findTocPath(state.tocDraft, id);
+    if (!path || path.node.type !== "group") return;
+    if (!window.confirm("确定删除分组「" + path.node.title + "」吗？\\n组内文档会移到上一层目录，不会被删除。")) return;
+    var children = path.node.children || [];
+    path.list.splice.apply(path.list, [path.index, 1].concat(children));
+    persistTocDraft();
+  }
+
+  function setKbModalError(text) {
+    if (!text) {
+      els.kbModalError.textContent = "";
+      els.kbModalError.classList.add("hidden");
+      return;
+    }
+    els.kbModalError.textContent = text;
+    els.kbModalError.classList.remove("hidden");
+  }
+
+  function openKbModal(mode) {
+    if (state.unauthorized) return;
+    state.kbModalMode = mode;
+    setKbModalError("");
+    if (mode === "edit") {
+      var lib = currentLibrary();
+      if (!lib) return;
+      state.kbModalEditId = lib.id;
+      els.kbModalTitle.textContent = "编辑知识库";
+      els.kbNameInput.value = lib.name || "";
+      els.kbDescInput.value = lib.description || "";
+      els.kbModalDelete.classList.toggle("hidden", !!lib.isDefault);
+      els.kbModalDelete.title = lib.isDefault ? "默认知识库不能删除" : "";
+    } else {
+      state.kbModalEditId = "";
+      els.kbModalTitle.textContent = "新建知识库";
+      els.kbNameInput.value = "";
+      els.kbDescInput.value = "";
+      els.kbModalDelete.classList.add("hidden");
+    }
+    els.kbModal.classList.remove("hidden");
+    setTimeout(function () { els.kbNameInput.focus(); }, 30);
+  }
+
+  function closeKbModal() {
+    els.kbModal.classList.add("hidden");
+    setKbModalError("");
+  }
+
+  function saveKbModal() {
+    var name = els.kbNameInput.value.trim();
+    var description = els.kbDescInput.value.trim();
+    if (!name) {
+      setKbModalError("请输入知识库名称");
+      els.kbNameInput.focus();
+      return;
+    }
+    var editing = state.kbModalMode === "edit";
+    var payload = editing
+      ? { id: state.kbModalEditId, name: name, description: description }
+      : { name: name, description: description };
+    els.kbModalSave.disabled = true;
+    els.kbModalSave.textContent = "保存中…";
+    api(editing ? "/api/tutorial/libraries/update" : "/api/tutorial/libraries/create", {
+      method: "POST",
+      body: payload
+    }).then(function (data) {
+      var lib = data.library;
+      var found = false;
+      for (var i = 0; i < state.libraries.length; i++) {
+        if (state.libraries[i].id === lib.id) { state.libraries[i] = lib; found = true; break; }
+      }
+      if (!found) state.libraries.push(lib);
+      if (!editing) {
+        state.currentLibraryId = lib.id;
+        state.current = null;
+        state.dirty = false;
+        renderLibrarySelect();
+        renderDocLibrarySelect();
+        renderTree();
+        closeKbModal();
+        showNotice("已创建知识库「" + lib.name + "」，现在可以新建文档了。");
+        if (!state.editingToc) state.tocDraft = cloneToc(lib.toc);
+        showEmpty("这个知识库还没有文档", "点击下方按钮新建第一篇文档，或先创建分组整理目录。", null, true, false);
+      } else {
+        state.currentLibraryId = lib.id;
+        renderLibrarySelect();
+        renderDocLibrarySelect();
+        state.tocDraft = state.editingToc ? state.tocDraft : cloneToc(lib.toc);
+        renderTree();
+        closeKbModal();
+        showNotice("知识库信息已更新。");
+      }
+    }).catch(function (err) {
+      if (err && err.unauthorized) { closeKbModal(); return; }
+      setKbModalError((err && err.message) || "保存失败");
+    }).then(function () {
+      els.kbModalSave.disabled = false;
+      els.kbModalSave.textContent = "保存";
+    });
+  }
+
+  function deleteCurrentLibrary() {
+    var lib = currentLibrary();
+    if (!lib) return;
+    if (lib.isDefault) {
+      setKbModalError("默认知识库不能删除");
+      return;
+    }
+    if (!window.confirm("确定删除知识库「" + lib.name + "」吗？\\n其中的文档会移动到默认知识库，不会被删除。")) return;
+    els.kbModalDelete.disabled = true;
+    els.kbModalDelete.textContent = "删除中…";
+    api("/api/tutorial/libraries/delete", { method: "POST", body: { id: lib.id } })
+      .then(function () {
+        closeKbModal();
+        return refreshWorkspaceData();
+      })
+      .then(function () {
+        state.current = null;
+        state.dirty = false;
+        var current = currentLibrary();
+        var first = current ? flattenTocDocs(current.toc)[0] : null;
+        if (first && docExists(first.slug)) {
+          return openArticle(first.slug).then(function () {
+            showNotice("已删除知识库「" + lib.name + "」，文档已移动到默认知识库。");
+          });
+        }
+        showCurrentLibraryEmpty();
+      })
+      .catch(function (err) {
+        if (err && err.unauthorized) { closeKbModal(); return; }
+        setKbModalError((err && err.message) || "删除失败");
+      })
+      .then(function () {
+        els.kbModalDelete.disabled = false;
+        els.kbModalDelete.textContent = "删除知识库";
+      });
+  }
+
+  function setGroupModalError(text) {
+    if (!text) {
+      els.groupModalError.textContent = "";
+      els.groupModalError.classList.add("hidden");
+      return;
+    }
+    els.groupModalError.textContent = text;
+    els.groupModalError.classList.remove("hidden");
+  }
+
+  function openGroupModal(mode, id) {
+    if (state.unauthorized) return;
+    var lib = currentLibrary();
+    if (!lib) return;
+    if (!state.editingToc) state.tocDraft = cloneToc(lib.toc);
+    state.groupModalMode = mode;
+    state.groupModalId = id || "";
+    setGroupModalError("");
+    if (mode === "rename") {
+      var node = state.tocDraft ? findTocNode(state.tocDraft, id) : null;
+      if (!node || node.type !== "group") return;
+      els.groupModalTitle.textContent = "重命名分组";
+      els.groupNameInput.value = node.title || "";
+    } else {
+      els.groupModalTitle.textContent = "新建分组";
+      els.groupNameInput.value = "";
+    }
+    els.groupModal.classList.remove("hidden");
+    setTimeout(function () { els.groupNameInput.focus(); }, 30);
+  }
+
+  function closeGroupModal() {
+    els.groupModal.classList.add("hidden");
+    setGroupModalError("");
+  }
+
+  function saveGroupModal() {
+    var lib = currentLibrary();
+    if (!lib) return;
+    var name = els.groupNameInput.value.trim();
+    if (!name) {
+      setGroupModalError("请输入分组名称");
+      els.groupNameInput.focus();
+      return;
+    }
+    if (!state.tocDraft) state.tocDraft = cloneToc(lib.toc);
+    if (state.groupModalMode === "rename") {
+      var node = findTocNode(state.tocDraft, state.groupModalId);
+      if (!node || node.type !== "group") {
+        setGroupModalError("分组不存在");
+        return;
+      }
+      node.title = name;
+    } else {
+      state.tocDraft.push({ id: makeNodeId(), type: "group", title: name, children: [] });
+    }
+    closeGroupModal();
+    persistTocDraft();
+  }
+
+  function showBanModal(customText) {
+    var reason = state.ban ? (state.ban.reason || "未填写原因") : "";
+    els.banModalReason.textContent = customText || reason;
+    els.banModal.classList.remove("hidden");
+  }
+
+  function closeBanModal() {
+    els.banModal.classList.add("hidden");
+  }
+
+  function renderBanState() {
+    if (state.ban) {
+      els.banBanner.classList.remove("hidden");
+      els.banBannerReason.textContent = state.ban.reason || "未填写原因";
+    } else {
+      els.banBanner.classList.add("hidden");
+    }
+  }
+
+  function renderTakedownState() {
+    var takedown = state.current && state.current.takedown;
+    if (takedown && !takedown.acknowledgedAt) {
+      els.takedownBanner.classList.remove("hidden");
+      els.takedownReason.textContent = takedown.reason || "未填写原因";
+    } else {
+      els.takedownBanner.classList.add("hidden");
+    }
+  }
+
+  function acknowledgeTakedown() {
+    if (!state.current || state.unauthorized) return;
+    var slug = state.current.slug;
+    els.takedownAckBtn.disabled = true;
+    els.takedownAckBtn.textContent = "提交中…";
+    api("/api/tutorial/takedown/ack", { method: "POST", body: { slug: slug } })
+      .then(function (data) {
+        if (!state.current || state.current.slug !== slug) return;
+        state.current.takedown = data.tutorial.takedown || state.current.takedown;
+        updateListFromTutorial(data.tutorial);
+        renderTakedownState();
+        showNotice("已确认下架原因，现在可以重新发布文章了。");
+      })
+      .catch(function (err) {
+        if (err && err.unauthorized) return;
+        showNotice("确认失败：" + ((err && err.message) || "请重试"));
+      })
+      .then(function () {
+        els.takedownAckBtn.disabled = false;
+        els.takedownAckBtn.textContent = "我已阅读并确认";
+      });
+  }
+
+  function loadLibraries() {
+    return api("/api/tutorial/libraries").then(function (data) {
+      state.libraries = data.libraries || [];
+      if (!findLibrary(state.currentLibraryId)) {
+        if (state.current && findLibrary(state.current.library)) {
+          state.currentLibraryId = state.current.library;
+        } else {
+          state.currentLibraryId = state.libraries.length ? state.libraries[0].id : "";
+        }
+      }
+      syncCurrentLibrary();
+      renderLibrarySelect();
+      renderDocLibrarySelect();
+      renderTree();
+    });
+  }
+
+  function refreshWorkspaceData() {
+    return Promise.all([
+      api("/api/tutorial/list"),
+      api("/api/tutorial/libraries")
+    ]).then(function (results) {
+      var listData = results[0];
+      var libData = results[1];
+      state.list = listData.tutorials || [];
+      state.ban = listData.banned || null;
+      renderBanState();
+      state.libraries = libData.libraries || [];
+      if (!findLibrary(state.currentLibraryId)) {
+        if (state.current && findLibrary(state.current.library)) {
+          state.currentLibraryId = state.current.library;
+        } else {
+          state.currentLibraryId = state.libraries.length ? state.libraries[0].id : "";
+        }
+      }
+      state.editingToc = false;
+      renderTocEditButton();
+      syncCurrentLibrary();
+      renderLibrarySelect();
+      renderDocLibrarySelect();
+      renderTree();
+    });
+  }
+
+  function docExists(slug) {
+    for (var i = 0; i < state.list.length; i++) {
+      if (state.list[i].slug === slug) return state.list[i];
+    }
+    return null;
+  }
+
+  function showCurrentLibraryEmpty() {
+    var lib = currentLibrary();
+    state.current = null;
+    state.dirty = false;
+    renderDocLibrarySelect();
+    renderTree();
+    if (!lib) {
+      showEmpty("还没有知识库", "点击下方按钮创建一个知识库，然后开始写文档。", null, false, true);
+    } else {
+      showEmpty(
+        "这个知识库还没有文档",
+        "点击下方按钮新建第一篇文档，或先创建分组整理目录。",
+        null,
+        true,
+        false
+      );
+    }
+  }
+
+  function selectLibrary(id) {
+    if (!findLibrary(id)) return;
+    var finish = function () {
+      state.currentLibraryId = id;
+      state.editingToc = false;
+      renderTocEditButton();
+      syncCurrentLibrary();
+      renderLibrarySelect();
+      renderTree();
+      var lib = currentLibrary();
+      if (state.current && state.current.library === id) {
+        renderDocLibrarySelect();
+        return;
+      }
+      state.current = null;
+      state.dirty = false;
+      var first = lib ? flattenTocDocs(lib.toc)[0] : null;
+      if (first && docExists(first.slug)) {
+        return openArticle(first.slug);
+      }
+      showCurrentLibraryEmpty();
+    };
+    if (state.current && state.dirty) void saveNow(false).then(finish);
+    else finish();
+  }
+
+  function moveCurrentDocToLibrary() {
+    if (!state.current || state.unauthorized) return;
+    var targetId = els.docLibrarySelect.value;
+    if (!targetId || !findLibrary(targetId) || targetId === state.current.library) return;
+    var slug = state.current.slug;
+    var before = state.dirty ? saveNow(false) : Promise.resolve();
+    before.then(function () {
+      return api("/api/tutorial/libraries/move-doc", {
+        method: "POST",
+        body: { slug: slug, libraryId: targetId }
+      });
+    }).then(function (data) {
+      if (state.current && state.current.slug === slug) {
+        state.current.library = data.tutorial.library || targetId;
+        state.current.updated = data.tutorial.updated || state.current.updated;
+      }
+      state.currentLibraryId = targetId;
+      return refreshWorkspaceData();
+    }).then(function () {
+      renderDocLibrarySelect();
+      showNotice("已移动到新的知识库。");
+    }).catch(function (err) {
+      if (err && err.unauthorized) return;
+      alert("移动失败：" + ((err && err.message) || err));
+      renderDocLibrarySelect();
     });
   }
 
@@ -876,6 +1875,8 @@ a:hover { text-decoration: underline; }
       published: !!tutorial.published,
       origin: tutorial.origin === "reprint" ? "reprint" : "original",
       source: tutorial.source || "",
+      library: tutorial.library || "",
+      takedown: tutorial.takedown || null,
       created: tutorial.created,
       updated: tutorial.updated
     };
@@ -951,6 +1952,8 @@ a:hover { text-decoration: underline; }
       state.current.authorName = tutorial.authorName || state.current.authorName;
       state.current.origin = tutorial.origin === "reprint" ? "reprint" : "original";
       state.current.source = tutorial.source || "";
+      state.current.library = tutorial.library || state.current.library;
+      state.current.takedown = tutorial.takedown || null;
       var nowKey = JSON.stringify(collect());
       state.dirty = nowKey !== snapshotKey;
       updateListFromTutorial(tutorial);
@@ -965,6 +1968,11 @@ a:hover { text-decoration: underline; }
     }).catch(function (err) {
       if (err && err.unauthorized) return;
       setStatus("error", "保存失败");
+      if (err && err.message) showNotice(err.message);
+      if (err && err.code === "banned") {
+        state.ban = state.ban || { reason: err.message };
+        renderBanState();
+      }
       console.error("教程保存失败", err);
     }).then(function () {
       state.saving = false;
@@ -988,16 +1996,27 @@ a:hover { text-decoration: underline; }
       published: !!tutorial.published,
       origin: tutorial.origin === "reprint" ? "reprint" : "original",
       source: tutorial.source || "",
+      library: tutorial.library || "",
+      takedown: tutorial.takedown || null,
       created: tutorial.created,
       updated: tutorial.updated
     };
     state.uploadExtra.slug = tutorial.slug;
     state.dirty = !!restored;
+    if (state.current.library && findLibrary(state.current.library)) {
+      state.currentLibraryId = state.current.library;
+    }
+    state.editingToc = false;
+    renderTocEditButton();
+    syncCurrentLibrary();
+    renderLibrarySelect();
+    renderDocLibrarySelect();
     els.title.value = tutorial.title || "";
     els.tags.value = (tutorial.tags || []).join(", ");
     els.slugLabel.textContent = "/tutorials/" + tutorial.slug;
     setEditorBody(tutorial.body || "");
     updatePublishUi();
+    renderTakedownState();
     updateStats();
     if (restored) {
       setStatus("dirty", "未保存");
@@ -1062,14 +2081,30 @@ a:hover { text-decoration: underline; }
   function createNew() {
     if (state.unauthorized) return;
     closeSidebar();
+    if (!currentLibrary()) {
+      openKbModal("create");
+      return;
+    }
     els.newBtn.disabled = true;
     els.emptyNewBtn.disabled = true;
     var before = state.current && state.dirty ? saveNow(false) : Promise.resolve();
     before.then(function () {
-      return api("/api/tutorial/create", { method: "POST", body: { title: "未命名教程", tags: [], body: "" } });
+      return api("/api/tutorial/create", {
+        method: "POST",
+        body: {
+          title: "未命名教程",
+          tags: [],
+          body: "",
+          library: state.currentLibraryId
+        }
+      });
     }).then(function (data) {
-      updateListFromTutorial(data.tutorial);
-      return openArticle(data.tutorial.slug, data.tutorial);
+      var tutorial = data.tutorial;
+      updateListFromTutorial(tutorial);
+      state.currentLibraryId = tutorial.library || state.currentLibraryId;
+      return loadLibraries().then(function () {
+        return openArticle(tutorial.slug, tutorial);
+      });
     }).then(function () {
       els.title.focus();
       if (els.title.select) els.title.select();
@@ -1174,15 +2209,25 @@ a:hover { text-decoration: underline; }
       state.current.published = !!data.tutorial.published;
       state.current.origin = data.tutorial.origin === "reprint" ? "reprint" : "original";
       state.current.source = data.tutorial.source || "";
+      state.current.library = data.tutorial.library || state.current.library;
+      state.current.takedown = data.tutorial.takedown || state.current.takedown;
       state.current.updated = data.tutorial.updated;
       updateListFromTutorial(data.tutorial);
       updatePublishUi();
+      renderTakedownState();
       setStatus("saved", "已保存 " + formatClock(new Date()));
       closePublishModal();
       showNotice(wasPublished ? "发布声明已更新。" : "已发布，公开页现在可以访问了。");
     }).catch(function (err) {
       if (err && err.unauthorized) {
         closePublishModal();
+        return;
+      }
+      if (err && err.code === "banned") {
+        closePublishModal();
+        state.ban = state.ban || { reason: err.message || "未填写原因" };
+        renderBanState();
+        showBanModal(err.message);
         return;
       }
       setPublishError((err && err.message) || "发布失败，请稍后重试");
@@ -1195,9 +2240,31 @@ a:hover { text-decoration: underline; }
     });
   }
 
+  function ensureCanRequestPublish() {
+    if (!state.current || state.unauthorized) return false;
+    if (state.ban) {
+      showBanModal();
+      return false;
+    }
+    if (state.current.takedown && !state.current.takedown.acknowledgedAt) {
+      showNotice("文章已被管理员下架，请先阅读并确认下架原因后再重新发布。");
+      if (els.takedownBanner.scrollIntoView) {
+        els.takedownBanner.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      return false;
+    }
+    return true;
+  }
+
+  function openDeclareModal() {
+    if (!ensureCanRequestPublish()) return;
+    openPublishModal("declare");
+  }
+
   function togglePublish() {
     if (!state.current || state.unauthorized) return;
     if (!state.current.published) {
+      if (!ensureCanRequestPublish()) return;
       var title = els.title.value.trim();
       var body = getBody();
       if (!title || title === "未命名教程") {
@@ -1251,14 +2318,19 @@ a:hover { text-decoration: underline; }
       clearDraft(slug);
       state.current = null;
       state.dirty = false;
-      renderList();
-      var next = state.list[0];
-      if (next) {
-        return openArticle(next.slug).then(function () {
-          showNotice("已删除《" + title + "》，5 天内可在个人回收站恢复。");
-        });
-      }
-      showEmpty("还没有教程", "已删除《" + title + "》，5 天内可在个人回收站恢复；也可以点击下方按钮继续新建。", null, true);
+      state.editingToc = false;
+      renderTocEditButton();
+      return loadLibraries().then(function () {
+        var lib = currentLibrary();
+        var first = lib ? flattenTocDocs(lib.toc)[0] : null;
+        if (first && docExists(first.slug)) {
+          return openArticle(first.slug).then(function () {
+            showNotice("已删除《" + title + "》，5 天内可在个人回收站恢复。");
+          });
+        }
+        showCurrentLibraryEmpty();
+        showNotice("已删除《" + title + "》，5 天内可在个人回收站恢复。");
+      });
     }).catch(function (err) {
       if (!err || !err.unauthorized) {
         alert("删除失败：" + ((err && err.message) || err));
@@ -1512,31 +2584,72 @@ a:hover { text-decoration: underline; }
     } catch (e) { /* 忽略 */ }
   }
 
+  function toggleTocEditing() {
+    if (!currentLibrary()) return;
+    state.editingToc = !state.editingToc;
+    if (state.editingToc) {
+      state.tocDraft = cloneToc(currentLibrary().toc);
+      els.listSearch.value = "";
+      state.listSearch = "";
+      showNotice("整理目录：使用 ↑ ↓ 调整顺序，→ 移入上一个分组，← 移出分组。");
+    } else {
+      if (state.tocDirty) flushTocSave();
+      syncCurrentLibrary();
+    }
+    renderTocEditButton();
+    renderTree();
+  }
+
+  function closeTopModal() {
+    if (!els.banModal.classList.contains("hidden")) { closeBanModal(); return true; }
+    if (!els.kbModal.classList.contains("hidden")) { closeKbModal(); return true; }
+    if (!els.groupModal.classList.contains("hidden")) { closeGroupModal(); return true; }
+    if (!els.publishModal.classList.contains("hidden")) { closePublishModal(); return true; }
+    return false;
+  }
+
+  renderBanState();
+  renderTocEditButton();
   els.title.addEventListener("input", onInput);
   els.tags.addEventListener("input", onInput);
   els.fallback.addEventListener("input", onInput);
   els.newBtn.addEventListener("click", createNew);
   els.emptyNewBtn.addEventListener("click", createNew);
+  els.emptyKbBtn.addEventListener("click", function () { openKbModal("create"); });
   if (els.sidebarToggle) els.sidebarToggle.addEventListener("click", toggleSidebar);
   if (els.sidebarBackdrop) els.sidebarBackdrop.addEventListener("click", closeSidebar);
   els.deleteBtn.addEventListener("click", deleteCurrent);
   els.publishBtn.addEventListener("click", togglePublish);
-  els.declareBtn.addEventListener("click", function () { openPublishModal("declare"); });
+  els.declareBtn.addEventListener("click", openDeclareModal);
+  els.takedownAckBtn.addEventListener("click", acknowledgeTakedown);
+  els.kbSelect.addEventListener("change", function () {
+    selectLibrary(els.kbSelect.value);
+  });
+  els.kbNewBtn.addEventListener("click", function () { openKbModal("create"); });
+  els.kbSettingsBtn.addEventListener("click", function () { openKbModal("edit"); });
+  els.newGroupBtn.addEventListener("click", function () { openGroupModal("create"); });
+  els.tocEditBtn.addEventListener("click", toggleTocEditing);
+  els.docLibrarySelect.addEventListener("change", moveCurrentDocToLibrary);
+  els.kbModalCancel.addEventListener("click", closeKbModal);
+  els.kbModalBackdrop.addEventListener("click", closeKbModal);
+  els.kbModalSave.addEventListener("click", saveKbModal);
+  els.kbModalDelete.addEventListener("click", deleteCurrentLibrary);
+  els.groupModalCancel.addEventListener("click", closeGroupModal);
+  els.groupModalBackdrop.addEventListener("click", closeGroupModal);
+  els.groupModalSave.addEventListener("click", saveGroupModal);
   els.publishModalCancel.addEventListener("click", closePublishModal);
   els.publishModalBackdrop.addEventListener("click", closePublishModal);
   els.publishModalConfirm.addEventListener("click", confirmPublish);
   els.publishReprint.addEventListener("change", syncPublishOriginFields);
+  els.banModalClose.addEventListener("click", closeBanModal);
+  els.banModalBackdrop.addEventListener("click", closeBanModal);
   els.copyLink.addEventListener("click", copyPublicLink);
   els.status.addEventListener("click", function () {
     if (state.current) void saveNow(true);
   });
   els.listSearch.addEventListener("input", function () {
     state.listSearch = els.listSearch.value || "";
-    renderList();
-  });
-  els.listSort.addEventListener("change", function () {
-    state.listSort = els.listSort.value || "updated";
-    renderList();
+    renderTree();
   });
   window.addEventListener("beforeunload", beaconSave);
   window.addEventListener("pagehide", beaconSave);
@@ -1544,9 +2657,8 @@ a:hover { text-decoration: underline; }
     if (window.innerWidth > 900) closeSidebar();
   });
   window.addEventListener("keydown", function (event) {
-    if (event.key === "Escape" && !els.publishModal.classList.contains("hidden")) {
-      closePublishModal();
-      return;
+    if (event.key === "Escape") {
+      if (closeTopModal()) return;
     }
     if ((event.ctrlKey || event.metaKey) && (event.key === "s" || event.key === "S")) {
       event.preventDefault();
@@ -1563,18 +2675,44 @@ a:hover { text-decoration: underline; }
   els.list.textContent = "";
   api("/api/tutorial/list").then(function (data) {
     state.list = data.tutorials || [];
-    renderList();
-    var target = null;
+    state.ban = data.banned || null;
+    renderBanState();
+    return api("/api/tutorial/libraries");
+  }).then(function (libData) {
+    state.libraries = libData.libraries || [];
+    var queryKb = "";
+    try {
+      queryKb = new URLSearchParams(window.location.search).get("kb") || "";
+    } catch (e) {}
     var hash = "";
     try { hash = decodeURIComponent((window.location.hash || "").replace(/^#/, "")); } catch (e) {}
-    for (var i = 0; i < state.list.length; i++) {
-      if (state.list[i].slug === hash) { target = state.list[i]; break; }
+    var hashDoc = docExists(hash);
+    if (hashDoc && findLibrary(hashDoc.library)) {
+      state.currentLibraryId = hashDoc.library;
+    } else if (queryKb && findLibrary(queryKb)) {
+      state.currentLibraryId = queryKb;
+    } else {
+      var defaultLib = null;
+      for (var i = 0; i < state.libraries.length; i++) {
+        if (state.libraries[i].isDefault) { defaultLib = state.libraries[i]; break; }
+      }
+      state.currentLibraryId = defaultLib
+        ? defaultLib.id
+        : (state.libraries.length ? state.libraries[0].id : "");
     }
-    if (!target) target = state.list[0];
-    if (target) {
-      return openArticle(target.slug);
+    syncCurrentLibrary();
+    renderLibrarySelect();
+    renderDocLibrarySelect();
+    renderTree();
+    if (hashDoc) {
+      return openArticle(hashDoc.slug);
     }
-    showEmpty("还没有教程", "点击「新建教程」创建你的第一篇教程。", null, true);
+    var lib = currentLibrary();
+    var first = lib ? flattenTocDocs(lib.toc)[0] : null;
+    if (first && docExists(first.slug)) {
+      return openArticle(first.slug);
+    }
+    showCurrentLibraryEmpty();
   }).catch(function (err) {
     if (!err || !err.unauthorized) {
       showEmpty("加载失败", (err && err.message) || "请刷新页面重试", null, false);

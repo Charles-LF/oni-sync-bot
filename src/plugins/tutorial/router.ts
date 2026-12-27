@@ -18,8 +18,12 @@ import {
 } from "./auth";
 import { renderEditorPage } from "./editor";
 import {
+  renderAdminPage,
   renderArticlePage,
+  renderBannedPage,
   renderDeviceLoginPage,
+  renderKbPage,
+  renderKbPlazaPage,
   renderLicensePage,
   renderListPage,
   renderLoginGuidePage,
@@ -27,8 +31,18 @@ import {
   renderProfilePage,
   renderTermsPage,
   renderTrashPage,
+  type AdminArticleItem,
+  type AdminUserItem,
+  type LibraryPlazaItem,
   type TocItem,
 } from "./render";
+import {
+  filterPublicToc,
+  flattenTocDocs,
+  isValidLibraryId,
+  type KnowledgeBase,
+  type LibraryTocNode,
+} from "./libraries";
 import { TutorialCatalog } from "./search";
 import {
   buildAvatarUrl,
@@ -234,6 +248,7 @@ function errorStatus(error: TutorialError): number {
     case "invalid-input":
       return 400;
     case "forbidden":
+    case "banned":
       return 403;
     case "not-found":
       return 404;
@@ -304,6 +319,24 @@ function headingText(token: any): string {
     }
   }
   return text.trim();
+}
+
+/** 公开知识库目录：只保留已发布文档，并兜底补入未挂到目录树的文档 */
+function publicTocFor(
+  library: KnowledgeBase,
+  publishedCards: Array<{ slug: string }>,
+): LibraryTocNode[] {
+  const available = new Set(publishedCards.map((card) => card.slug));
+  const toc = filterPublicToc(library.toc, available);
+  const included = new Set(flattenTocDocs(toc).map((node) => node.slug));
+  const extras: LibraryTocNode[] = publishedCards
+    .filter((card) => !included.has(card.slug))
+    .map((card) => ({
+      id: `extra-${card.slug}`,
+      type: "doc" as const,
+      slug: card.slug,
+    }));
+  return extras.length > 0 ? [...toc, ...extras] : toc;
 }
 
 /** markdown-it 渲染 + 收集 h2-h4 目录（给标题加稳定 id） */
@@ -435,6 +468,57 @@ export function registerTutorialRoutes(
     return session;
   };
 
+  const adminIds = new Set(
+    (config.tutorialAdminIds ?? [])
+      .map((id) => String(id ?? "").trim())
+      .filter(Boolean),
+  );
+  const adminIdList = [...adminIds];
+  const isAdminUser = (userId?: string): boolean => {
+    const id = String(userId ?? "").trim();
+    return Boolean(id && adminIds.has(id));
+  };
+  const viewerIsAdmin = (c: RouteContext): boolean =>
+    isAdminUser(currentSession(c)?.userId);
+
+  const requireAdminApi = (c: RouteContext): SessionRecord | null => {
+    const session = currentSession(c);
+    if (!session) {
+      sendJson(c, 401, {
+        ok: false,
+        error: "未登录或登录已过期，请在 QQ 发送「教程编辑」重新获取链接",
+      });
+      return null;
+    }
+    if (!isAdminUser(session.userId)) {
+      sendJson(c, 403, { ok: false, error: "需要教程管理员权限" });
+      return null;
+    }
+    return session;
+  };
+
+  const requireAdminPage = (c: RouteContext): SessionRecord | null => {
+    const session = currentSession(c);
+    if (!session) {
+      sendHtml(
+        c,
+        401,
+        renderLoginGuidePage({ message: "需要先登录后访问管理后台" }),
+        "no-store",
+      );
+      return null;
+    }
+    if (!isAdminUser(session.userId)) {
+      sendHtml(
+        c,
+        403,
+        renderMessagePage("无权访问", "需要教程管理员权限才能访问管理后台。"),
+      );
+      return null;
+    }
+    return session;
+  };
+
   /** 建立登录 session 并写 cookie（登录成功 / 群聊确认成功后共用） */
   const establishSession = (
     c: RouteContext,
@@ -495,31 +579,192 @@ export function registerTutorialRoutes(
 
   // ------------------------------------------------------------ 公开博客
 
+  const pageSizeFor = (): number => {
+    const pageSizeRaw = Number(config.tutorialPageSize);
+    return Number.isFinite(pageSizeRaw) && pageSizeRaw > 0
+      ? Math.min(Math.floor(pageSizeRaw), 50)
+      : 8;
+  };
+  const pageFor = (c: RouteContext): number => {
+    const pageRaw = Number(queryString(c.query?.page));
+    return Number.isFinite(pageRaw) && pageRaw > 0 ? Math.floor(pageRaw) : 1;
+  };
+
+  // 知识库广场首页
   router.get(
     "/tutorials",
+    wrapHtml(async (c) => {
+      const q = queryString(c.query?.q).trim().slice(0, 100);
+      const rawSort = queryString(c.query?.sort) || "updated";
+      const sort = ["updated", "created", "name"].includes(rawSort)
+        ? rawSort
+        : "updated";
+      const order = queryString(c.query?.order) === "asc" ? "asc" : "desc";
+      const page = pageFor(c);
+      const pageSize = pageSizeFor();
+      const [libraries, cards, profiles] = await Promise.all([
+        storage.listLibraries(),
+        catalog.all(),
+        storage.listAuthorProfiles().catch(() => []),
+      ]);
+      const avatarByAuthor = new Map<string, string>();
+      for (const profile of profiles) {
+        avatarByAuthor.set(profile.userId, buildAvatarUrl(profile));
+      }
+      const countByLib = new Map<string, number>();
+      const latestByLib = new Map<string, string>();
+      for (const card of cards) {
+        if (!card.library) continue;
+        countByLib.set(card.library, (countByLib.get(card.library) ?? 0) + 1);
+        const previous = latestByLib.get(card.library) || "";
+        if (!previous || (Date.parse(card.updated) || 0) > (Date.parse(previous) || 0)) {
+          latestByLib.set(card.library, card.updated);
+        }
+      }
+      let items: LibraryPlazaItem[] = libraries
+        .map((library) => {
+          const docCount = countByLib.get(library.id) ?? 0;
+          const latest = latestByLib.get(library.id) || "";
+          const updatedAt =
+            latest && (Date.parse(latest) || 0) > (Date.parse(library.updatedAt) || 0)
+              ? latest
+              : library.updatedAt;
+          return {
+            id: library.id,
+            name: library.name,
+            description: library.description,
+            owner: library.owner,
+            ownerName: library.ownerName,
+            avatarUrl: avatarByAuthor.get(library.owner) ?? "",
+            docCount,
+            updatedAt,
+          };
+        })
+        .filter((item) => item.docCount > 0);
+      if (q) {
+        const keyword = q.toLowerCase();
+        items = items.filter((item) =>
+          [item.name, item.description, item.ownerName, item.owner]
+            .join(" ")
+            .toLowerCase()
+            .includes(keyword),
+        );
+      }
+      const compareText = (a: string, b: string) =>
+        a.localeCompare(b, "zh-Hans-CN");
+      items.sort((a, b) => {
+        let result = 0;
+        if (sort === "name") result = compareText(a.name, b.name);
+        else if (sort === "created") {
+          const libA = libraries.find((lib) => lib.id === a.id);
+          const libB = libraries.find((lib) => lib.id === b.id);
+          result =
+            (Date.parse(libA?.createdAt || "") || 0) -
+            (Date.parse(libB?.createdAt || "") || 0);
+        } else {
+          result =
+            (Date.parse(a.updatedAt) || 0) - (Date.parse(b.updatedAt) || 0);
+        }
+        return order === "asc" ? result : -result;
+      });
+      const total = items.length;
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      const currentPage = Math.min(page, totalPages);
+      const paged = items.slice(
+        (currentPage - 1) * pageSize,
+        currentPage * pageSize,
+      );
+      sendHtml(
+        c,
+        200,
+        renderKbPlazaPage({
+          q,
+          sort,
+          order,
+          page: currentPage,
+          pageSize,
+          total,
+          totalPages,
+          items: paged,
+          isAdmin: viewerIsAdmin(c),
+          adminIds: adminIdList,
+        }),
+      );
+    }),
+  );
+
+  // 全部文章列表（保留原博客列表的搜索 / 排序 / 标签 / 作者功能）
+  router.get(
+    "/tutorial/articles",
     wrapHtml(async (c) => {
       const q = queryString(c.query?.q);
       const sort = queryString(c.query?.sort);
       const order = queryString(c.query?.order);
       const tag = queryString(c.query?.tag);
       const author = queryString(c.query?.author);
-      const pageRaw = Number(queryString(c.query?.page));
-      const page = Number.isFinite(pageRaw) && pageRaw > 0 ? pageRaw : 1;
-      const pageSizeRaw = Number(config.tutorialPageSize);
-      const pageSize =
-        Number.isFinite(pageSizeRaw) && pageSizeRaw > 0
-          ? Math.min(Math.floor(pageSizeRaw), 50)
-          : 8;
       const result = await catalog.list({
         q,
         sort,
         order,
         tag,
         author,
-        page,
-        pageSize,
+        page: pageFor(c),
+        pageSize: pageSizeFor(),
       });
-      sendHtml(c, 200, renderListPage(result));
+      sendHtml(
+        c,
+        200,
+        renderListPage(result, {
+          isAdmin: viewerIsAdmin(c),
+          adminIds: adminIdList,
+        }),
+      );
+    }),
+  );
+
+  // 知识库公开页：目录树 + 公开文档
+  router.get(
+    "/tutorial/kb/:id",
+    wrapHtml(async (c) => {
+      const id = String(c.params?.id ?? "");
+      if (!isValidLibraryId(id)) {
+        sendHtml(
+          c,
+          404,
+          renderMessagePage("知识库不存在", "这个知识库不存在，或者链接有误。"),
+        );
+        return;
+      }
+      const library = await storage.getLibrary(id);
+      if (!library) {
+        sendHtml(
+          c,
+          404,
+          renderMessagePage("知识库不存在", "这个知识库不存在，或者链接有误。"),
+        );
+        return;
+      }
+      const cards = await catalog.all();
+      const publishedCards = cards.filter((card) => card.library === library.id);
+      const publishedSlugs = new Set(publishedCards.map((card) => card.slug));
+      const toc = publicTocFor(library, publishedCards);
+      const ownerProfile = await storage
+        .getProfileByUser(library.owner)
+        .catch(() => null);
+      const session = currentSession(c);
+      sendHtml(
+        c,
+        200,
+        renderKbPage({
+          library,
+          toc,
+          cards: publishedCards,
+          ownerAvatarUrl: buildAvatarUrl(ownerProfile),
+          isOwner: session?.userId === library.owner,
+          isAdmin: isAdminUser(session?.userId),
+          adminIds: adminIdList,
+        }),
+      );
     }),
   );
 
@@ -615,10 +860,36 @@ export function registerTutorialRoutes(
       );
       const cards = await catalog.all();
       const currentCard = cards.find((card) => card.slug === slug);
+      const library = tutorial.library
+        ? await storage.getLibrary(tutorial.library)
+        : null;
+      const libraryCards = library
+        ? cards.filter((card) => card.library === library.id)
+        : [];
+      const libraryToc = library
+        ? publicTocFor(library, libraryCards)
+        : [];
       const index = cards.findIndex((card) => card.slug === slug);
-      const prev = index > 0 ? cards[index - 1] : null;
-      const next =
+      let prev = index > 0 ? cards[index - 1] : null;
+      let next =
         index >= 0 && index < cards.length - 1 ? cards[index + 1] : null;
+      if (library && libraryToc.length > 0) {
+        const orderedSlugs = flattenTocDocs(libraryToc).map(
+          (node) => node.slug,
+        );
+        const libIndex = orderedSlugs.indexOf(slug);
+        if (libIndex >= 0) {
+          const bySlug = new Map(libraryCards.map((card) => [card.slug, card]));
+          prev =
+            libIndex > 0
+              ? bySlug.get(orderedSlugs[libIndex - 1]) ?? null
+              : null;
+          next =
+            libIndex < orderedSlugs.length - 1
+              ? bySlug.get(orderedSlugs[libIndex + 1]) ?? null
+              : null;
+        }
+      }
       const tagSet = new Set(tutorial.tags.map((tag) => tag.toLowerCase()));
       const related = cards
         .filter((card) => card.slug !== slug)
@@ -645,6 +916,11 @@ export function registerTutorialRoutes(
           next,
           related,
           avatarUrl: currentCard?.avatarUrl || "",
+          library,
+          libraryToc,
+          libraryCards,
+          isAdmin: viewerIsAdmin(c),
+          adminIds: adminIdList,
         }),
       );
     }),
@@ -736,7 +1012,10 @@ export function registerTutorialRoutes(
         );
         return;
       }
-      const profile = await storage.getProfileByUser(session.userId);
+      const [profile, ban] = await Promise.all([
+        storage.getProfileByUser(session.userId),
+        storage.getBan(session.userId),
+      ]);
       sendHtml(
         c,
         200,
@@ -746,6 +1025,8 @@ export function registerTutorialRoutes(
             profile?.authorName || session.displayName || session.userId,
           avatarUrl: buildAvatarUrl(profile),
           maxImageSize: storage.maxImageBytes,
+          isAdmin: isAdminUser(session.userId),
+          ban,
         }),
         "no-store",
       );
@@ -775,6 +1056,7 @@ export function registerTutorialRoutes(
             profile?.authorName || session.displayName || session.userId,
           avatarUrl: buildAvatarUrl(profile),
           maxImageSize: storage.maxImageBytes,
+          isAdmin: isAdminUser(session.userId),
         }),
         "no-store",
       );
@@ -808,6 +1090,97 @@ export function registerTutorialRoutes(
           retentionDays: TRASH_RETENTION_DAYS,
         }),
         "no-store",
+      );
+    }),
+  );
+
+  // ------------------------------------------------------------ 管理后台
+
+  router.get(
+    "/tutorial/admin",
+    wrapHtml(async (c) => {
+      const session = requireAdminPage(c);
+      if (!session) return;
+      const [tutorials, profiles, bans] = await Promise.all([
+        storage.scanAll(),
+        storage.listAuthorProfiles().catch(() => []),
+        storage.listBans(),
+      ]);
+      const banMap = new Map(bans.map((ban) => [ban.userId, ban]));
+      const sortedTutorials = [...tutorials].sort(
+        (a, b) => (Date.parse(b.updated) || 0) - (Date.parse(a.updated) || 0),
+      );
+      const articles: AdminArticleItem[] = sortedTutorials.map((item) => ({
+        slug: item.slug,
+        title: item.title,
+        author: item.author,
+        authorName: item.authorName || item.author,
+        published: item.published,
+        updated: item.updated,
+        hasPendingTakedown: Boolean(
+          item.takedown && !item.takedown.acknowledgedAt,
+        ),
+      }));
+      const userMap = new Map<string, AdminUserItem>();
+      const ensureUser = (userId: string, displayName: string) => {
+        let entry = userMap.get(userId);
+        if (!entry) {
+          entry = {
+            userId,
+            displayName: displayName || userId,
+            articleCount: 0,
+            publishedCount: 0,
+            isAdmin: isAdminUser(userId),
+            banned: banMap.get(userId) ?? null,
+          };
+          userMap.set(userId, entry);
+        } else if (displayName && entry.displayName === entry.userId) {
+          entry.displayName = displayName;
+        }
+        return entry;
+      };
+      for (const profile of profiles) {
+        ensureUser(profile.userId, profile.authorName);
+      }
+      for (const item of tutorials) {
+        const entry = ensureUser(item.author, item.authorName || item.author);
+        entry.articleCount++;
+        if (item.published) entry.publishedCount++;
+      }
+      for (const ban of bans) {
+        ensureUser(ban.userId, ban.displayName);
+      }
+      const users = [...userMap.values()].sort((a, b) => {
+        if (a.isAdmin !== b.isAdmin) return a.isAdmin ? -1 : 1;
+        return (
+          b.articleCount - a.articleCount ||
+          a.displayName.localeCompare(b.displayName, "zh-Hans-CN")
+        );
+      });
+      sendHtml(
+        c,
+        200,
+        renderAdminPage({
+          adminId: session.userId,
+          articles,
+          users,
+          totalBanned: bans.length,
+          adminIds: adminIdList,
+        }),
+      );
+    }),
+  );
+
+  router.get(
+    "/tutorial/admin/banned",
+    wrapHtml(async (c) => {
+      const session = requireAdminPage(c);
+      if (!session) return;
+      const items = await storage.listBans();
+      sendHtml(
+        c,
+        200,
+        renderBannedPage({ adminId: session.userId, items }),
       );
     }),
   );
@@ -852,6 +1225,8 @@ export function registerTutorialRoutes(
         title: body.title as string | undefined,
         tags: body.tags,
         body: body.body as string | undefined,
+        library: body.library,
+        parentId: body.parentId,
       });
       sendJson(c, 200, { ok: true, tutorial: toMeta(tutorial) });
     }),
@@ -862,8 +1237,16 @@ export function registerTutorialRoutes(
     wrapApi(async (c) => {
       const session = requireApiSession(c);
       if (!session) return;
-      const tutorials = await storage.listByAuthor(session.userId);
-      sendJson(c, 200, { ok: true, tutorials: tutorials.map(toMeta) });
+      const [tutorials, banned] = await Promise.all([
+        storage.listByAuthor(session.userId),
+        storage.getBan(session.userId),
+      ]);
+      sendJson(c, 200, {
+        ok: true,
+        tutorials: tutorials.map(toMeta),
+        banned,
+        isAdmin: isAdminUser(session.userId),
+      });
     }),
   );
 
@@ -981,6 +1364,232 @@ export function registerTutorialRoutes(
         },
       );
       sendJson(c, 200, { ok: true, tutorial: toMeta(tutorial) });
+    }),
+  );
+
+  // 作者确认管理员下架原因
+  router.post(
+    "/api/tutorial/takedown/ack",
+    wrapApi(async (c) => {
+      const session = requireApiSession(c);
+      if (!session) return;
+      const body = parseBody(c);
+      if (!body) {
+        sendJson(c, 400, { ok: false, error: "请求体必须是 JSON 对象" });
+        return;
+      }
+      const slug = typeof body.slug === "string" ? body.slug.trim() : "";
+      if (!isValidSlug(slug)) {
+        sendJson(c, 400, {
+          ok: false,
+          error: "无效的文章标识：仅允许小写字母、数字和连字符",
+        });
+        return;
+      }
+      const tutorial = await storage.acknowledgeTakedown(slug, session.userId);
+      sendJson(c, 200, { ok: true, tutorial: toMeta(tutorial) });
+    }),
+  );
+
+  // ------------------------------------------------------------ 知识库 API
+
+  router.get(
+    "/api/tutorial/libraries",
+    wrapApi(async (c) => {
+      const session = requireApiSession(c);
+      if (!session) return;
+      let libraries = await storage.listLibrariesByOwner(session.userId);
+      if (libraries.length === 0) {
+        const created = await storage.ensureDefaultLibrary(
+          session.userId,
+          session.displayName,
+        );
+        libraries = [created];
+      }
+      sendJson(c, 200, { ok: true, libraries });
+    }),
+  );
+
+  router.post(
+    "/api/tutorial/libraries/create",
+    wrapApi(async (c) => {
+      const session = requireApiSession(c);
+      if (!session) return;
+      const body = parseBody(c);
+      if (!body) {
+        sendJson(c, 400, { ok: false, error: "请求体必须是 JSON 对象" });
+        return;
+      }
+      const library = await storage.createLibrary(
+        session.userId,
+        session.displayName,
+        { name: body.name, description: body.description },
+      );
+      sendJson(c, 200, { ok: true, library });
+    }),
+  );
+
+  router.post(
+    "/api/tutorial/libraries/update",
+    wrapApi(async (c) => {
+      const session = requireApiSession(c);
+      if (!session) return;
+      const body = parseBody(c);
+      if (!body) {
+        sendJson(c, 400, { ok: false, error: "请求体必须是 JSON 对象" });
+        return;
+      }
+      const library = await storage.updateLibrary(
+        String(body.id ?? ""),
+        session.userId,
+        { name: body.name, description: body.description },
+      );
+      sendJson(c, 200, { ok: true, library });
+    }),
+  );
+
+  router.post(
+    "/api/tutorial/libraries/delete",
+    wrapApi(async (c) => {
+      const session = requireApiSession(c);
+      if (!session) return;
+      const body = parseBody(c);
+      if (!body) {
+        sendJson(c, 400, { ok: false, error: "请求体必须是 JSON 对象" });
+        return;
+      }
+      const result = await storage.deleteLibrary(
+        String(body.id ?? ""),
+        session.userId,
+      );
+      sendJson(c, 200, { ok: true, ...result });
+    }),
+  );
+
+  router.post(
+    "/api/tutorial/libraries/toc",
+    wrapApi(async (c) => {
+      const session = requireApiSession(c);
+      if (!session) return;
+      const body = parseBody(c);
+      if (!body) {
+        sendJson(c, 400, { ok: false, error: "请求体必须是 JSON 对象" });
+        return;
+      }
+      const library = await storage.saveLibraryToc(
+        String(body.id ?? ""),
+        session.userId,
+        body.toc,
+      );
+      sendJson(c, 200, { ok: true, library });
+    }),
+  );
+
+  router.post(
+    "/api/tutorial/libraries/move-doc",
+    wrapApi(async (c) => {
+      const session = requireApiSession(c);
+      if (!session) return;
+      const body = parseBody(c);
+      if (!body) {
+        sendJson(c, 400, { ok: false, error: "请求体必须是 JSON 对象" });
+        return;
+      }
+      const slug = typeof body.slug === "string" ? body.slug.trim() : "";
+      if (!isValidSlug(slug)) {
+        sendJson(c, 400, {
+          ok: false,
+          error: "无效的文章标识：仅允许小写字母、数字和连字符",
+        });
+        return;
+      }
+      const tutorial = await storage.moveTutorialToLibrary(
+        slug,
+        session.userId,
+        body.libraryId,
+        body.parentId,
+      );
+      sendJson(c, 200, { ok: true, tutorial: toMeta(tutorial) });
+    }),
+  );
+
+  // ------------------------------------------------------------ 管理员 API
+
+  router.post(
+    "/api/tutorial/admin/unpublish",
+    wrapApi(async (c) => {
+      const admin = requireAdminApi(c);
+      if (!admin) return;
+      const body = parseBody(c);
+      if (!body) {
+        sendJson(c, 400, { ok: false, error: "请求体必须是 JSON 对象" });
+        return;
+      }
+      const slug = typeof body.slug === "string" ? body.slug.trim() : "";
+      if (!isValidSlug(slug)) {
+        sendJson(c, 400, {
+          ok: false,
+          error: "无效的文章标识：仅允许小写字母、数字和连字符",
+        });
+        return;
+      }
+      const tutorial = await storage.unpublishByAdmin(
+        slug,
+        admin.userId,
+        body.reason,
+      );
+      sendJson(c, 200, { ok: true, tutorial: toMeta(tutorial) });
+    }),
+  );
+
+  router.post(
+    "/api/tutorial/admin/ban",
+    wrapApi(async (c) => {
+      const admin = requireAdminApi(c);
+      if (!admin) return;
+      const body = parseBody(c);
+      if (!body) {
+        sendJson(c, 400, { ok: false, error: "请求体必须是 JSON 对象" });
+        return;
+      }
+      const targetUserId =
+        typeof body.userId === "string" ? body.userId.trim() : "";
+      if (!targetUserId) {
+        sendJson(c, 400, { ok: false, error: "缺少要封禁的用户 ID" });
+        return;
+      }
+      if (isAdminUser(targetUserId)) {
+        sendJson(c, 400, { ok: false, error: "不能封禁管理员" });
+        return;
+      }
+      const ban = await storage.banUser(
+        admin.userId,
+        targetUserId,
+        body.reason,
+        typeof body.displayName === "string" ? body.displayName : undefined,
+      );
+      sendJson(c, 200, { ok: true, ban });
+    }),
+  );
+
+  router.post(
+    "/api/tutorial/admin/unban",
+    wrapApi(async (c) => {
+      const admin = requireAdminApi(c);
+      if (!admin) return;
+      const body = parseBody(c);
+      if (!body) {
+        sendJson(c, 400, { ok: false, error: "请求体必须是 JSON 对象" });
+        return;
+      }
+      const targetUserId =
+        typeof body.userId === "string" ? body.userId.trim() : "";
+      if (!targetUserId) {
+        sendJson(c, 400, { ok: false, error: "缺少要解封的用户 ID" });
+        return;
+      }
+      const removed = await storage.unbanUser(targetUserId);
+      sendJson(c, 200, { ok: true, removed });
     }),
   );
 

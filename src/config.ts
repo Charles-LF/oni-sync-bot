@@ -253,8 +253,10 @@ export interface TutorialConfig {
   tutorialMaxFileSize?: number;
   /** 单张图片上传大小上限（字节，默认 2MB） */
   tutorialMaxImageSize?: number;
-  /** 公开博客列表每页条数（默认 8） */
+  /** 公开知识库广场 / 文章列表每页条数（默认 8） */
   tutorialPageSize?: number;
+  /** 教程管理员用户 ID 列表（与个人中心显示的用户 ID 一致） */
+  tutorialAdminIds?: string[];
 }
 
 export const TutorialConfig: Schema<TutorialConfig> = Schema.object({
@@ -279,10 +281,15 @@ export const TutorialConfig: Schema<TutorialConfig> = Schema.object({
     .min(64 * 1024)
     .max(50 * 1024 * 1024),
   tutorialPageSize: Schema.natural()
-    .description("公开教程列表每页显示的教程数量")
+    .description("公开知识库广场与全部文章列表每页显示的数量")
     .default(8)
     .min(1)
     .max(50),
+  tutorialAdminIds: Schema.array(Schema.string())
+    .description(
+      "教程管理员用户 ID 列表（QQ 登录后可在个人中心查看用户 ID）。管理员可下架所有文章、封禁/解封用户，并在网站内显示管理员标识",
+    )
+    .default([]),
 });
 
 /** 服务运维面板（控制台 /admin，需要 4 级权限） */

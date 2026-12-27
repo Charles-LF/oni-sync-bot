@@ -39,6 +39,7 @@ export interface TutorialCard {
   avatarUrl: string;
   tags: string[];
   published: boolean;
+  library: string;
   created: string;
   updated: string;
   summary: string;
@@ -120,6 +121,7 @@ function buildCard(tutorial: Tutorial, avatarUrl: string): TutorialCard {
     avatarUrl,
     tags: tutorial.tags,
     published: tutorial.published,
+    library: tutorial.library || "",
     created: tutorial.created,
     updated: tutorial.updated,
     summary: extractSummary(tutorial.body ?? "", 180),

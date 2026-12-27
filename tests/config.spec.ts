@@ -100,6 +100,7 @@ describe("插件配置 schema", () => {
       "tutorialMaxFileSize",
       "tutorialMaxImageSize",
       "tutorialPageSize",
+      "tutorialAdminIds",
       // 服务运维面板
       "opsKoishiService",
       "opsCaddyService",

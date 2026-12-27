@@ -32,7 +32,7 @@ interface CallOptions {
 
 const dirs: string[] = [];
 
-async function setup(options: { maxImageSize?: number; pageSize?: number } = {}) {
+async function setup(options: { maxImageSize?: number; pageSize?: number; adminIds?: string[] } = {}) {
   const dir = await fs.mkdtemp(join(tmpdir(), "oni-tutorial-router-"));
   dirs.push(dir);
   const storage = new TutorialStorage(dir, undefined, options.maxImageSize);
@@ -56,6 +56,7 @@ async function setup(options: { maxImageSize?: number; pageSize?: number } = {})
       tutorialMaxFileSize: storage.maxBytes,
       tutorialMaxImageSize: storage.maxImageBytes,
       tutorialPageSize: options.pageSize ?? 8,
+      tutorialAdminIds: options.adminIds ?? [],
     } as any,
     { storage, auth, catalog },
   );
@@ -188,7 +189,7 @@ describe("tutorial/router 公开博客", () => {
       body: "不应出现",
     });
 
-    const home = await ctx.call("GET", "/tutorials");
+    const home = await ctx.call("GET", "/tutorial/articles");
     assert.equal(home.status, 200);
     const html = String(home.body);
     assert.ok(html.includes("缺氧教程"));
@@ -205,32 +206,56 @@ describe("tutorial/router 公开博客", () => {
     assert.ok(html.includes('href="/tutorial/terms"'));
     assert.ok(html.includes('href="/tutorial/license"'));
 
-    const page2 = await ctx.call("GET", "/tutorials", { query: { page: "2" } });
+    const page2 = await ctx.call("GET", "/tutorial/articles", { query: { page: "2" } });
     assert.ok(String(page2.body).includes("电力系统入门"));
 
-    const searched = await ctx.call("GET", "/tutorials", { query: { q: "dianli" } });
+    const searched = await ctx.call("GET", "/tutorial/articles", { query: { q: "dianli" } });
     const searchedHtml = String(searched.body);
     assert.ok(searchedHtml.includes("电力系统入门"));
     assert.ok(!searchedHtml.includes("自动化入门"));
     assert.ok(searchedHtml.includes("搜索「dianli」"));
 
-    const byTag = await ctx.call("GET", "/tutorials", { query: { tag: "自动化" } });
+    const byTag = await ctx.call("GET", "/tutorial/articles", { query: { tag: "自动化" } });
     assert.ok(String(byTag.body).includes("自动化入门"));
     assert.ok(!String(byTag.body).includes("电力系统入门"));
 
-    const byAuthor = await ctx.call("GET", "/tutorials", {
+    const byAuthor = await ctx.call("GET", "/tutorial/articles", {
       query: { author: "Dave", sort: "title", order: "asc" },
     });
     assert.ok(String(byAuthor.body).includes("电力系统入门"));
 
-    const sorted = await ctx.call("GET", "/tutorials", {
+    const sorted = await ctx.call("GET", "/tutorial/articles", {
       query: { sort: "updated", order: "asc" },
     });
     assert.ok(String(sorted.body).includes("电力系统入门"));
-    const sortedPage2 = await ctx.call("GET", "/tutorials", {
+    const sortedPage2 = await ctx.call("GET", "/tutorial/articles", {
       query: { sort: "updated", order: "asc", page: "2" },
     });
     assert.ok(String(sortedPage2.body).includes("自动化入门"));
+
+    // 首页现在是知识库广场：展示已发布的知识库，而不是文章列表
+    const plaza = await ctx.call("GET", "/tutorials");
+    assert.equal(plaza.status, 200);
+    const plazaHtml = String(plaza.body);
+    assert.ok(plazaHtml.includes("缺氧知识库"));
+    assert.ok(plazaHtml.includes("Dave的知识库"));
+    assert.ok(plazaHtml.includes("2 篇文档"));
+    assert.ok(!plazaHtml.includes("Other的知识库"), "没有已发布文档的知识库不显示在广场");
+    const kbMatch = plazaHtml.match(/href="\/tutorial\/kb\/([a-z0-9]+)"/);
+    assert.ok(kbMatch, "知识库卡片应链接到知识库页面");
+    const kbPage = await ctx.call("GET", "/tutorial/kb/:id", {
+      params: { id: kbMatch![1] },
+    });
+    assert.equal(kbPage.status, 200);
+    const kbHtml = String(kbPage.body);
+    assert.ok(kbHtml.includes("Dave的知识库"));
+    assert.ok(kbHtml.includes("自动化入门"));
+    assert.ok(!kbHtml.includes("草稿教程"));
+    const articleLink = await ctx.call("GET", "/tutorials/:slug", {
+      params: { slug: "alpha" },
+    });
+    assert.ok(String(articleLink.body).includes('class="doc-shell"'), "文章页应展示知识库目录树");
+    assert.ok(String(articleLink.body).includes('href="/tutorial/kb/' + kbMatch![1] + '"'));
   });
 
   it("文章页渲染 Markdown、目录、上下篇与相关教程，关闭原始 HTML", async () => {
@@ -469,7 +494,7 @@ describe("tutorial/router 小带宽优化", () => {
     });
     await ctx.storage.setPublished("gzip-doc", "u1", true);
 
-    const compressed = await ctx.call("GET", "/tutorials", {
+    const compressed = await ctx.call("GET", "/tutorial/articles", {
       headers: { "accept-encoding": "gzip, deflate" },
     });
     assert.equal(compressed.status, 200);
@@ -479,7 +504,7 @@ describe("tutorial/router 小带宽优化", () => {
     const html = gunzipSync(compressed.body as Buffer).toString("utf8");
     assert.ok(html.includes("gzip 压缩测试"));
 
-    const plain = await ctx.call("GET", "/tutorials");
+    const plain = await ctx.call("GET", "/tutorial/articles");
     assert.equal(plain.headers["content-encoding"], undefined);
     assert.equal(typeof plain.body, "string");
   });
@@ -1172,5 +1197,498 @@ describe("tutorial/router 个人中心与头像", () => {
     });
     assert.equal(unauthRes.status, 401);
     assert.equal(await fs.stat(unauth).catch(() => null), null, "未登录上传的临时文件应删除");
+  });
+});
+
+describe("tutorial/router 知识库模式", () => {
+  it("默认知识库、自定义知识库、目录树、文档归属与公开页", async () => {
+    const ctx = await setup({ adminIds: ["admin-1"] });
+    const cookie = await login(ctx, "u1", "Dave");
+
+    const initial = await ctx.call("GET", "/api/tutorial/libraries", { cookie });
+    assert.equal(initial.status, 200);
+    const initialLibs = JSON.parse(String(initial.body)).libraries;
+    assert.equal(initialLibs.length, 1);
+    assert.equal(initialLibs[0].isDefault, true);
+    const defaultLibId = initialLibs[0].id;
+
+    const created = await ctx.call("POST", "/api/tutorial/libraries/create", {
+      cookie,
+      body: { name: "电力系统", description: "电力相关教程" },
+    });
+    assert.equal(created.status, 200);
+    const library = JSON.parse(String(created.body)).library;
+    assert.equal(library.name, "电力系统");
+
+    const docA = JSON.parse(
+      String(
+        (
+          await ctx.call("POST", "/api/tutorial/create", {
+            cookie,
+            body: { title: "基础电力", body: "A", library: library.id },
+          })
+        ).body,
+      ),
+    ).tutorial;
+    await ctx.call("POST", "/api/tutorial/save", {
+      cookie,
+      body: { slug: docA.slug, title: "基础电力", body: "基础内容", library: library.id },
+    });
+    const pubA = await ctx.call("POST", "/api/tutorial/publish", {
+      cookie,
+      body: { slug: docA.slug, published: true, origin: "original", agreement: true },
+    });
+    assert.equal(pubA.status, 200);
+
+    const docB = JSON.parse(
+      String(
+        (
+          await ctx.call("POST", "/api/tutorial/create", {
+            cookie,
+            body: { title: "进阶电力", body: "B", library: library.id },
+          })
+        ).body,
+      ),
+    ).tutorial;
+    await ctx.call("POST", "/api/tutorial/save", {
+      cookie,
+      body: { slug: docB.slug, title: "进阶电力", body: "进阶内容" },
+    });
+    await ctx.call("POST", "/api/tutorial/publish", {
+      cookie,
+      body: { slug: docB.slug, published: true, origin: "original", agreement: true },
+    });
+
+    const libNow = JSON.parse(
+      String(
+        (
+          await ctx.call("GET", "/api/tutorial/libraries", { cookie })
+        ).body,
+      ),
+    ).libraries.find((item: any) => item.id === library.id);
+    const nodeA = libNow.toc.find((node: any) => node.type === "doc" && node.slug === docA.slug);
+    const nodeB = libNow.toc.find((node: any) => node.type === "doc" && node.slug === docB.slug);
+    assert.ok(nodeA && nodeB);
+
+    const toc = [
+      {
+        id: "group-base",
+        type: "group",
+        title: "基础篇",
+        children: [{ id: nodeA.id, type: "doc", slug: docA.slug }],
+      },
+      {
+        id: "group-advanced",
+        type: "group",
+        title: "进阶篇",
+        children: [{ id: nodeB.id, type: "doc", slug: docB.slug }],
+      },
+    ];
+    const savedToc = await ctx.call("POST", "/api/tutorial/libraries/toc", {
+      cookie,
+      body: { id: library.id, toc },
+    });
+    assert.equal(savedToc.status, 200);
+    assert.equal(JSON.parse(String(savedToc.body)).library.toc[0].title, "基础篇");
+
+    const otherCookie = await login(ctx, "u2", "Other");
+    const forbidden = await ctx.call("POST", "/api/tutorial/libraries/toc", {
+      cookie: otherCookie,
+      body: { id: library.id, toc: [] },
+    });
+    assert.equal(forbidden.status, 403);
+    const forbiddenCreate = await ctx.call("POST", "/api/tutorial/create", {
+      cookie: otherCookie,
+      body: { title: "越权", library: library.id },
+    });
+    assert.equal(forbiddenCreate.status, 403);
+
+    const plaza = await ctx.call("GET", "/tutorials");
+    assert.equal(plaza.status, 200);
+    const plazaHtml = String(plaza.body);
+    assert.ok(plazaHtml.includes("电力系统"));
+    assert.ok(plazaHtml.includes("2 篇文档"));
+    assert.ok(plazaHtml.includes("Dave的知识库") === false, "空默认知识库不出现在广场");
+
+    const kbPage = await ctx.call("GET", "/tutorial/kb/:id", {
+      params: { id: library.id },
+    });
+    assert.equal(kbPage.status, 200);
+    const kbHtml = String(kbPage.body);
+    assert.ok(kbHtml.includes("电力系统"));
+    assert.ok(kbHtml.includes("基础篇"));
+    assert.ok(kbHtml.includes("进阶篇"));
+    assert.ok(kbHtml.includes("基础电力"));
+    assert.ok(kbHtml.includes("进阶电力"));
+
+    const article = await ctx.call("GET", "/tutorials/:slug", {
+      params: { slug: docA.slug },
+    });
+    const articleHtml = String(article.body);
+    assert.ok(articleHtml.includes('class="doc-shell"'));
+    assert.ok(articleHtml.includes("基础篇"));
+    assert.ok(articleHtml.includes('href="/tutorial/kb/' + library.id + '"'));
+
+    const moved = await ctx.call("POST", "/api/tutorial/libraries/move-doc", {
+      cookie,
+      body: { slug: docB.slug, libraryId: defaultLibId },
+    });
+    assert.equal(moved.status, 200);
+    assert.equal(JSON.parse(String(moved.body)).tutorial.library, defaultLibId);
+
+    const deleted = await ctx.call("POST", "/api/tutorial/libraries/delete", {
+      cookie,
+      body: { id: library.id },
+    });
+    assert.equal(deleted.status, 200);
+    assert.equal(JSON.parse(String(deleted.body)).movedDocs, 1);
+
+    const afterLibs = JSON.parse(
+      String((await ctx.call("GET", "/api/tutorial/libraries", { cookie })).body),
+    ).libraries;
+    assert.equal(afterLibs.length, 1);
+    assert.equal(
+      afterLibs[0].toc.filter((node: any) => node.type === "doc").length,
+      2,
+    );
+
+    const editor = await ctx.call("GET", "/tutorial/edit", { cookie });
+    const editorHtml = String(editor.body);
+    assert.ok(editorHtml.includes("kb-select"));
+    assert.ok(editorHtml.includes("toc-tree"));
+    assert.ok(editorHtml.includes("toc-edit-btn"));
+    assert.ok(editorHtml.includes("kb-modal"));
+    assert.ok(editorHtml.includes("group-modal"));
+    const editorScript = /<script>\n([\s\S]*?)\n<\/script>/.exec(editorHtml);
+    assert.ok(editorScript);
+    assert.doesNotThrow(() => new Function(editorScript![1]), "知识库编辑器脚本语法应正确");
+  });
+});
+
+describe("tutorial/router 管理员与封禁", () => {
+  it("管理员页面与下架流程：需原因、作者确认后才能重新发布", async () => {
+    const ctx = await setup({ adminIds: ["admin-1"] });
+    const adminCookie = await login(ctx, "admin-1", "Admin");
+    const userCookie = await login(ctx, "u1", "Dave");
+
+    const doc = JSON.parse(
+      String(
+        (
+          await ctx.call("POST", "/api/tutorial/create", {
+            cookie: userCookie,
+            body: { title: "管理员测试文章", body: "正文" },
+          })
+        ).body,
+      ),
+    ).tutorial;
+    await ctx.call("POST", "/api/tutorial/save", {
+      cookie: userCookie,
+      body: { slug: doc.slug, title: "管理员测试文章", body: "正文内容" },
+    });
+    await ctx.call("POST", "/api/tutorial/publish", {
+      cookie: userCookie,
+      body: { slug: doc.slug, published: true, origin: "original", agreement: true },
+    });
+
+    const deniedPage = await ctx.call("GET", "/tutorial/admin", { cookie: userCookie });
+    assert.equal(deniedPage.status, 403);
+    const anonPage = await ctx.call("GET", "/tutorial/admin");
+    assert.equal(anonPage.status, 401);
+    const deniedBanned = await ctx.call("GET", "/tutorial/admin/banned", {
+      cookie: userCookie,
+    });
+    assert.equal(deniedBanned.status, 403);
+
+    const adminPage = await ctx.call("GET", "/tutorial/admin", { cookie: adminCookie });
+    assert.equal(adminPage.status, 200);
+    const adminHtml = String(adminPage.body);
+    assert.ok(adminHtml.includes("管理后台"));
+    assert.ok(adminHtml.includes("管理员测试文章"));
+    assert.ok(adminHtml.includes("Dave"));
+    assert.ok(adminHtml.includes("admin-unpublish-btn"));
+    assert.ok(adminHtml.includes("admin-ban-btn"));
+    const adminScripts = [...adminHtml.matchAll(/<script>\n([\s\S]*?)\n<\/script>/g)];
+    assert.ok(adminScripts.length >= 1);
+    for (const script of adminScripts) {
+      assert.doesNotThrow(() => new Function(script[1]), "管理后台脚本语法应正确");
+    }
+
+    const profile = await ctx.call("GET", "/tutorial/me", { cookie: adminCookie });
+    assert.ok(String(profile.body).includes("管理员"));
+    assert.ok(String(profile.body).includes("role-badge admin"));
+    const editor = await ctx.call("GET", "/tutorial/edit", { cookie: adminCookie });
+    assert.ok(String(editor.body).includes('href="/tutorial/admin"'));
+    const userEditor = await ctx.call("GET", "/tutorial/edit", { cookie: userCookie });
+    assert.ok(!String(userEditor.body).includes('href="/tutorial/admin"'));
+
+    const publicArticle = await ctx.call("GET", "/tutorials/:slug", {
+      params: { slug: doc.slug },
+      cookie: adminCookie,
+    });
+    assert.ok(String(publicArticle.body).includes("admin-unpublish-btn"));
+    assert.ok(String(publicArticle.body).includes("管理员下架"));
+    const articleAdminScripts = [
+      ...String(publicArticle.body).matchAll(/<script>\n([\s\S]*?)\n<\/script>/g),
+    ];
+    for (const script of articleAdminScripts) {
+      assert.doesNotThrow(() => new Function(script[1]), "文章页管理员脚本语法应正确");
+    }
+    const publicArticleAnon = await ctx.call("GET", "/tutorials/:slug", {
+      params: { slug: doc.slug },
+    });
+    assert.ok(!String(publicArticleAnon.body).includes("admin-unpublish-btn"));
+
+    const forbiddenAction = await ctx.call("POST", "/api/tutorial/admin/unpublish", {
+      cookie: userCookie,
+      body: { slug: doc.slug, reason: "越权" },
+    });
+    assert.equal(forbiddenAction.status, 403);
+
+    const noReason = await ctx.call("POST", "/api/tutorial/admin/unpublish", {
+      cookie: adminCookie,
+      body: { slug: doc.slug, reason: "  " },
+    });
+    assert.equal(noReason.status, 400);
+    assert.ok(String(noReason.body).includes("下架原因"));
+
+    const removed = await ctx.call("POST", "/api/tutorial/admin/unpublish", {
+      cookie: adminCookie,
+      body: { slug: doc.slug, reason: "内容需要修改" },
+    });
+    assert.equal(removed.status, 200);
+    const removedData = JSON.parse(String(removed.body));
+    assert.equal(removedData.tutorial.published, false);
+    assert.equal(removedData.tutorial.takedown.reason, "内容需要修改");
+
+    const hidden = await ctx.call("GET", "/tutorials/:slug", {
+      params: { slug: doc.slug },
+    });
+    assert.equal(hidden.status, 404);
+
+    const getOwn = await ctx.call("GET", "/api/tutorial/get", {
+      cookie: userCookie,
+      query: { slug: doc.slug },
+    });
+    const ownData = JSON.parse(String(getOwn.body)).tutorial;
+    assert.equal(ownData.takedown.reason, "内容需要修改");
+    assert.equal(ownData.takedown.acknowledgedAt, "");
+
+    const blocked = await ctx.call("POST", "/api/tutorial/publish", {
+      cookie: userCookie,
+      body: { slug: doc.slug, published: true, origin: "original", agreement: true },
+    });
+    assert.equal(blocked.status, 400);
+    assert.ok(String(blocked.body).includes("确认下架原因"));
+
+    const ack = await ctx.call("POST", "/api/tutorial/takedown/ack", {
+      cookie: userCookie,
+      body: { slug: doc.slug },
+    });
+    assert.equal(ack.status, 200);
+    assert.ok(JSON.parse(String(ack.body)).tutorial.takedown.acknowledgedAt);
+
+    const republished = await ctx.call("POST", "/api/tutorial/publish", {
+      cookie: userCookie,
+      body: { slug: doc.slug, published: true, origin: "original", agreement: true },
+    });
+    assert.equal(republished.status, 200);
+    assert.equal(JSON.parse(String(republished.body)).tutorial.published, true);
+  });
+
+  it("封禁与解封：封禁提示、锁定已发布编辑、草稿可编辑、封禁页解封", async () => {
+    const ctx = await setup({ adminIds: ["admin-1"] });
+    const adminCookie = await login(ctx, "admin-1", "Admin");
+    const userCookie = await login(ctx, "u1", "Dave");
+
+    const published = JSON.parse(
+      String(
+        (
+          await ctx.call("POST", "/api/tutorial/create", {
+            cookie: userCookie,
+            body: { title: "已发布文章" },
+          })
+        ).body,
+      ),
+    ).tutorial;
+    await ctx.call("POST", "/api/tutorial/save", {
+      cookie: userCookie,
+      body: { slug: published.slug, title: "已发布文章", body: "内容" },
+    });
+    await ctx.call("POST", "/api/tutorial/publish", {
+      cookie: userCookie,
+      body: { slug: published.slug, published: true, origin: "original", agreement: true },
+    });
+    const draft = JSON.parse(
+      String(
+        (
+          await ctx.call("POST", "/api/tutorial/create", {
+            cookie: userCookie,
+            body: { title: "草稿文章" },
+          })
+        ).body,
+      ),
+    ).tutorial;
+    await ctx.call("POST", "/api/tutorial/save", {
+      cookie: userCookie,
+      body: { slug: draft.slug, title: "草稿文章", body: "草稿内容" },
+    });
+
+    const forbiddenBan = await ctx.call("POST", "/api/tutorial/admin/ban", {
+      cookie: userCookie,
+      body: { userId: "u2", reason: "越权" },
+    });
+    assert.equal(forbiddenBan.status, 403);
+    const noReason = await ctx.call("POST", "/api/tutorial/admin/ban", {
+      cookie: adminCookie,
+      body: { userId: "u1", reason: "" },
+    });
+    assert.equal(noReason.status, 400);
+    assert.ok(String(noReason.body).includes("封禁原因"));
+    const banAdmin = await ctx.call("POST", "/api/tutorial/admin/ban", {
+      cookie: adminCookie,
+      body: { userId: "admin-1", reason: "不能封管理员" },
+    });
+    assert.equal(banAdmin.status, 400);
+
+    const banned = await ctx.call("POST", "/api/tutorial/admin/ban", {
+      cookie: adminCookie,
+      body: { userId: "u1", reason: "多次违规" },
+    });
+    assert.equal(banned.status, 200);
+    assert.equal(JSON.parse(String(banned.body)).ban.reason, "多次违规");
+
+    const bannedPage = await ctx.call("GET", "/tutorial/admin/banned", {
+      cookie: adminCookie,
+    });
+    assert.equal(bannedPage.status, 200);
+    const bannedHtml = String(bannedPage.body);
+    assert.ok(bannedHtml.includes("多次违规"));
+    assert.ok(bannedHtml.includes("Dave"));
+    assert.ok(bannedHtml.includes("admin-unban-btn"));
+    const bannedScripts = [...bannedHtml.matchAll(/<script>\n([\s\S]*?)\n<\/script>/g)];
+    assert.ok(bannedScripts.length >= 1);
+    for (const script of bannedScripts) {
+      assert.doesNotThrow(() => new Function(script[1]), "封禁页脚本语法应正确");
+    }
+    const adminPage = await ctx.call("GET", "/tutorial/admin", { cookie: adminCookie });
+    assert.ok(String(adminPage.body).includes("已封禁"));
+
+    const editor = await ctx.call("GET", "/tutorial/edit", { cookie: userCookie });
+    const editorHtml = String(editor.body);
+    assert.ok(editorHtml.includes("多次违规"));
+    assert.ok(editorHtml.includes("ban-banner"));
+    assert.ok(editorHtml.includes("ban-modal"));
+    const list = await ctx.call("GET", "/api/tutorial/list", { cookie: userCookie });
+    assert.equal(JSON.parse(String(list.body)).banned.reason, "多次违规");
+
+    const editPublished = await ctx.call("POST", "/api/tutorial/save", {
+      cookie: userCookie,
+      body: { slug: published.slug, title: "篡改", body: "篡改" },
+    });
+    assert.equal(editPublished.status, 403);
+    assert.equal(JSON.parse(String(editPublished.body)).code, "banned");
+
+    const editDraft = await ctx.call("POST", "/api/tutorial/save", {
+      cookie: userCookie,
+      body: { slug: draft.slug, title: "草稿可编辑", body: "继续编辑" },
+    });
+    assert.equal(editDraft.status, 200);
+    const create = await ctx.call("POST", "/api/tutorial/create", {
+      cookie: userCookie,
+      body: { title: "封禁期间新草稿" },
+    });
+    assert.equal(create.status, 200);
+
+    const publishBlocked = await ctx.call("POST", "/api/tutorial/publish", {
+      cookie: userCookie,
+      body: { slug: draft.slug, published: true, origin: "original", agreement: true },
+    });
+    assert.equal(publishBlocked.status, 403);
+    const blockedJson = JSON.parse(String(publishBlocked.body));
+    assert.equal(blockedJson.code, "banned");
+    assert.ok(String(blockedJson.error).includes("多次违规"));
+
+    // 可以先下架已发布文章，再编辑草稿
+    const unpublish = await ctx.call("POST", "/api/tutorial/publish", {
+      cookie: userCookie,
+      body: { slug: published.slug, published: false },
+    });
+    assert.equal(unpublish.status, 200);
+    const editUnpublished = await ctx.call("POST", "/api/tutorial/save", {
+      cookie: userCookie,
+      body: { slug: published.slug, title: "下架后可编辑", body: "修改" },
+    });
+    assert.equal(editUnpublished.status, 200);
+    const republishBlocked = await ctx.call("POST", "/api/tutorial/publish", {
+      cookie: userCookie,
+      body: { slug: published.slug, published: true, origin: "original", agreement: true },
+    });
+    assert.equal(republishBlocked.status, 403);
+
+    const unban = await ctx.call("POST", "/api/tutorial/admin/unban", {
+      cookie: adminCookie,
+      body: { userId: "u1" },
+    });
+    assert.equal(unban.status, 200);
+    const bannedAfter = await ctx.call("GET", "/tutorial/admin/banned", {
+      cookie: adminCookie,
+    });
+    assert.ok(!String(bannedAfter.body).includes("多次违规"));
+    assert.ok(String(bannedAfter.body).includes("没有被封禁的用户"));
+
+    const publishAgain = await ctx.call("POST", "/api/tutorial/publish", {
+      cookie: userCookie,
+      body: { slug: draft.slug, published: true, origin: "original", agreement: true },
+    });
+    assert.equal(publishAgain.status, 200);
+    const unbanDenied = await ctx.call("POST", "/api/tutorial/admin/unban", {
+      cookie: userCookie,
+      body: { userId: "u1" },
+    });
+    assert.equal(unbanDenied.status, 403);
+  });
+
+  it("管理员标识出现在公开文章与知识库中，未登录访问新 API 被拒绝", async () => {
+    const ctx = await setup({ adminIds: ["u-admin"] });
+    const adminCookie = await login(ctx, "u-admin", "AdminUser");
+    const doc = JSON.parse(
+      String(
+        (
+          await ctx.call("POST", "/api/tutorial/create", {
+            cookie: adminCookie,
+            body: { title: "管理员写的文档" },
+          })
+        ).body,
+      ),
+    ).tutorial;
+    await ctx.call("POST", "/api/tutorial/save", {
+      cookie: adminCookie,
+      body: { slug: doc.slug, title: "管理员写的文档", body: "内容" },
+    });
+    await ctx.call("POST", "/api/tutorial/publish", {
+      cookie: adminCookie,
+      body: { slug: doc.slug, published: true, origin: "original", agreement: true },
+    });
+
+    const articles = await ctx.call("GET", "/tutorial/articles");
+    assert.ok(String(articles.body).includes("role-badge admin"));
+    const article = await ctx.call("GET", "/tutorials/:slug", {
+      params: { slug: doc.slug },
+    });
+    assert.ok(String(article.body).includes("管理员"));
+    const plaza = await ctx.call("GET", "/tutorials");
+    assert.ok(String(plaza.body).includes("role-badge admin"));
+
+    for (const [method, path, body] of [
+      ["GET", "/api/tutorial/libraries", undefined],
+      ["POST", "/api/tutorial/libraries/create", { name: "x" }],
+      ["POST", "/api/tutorial/takedown/ack", { slug: "x" }],
+      ["POST", "/api/tutorial/admin/unpublish", { slug: "x", reason: "x" }],
+      ["POST", "/api/tutorial/admin/ban", { userId: "x", reason: "x" }],
+      ["POST", "/api/tutorial/admin/unban", { userId: "x" }],
+    ] as const) {
+      const res = await ctx.call(method, path, { body });
+      assert.equal(res.status, 401, `${method} ${path} 应拒绝未登录`);
+    }
   });
 });

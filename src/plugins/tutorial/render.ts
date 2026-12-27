@@ -5,7 +5,16 @@ import type {
   TutorialCard,
   TutorialSortOrder,
 } from "./search";
-import { isValidSourceUrl, type TrashEntry, type Tutorial } from "./storage";
+import {
+  isValidSourceUrl,
+  type BanRecord,
+  type TrashEntry,
+  type Tutorial,
+} from "./storage";
+import type {
+  KnowledgeBase,
+  LibraryTocNode,
+} from "./libraries";
 
 function safeJsonForScript(value: unknown): string {
   return JSON.stringify(value).replace(/</g, "\\u003c");
@@ -56,7 +65,7 @@ export function buildListUrl(params: ListUrlParams = {}): string {
   if (params.author) query.set("author", params.author);
   if (params.page && params.page > 1) query.set("page", String(params.page));
   const text = query.toString();
-  return text ? `/tutorials?${text}` : "/tutorials";
+  return text ? `/tutorial/articles?${text}` : "/tutorial/articles";
 }
 
 export interface PageShellOptions {
@@ -64,6 +73,8 @@ export interface PageShellOptions {
   body: string;
   description?: string;
   extraHead?: string;
+  /** 当前查看者是否为教程管理员（用于显示管理入口） */
+  isAdmin?: boolean;
 }
 
 const PUBLIC_STYLES = `
@@ -218,6 +229,8 @@ img { max-width: 100%; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .btn.primary:hover { background: var(--accent-dark); }
 .btn.small { height: 34px; padding: 0 12px; border-radius: 9px; font-size: 13px; }
+.btn.danger { color: var(--danger); border-color: #fecaca; }
+.btn.danger:hover { background: var(--danger-soft); }
 .blog-layout {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 290px;
@@ -870,6 +883,260 @@ body.lightbox-open { overflow: hidden; }
 .confirm-status { font-size: 13px; color: var(--muted); margin-top: 14px; }
 .confirm-status.ok { color: var(--ok); }
 .confirm-status.error { color: var(--danger); }
+/* 管理员标识 */
+.role-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.6;
+  white-space: nowrap;
+  vertical-align: 1px;
+}
+.role-badge.admin { background: #fef3c7; color: #92400e; border: 1px solid #fde68a; }
+/* 知识库广场 */
+.kb-hero {
+  margin-bottom: 22px;
+  padding: 28px 30px;
+  border-radius: var(--radius);
+  background: linear-gradient(135deg, #eff6ff 0%, #ffffff 62%, #fefce8 100%);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+}
+.kb-hero h1 { margin: 0 0 8px; font-size: 30px; line-height: 1.3; letter-spacing: -0.02em; }
+.kb-hero p { margin: 0; color: var(--muted); }
+.kb-hero-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
+.kb-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.kb-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 20px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.03);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
+}
+.kb-card:hover {
+  border-color: #c7d7f5;
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.08);
+  transform: translateY(-1px);
+  text-decoration: none;
+}
+.kb-card h2 { margin: 0; font-size: 18px; line-height: 1.4; color: var(--text); }
+.kb-card-desc {
+  margin: 0;
+  color: var(--text-soft);
+  font-size: 13px;
+  line-height: 1.65;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  min-height: 2.3em;
+}
+.kb-card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+.kb-card-stats { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.kb-card-more { color: var(--accent); font-weight: 600; font-size: 13px; }
+/* 知识库页 / 文档内目录树 */
+.kb-layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 24px; align-items: start; }
+.kb-head-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 24px 26px;
+  box-shadow: var(--shadow);
+  margin-bottom: 20px;
+}
+.kb-head-card h1 { margin: 0 0 8px; font-size: 28px; line-height: 1.35; }
+.kb-head-desc { margin: 0 0 14px; color: var(--text-soft); white-space: pre-wrap; }
+.kb-head-meta { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; color: var(--muted); font-size: 13px; }
+.kb-tree-card {
+  position: sticky;
+  top: 84px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+  min-width: 0;
+}
+.kb-tree-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 13px;
+  font-weight: 700;
+}
+.kb-tree-head a { font-weight: 500; font-size: 12px; }
+.kb-tree { display: grid; gap: 2px; }
+.kb-group { margin: 2px 0; }
+.kb-group > summary {
+  cursor: pointer;
+  list-style: none;
+  padding: 5px 7px;
+  border-radius: 8px;
+  color: var(--text-soft);
+  font-size: 13px;
+  font-weight: 600;
+  user-select: none;
+}
+.kb-group > summary::-webkit-details-marker { display: none; }
+.kb-group > summary::before {
+  content: "▸";
+  display: inline-block;
+  width: 16px;
+  color: var(--muted);
+  transition: transform 0.12s ease;
+}
+.kb-group[open] > summary::before { transform: rotate(90deg); }
+.kb-group > summary:hover { background: var(--bg-soft); }
+.kb-group-children { margin-left: 12px; padding-left: 8px; border-left: 1px dashed var(--border); display: grid; gap: 2px; }
+.kb-doc-link {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  color: var(--text-soft);
+  font-size: 13px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+.kb-doc-link:hover { background: var(--bg-soft); color: var(--accent); text-decoration: none; }
+.kb-doc-link.active { background: var(--accent-soft); color: var(--accent-dark); font-weight: 600; }
+.kb-doc-link::before { content: "📄"; font-size: 11px; opacity: 0.7; flex: 0 0 auto; }
+.kb-doc-list { display: grid; gap: 12px; }
+.kb-doc-card {
+  display: block;
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+  color: var(--text);
+}
+.kb-doc-card:hover { border-color: var(--accent); text-decoration: none; }
+.kb-doc-card h3 { margin: 0 0 6px; font-size: 16px; line-height: 1.45; }
+.kb-doc-card p { margin: 0; color: var(--muted); font-size: 13px; }
+.kb-doc-card .post-meta { margin-top: 8px; }
+.doc-shell { display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 24px; align-items: start; }
+.doc-shell .article-layout { grid-template-columns: minmax(0, 1fr) 200px; gap: 20px; }
+.doc-breadcrumb { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; margin-bottom: 14px; font-size: 13px; color: var(--muted); }
+.doc-breadcrumb a { color: var(--accent); }
+/* 管理后台 / 封禁页面 */
+.admin-card {
+  max-width: 1040px;
+  margin: 0 auto;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 26px 28px 32px;
+  box-shadow: var(--shadow);
+}
+.admin-card h1 { margin: 0 0 8px; font-size: 26px; }
+.admin-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin: 14px 0 20px; }
+.admin-tab {
+  padding: 6px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: #fbfcfe;
+  color: var(--text-soft);
+  font-size: 13px;
+}
+.admin-tab.active, .admin-tab:hover { border-color: var(--accent); color: var(--accent); text-decoration: none; }
+.admin-section { margin-top: 24px; }
+.admin-section h2 { margin: 0 0 12px; font-size: 18px; }
+.admin-list { display: grid; gap: 10px; }
+.admin-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 13px 15px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: #fbfcfe;
+}
+.admin-row-main { min-width: 0; flex: 1; }
+.admin-row-title { font-weight: 600; font-size: 14px; word-break: break-word; }
+.admin-row-meta { display: flex; gap: 4px 12px; flex-wrap: wrap; color: var(--muted); font-size: 12px; margin-top: 3px; }
+.admin-row-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.admin-input {
+  height: 34px;
+  min-width: 220px;
+  max-width: 100%;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: #fff;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+}
+.admin-input:focus { border-color: var(--accent); }
+.admin-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+.admin-modal.hidden { display: none !important; }
+.admin-modal-backdrop { position: absolute; inset: 0; background: rgba(15, 23, 42, 0.45); }
+.admin-modal-card {
+  position: relative;
+  width: min(500px, 100%);
+  padding: 22px;
+  border-radius: var(--radius);
+  background: var(--card);
+  border: 1px solid var(--border);
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.22);
+}
+.admin-modal-card h2 { margin: 0 0 6px; font-size: 19px; }
+.admin-modal-card p { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
+.admin-modal-card textarea {
+  width: 100%;
+  min-height: 96px;
+  resize: vertical;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fbfcfe;
+  color: var(--text);
+  font: inherit;
+  outline: none;
+}
+.admin-modal-card textarea:focus { border-color: var(--accent); background: var(--card); }
+.admin-modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 14px; }
+.admin-modal-error { margin-top: 8px; color: var(--danger); font-size: 13px; }
+.admin-badge-banned { background: var(--danger-soft); color: var(--danger); border: 1px solid #fecaca; }
+.admin-badge-published { background: var(--ok-soft); color: var(--ok); border: 1px solid #bbf7d0; }
+.admin-badge-draft { background: var(--warn-soft); color: var(--warn); border: 1px solid #fde68a; }
+@media (max-width: 960px) {
+  .kb-layout, .doc-shell { grid-template-columns: 1fr; }
+  .kb-tree-card { position: static; }
+  .doc-shell .article-layout { grid-template-columns: 1fr; }
+  .kb-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 @media (max-width: 640px) {
   .profile-top { flex-direction: column; align-items: flex-start; }
   .profile-field .field-label { min-width: 0; }
@@ -901,6 +1168,10 @@ body.lightbox-open { overflow: hidden; }
   .message-card, .guide-card { padding: 24px 18px; }
   .legal-card { padding: 24px 18px 28px; }
   .legal-card h1 { font-size: 25px; }
+  .kb-grid { grid-template-columns: 1fr; }
+  .kb-hero { padding: 22px 18px; }
+  .kb-head-card, .admin-card { padding: 20px 16px 24px; }
+  .doc-shell .article-layout { grid-template-columns: 1fr; }
 }
 `;
 
@@ -921,11 +1192,12 @@ ${options.extraHead ?? ""}
 <body>
 <header class="site-header">
   <div class="site-header-inner">
-    <a class="brand" href="/tutorials">缺氧<span>教程</span></a>
+    <a class="brand" href="/tutorials">缺氧<span>知识库</span></a>
     <nav class="site-nav">
-      <a href="/tutorials">教程广场</a>
-      <a class="nav-secondary" href="/tutorials?sort=updated">最近更新</a>
-      <a class="nav-secondary" href="/tutorials?sort=created">最新发布</a>
+      <a href="/tutorials">知识库广场</a>
+      <a href="/tutorial/articles">全部文章</a>
+      ${options.isAdmin ? `<a class="nav-secondary" href="/tutorial/admin">管理后台</a>` : ""}
+      ${options.isAdmin ? `<a class="nav-secondary" href="/tutorial/admin/banned">封禁用户</a>` : ""}
       <a href="/tutorial/me">个人中心</a>
       <a class="nav-cta" href="/tutorial/login">写教程</a>
     </nav>
@@ -1058,6 +1330,27 @@ export function renderLicensePage(): string {
   });
 }
 
+export interface PublicRenderOptions {
+  isAdmin?: boolean;
+  adminIds?: string[];
+}
+
+function adminIdSet(adminIds?: string[]): Set<string> {
+  return new Set(
+    (adminIds ?? [])
+      .map((id) => String(id ?? "").trim())
+      .filter(Boolean),
+  );
+}
+
+function renderRoleBadge(userId: string, adminIds?: string[]): string {
+  if (!adminIds || adminIds.length === 0) return "";
+  const set = adminIdSet(adminIds);
+  return set.has(String(userId ?? "").trim())
+    ? ` <span class="role-badge admin">管理员</span>`
+    : "";
+}
+
 function displayName(name: string, fallback = "匿名"): string {
   return (name || fallback).trim() || fallback;
 }
@@ -1099,7 +1392,7 @@ function renderTags(tags: string[], linkable = true): string {
   return `<div class="tags">${items}</div>`;
 }
 
-function renderPostCard(card: TutorialCard): string {
+function renderPostCard(card: TutorialCard, adminIds?: string[]): string {
   const url = `/tutorials/${encodeURIComponent(card.slug)}`;
   const author = displayName(card.authorName || card.author);
   return `<article class="post-card">
@@ -1108,7 +1401,7 @@ function renderPostCard(card: TutorialCard): string {
   <div class="post-meta">
     <span class="author-inline">
       ${renderAvatar(author, card.avatarUrl)}
-      <span>${escapeHtml(author)}</span>
+      <span>${escapeHtml(author)}${renderRoleBadge(card.author, adminIds)}</span>
     </span>
     <span>更新于 ${escapeHtml(formatDate(card.updated))}</span>
     <span>约 ${card.readingMinutes} 分钟读完</span>
@@ -1133,8 +1426,11 @@ function pageNumbers(page: number, totalPages: number): Array<number | "gap"> {
   return result;
 }
 
-/** 公开博客首页 `/tutorials` */
-export function renderListPage(result: CatalogListResult): string {
+/** 全部文章列表 `/tutorial/articles` */
+export function renderListPage(
+  result: CatalogListResult,
+  options: PublicRenderOptions = {},
+): string {
   const baseParams: ListUrlParams = {
     q: result.q,
     sort: result.sort,
@@ -1206,7 +1502,9 @@ export function renderListPage(result: CatalogListResult): string {
     );
   }
 
-  const cards = result.items.map(renderPostCard).join("\n");
+  const cards = result.items
+    .map((card) => renderPostCard(card, options.adminIds))
+    .join("\n");
   const listPart =
     result.items.length > 0
       ? `<div class="card-list">${cards}</div>`
@@ -1222,7 +1520,7 @@ export function renderListPage(result: CatalogListResult): string {
     result.q
       ? "换个关键词试试，支持中文、全拼和首字母搜索。"
       : result.totalPublished === 0
-        ? "去 QQ 发送「教程编辑」创建第一篇教程吧。"
+        ? "去 QQ 发送「教程编辑」创建你的知识库和第一篇教程吧。"
         : "试试清除筛选条件查看全部教程。"
   }</p>
   ${
@@ -1261,7 +1559,7 @@ ${result.page < result.totalPages ? `<a class="page-link" href="${escapeHtml(bui
         .join("")
     : `<span class="side-note">还没有标签</span>`;
 
-  const authorList = result.authors.length
+  const authorListHtml = result.authors.length
     ? result.authors
         .map((author) => {
           const active =
@@ -1270,7 +1568,7 @@ ${result.page < result.totalPages ? `<a class="page-link" href="${escapeHtml(bui
             ? buildListUrl(clearAuthorParams)
             : buildListUrl({ ...baseParams, author: author.key, page: 1 });
           return `<a class="author-row${active ? " active" : ""}" href="${escapeHtml(href)}">
-  <span class="author-inline">${renderAvatar(author.name, author.avatarUrl, "sm")}<span>${escapeHtml(author.name)}</span></span>
+  <span class="author-inline">${renderAvatar(author.name, author.avatarUrl, "sm")}<span>${escapeHtml(author.name)}${renderRoleBadge(author.key, options.adminIds)}</span></span>
   <span class="count">${author.count}</span>
 </a>`;
         })
@@ -1278,10 +1576,11 @@ ${result.page < result.totalPages ? `<a class="page-link" href="${escapeHtml(bui
     : `<span class="side-note">还没有作者</span>`;
 
   const body = `<section class="home-hero">
-  <h1>缺氧教程</h1>
+  <div class="breadcrumb"><a href="/tutorials">← 返回知识库广场</a></div>
+  <h1>全部文章</h1>
   <p>共 ${result.totalPublished} 篇已发布教程 · 支持搜索标题、标签和正文，也支持拼音与首字母</p>
   <div class="search-panel">
-    <form class="search-form" method="get" action="/tutorials">
+    <form class="search-form" method="get" action="/tutorial/articles">
       ${searchHidden.join("")}
       <div class="search-input-wrap">
         <span class="search-icon">🔍</span>
@@ -1302,7 +1601,7 @@ ${result.page < result.totalPages ? `<a class="page-link" href="${escapeHtml(bui
             : `共 <strong>${result.total}</strong> 篇教程`
         }
       </div>
-      <form class="sort-form" method="get" action="/tutorials">
+      <form class="sort-form" method="get" action="/tutorial/articles">
         ${sortHidden.join("")}
         <label class="feed-count" for="sort-select">排序</label>
         <select id="sort-select" class="select" name="sort" onchange="this.form.submit()">${sortSelect}</select>
@@ -1321,7 +1620,7 @@ ${result.page < result.totalPages ? `<a class="page-link" href="${escapeHtml(bui
     </div>
     <div class="side-card">
       <div class="side-title">作者 <small>${result.authors.length} 位</small></div>
-      <div class="author-list">${authorList}</div>
+      <div class="author-list">${authorListHtml}</div>
     </div>
     <div class="side-card">
       <div class="side-title">写教程</div>
@@ -1332,18 +1631,286 @@ ${result.page < result.totalPages ? `<a class="page-link" href="${escapeHtml(bui
 </div>`;
 
   return renderLayout({
-    title: result.q ? `搜索：${result.q} - 缺氧教程` : "缺氧教程",
+    title: result.q ? `搜索：${result.q} - 缺氧教程` : "全部文章 - 缺氧教程",
     description: "缺氧社区教程集合",
     body,
+    isAdmin: options.isAdmin,
   });
 }
 
-export interface ArticlePageOptions {
+export interface LibraryPlazaItem {
+  id: string;
+  name: string;
+  description: string;
+  owner: string;
+  ownerName: string;
+  avatarUrl: string;
+  docCount: number;
+  updatedAt: string;
+}
+
+export interface LibraryPlazaOptions extends PublicRenderOptions {
+  q: string;
+  sort: string;
+  order: TutorialSortOrder;
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+  items: LibraryPlazaItem[];
+}
+
+function buildKbPlazaUrl(params: {
+  q?: string;
+  sort?: string;
+  order?: string;
+  page?: number;
+}): string {
+  const query = new URLSearchParams();
+  if (params.q) query.set("q", params.q);
+  if (params.sort) query.set("sort", params.sort);
+  if (params.order) query.set("order", params.order);
+  if (params.page && params.page > 1) query.set("page", String(params.page));
+  const text = query.toString();
+  return text ? `/tutorials?${text}` : "/tutorials";
+}
+
+/** 知识库广场首页 `/tutorials` */
+export function renderKbPlazaPage(options: LibraryPlazaOptions): string {
+  const searchHidden: string[] = [];
+  if (options.sort !== "updated") {
+    searchHidden.push(`<input type="hidden" name="sort" value="${escapeHtml(options.sort)}">`);
+    searchHidden.push(`<input type="hidden" name="order" value="${escapeHtml(options.order)}">`);
+  }
+  const sortHidden: string[] = [];
+  if (options.q) {
+    sortHidden.push(`<input type="hidden" name="q" value="${escapeHtml(options.q)}">`);
+  }
+
+  const sortOptions: Array<{ value: string; label: string }> = [
+    { value: "updated", label: "最近更新" },
+    { value: "created", label: "最新创建" },
+    { value: "name", label: "名称" },
+  ];
+  const sortSelect = sortOptions
+    .map(
+      (item) =>
+        `<option value="${item.value}"${item.value === options.sort ? " selected" : ""}>${item.label}</option>`,
+    )
+    .join("");
+  const orderSelect = (
+    [
+      ["desc", "降序"],
+      ["asc", "升序"],
+    ] as Array<[TutorialSortOrder, string]>
+  )
+    .map(
+      ([value, label]) =>
+        `<option value="${value}"${value === options.order ? " selected" : ""}>${label}</option>`,
+    )
+    .join("");
+
+  const cards = options.items
+    .map((item) => {
+      const ownerName = displayName(item.ownerName || item.owner);
+      return `<a class="kb-card" href="/tutorial/kb/${encodeURIComponent(item.id)}">
+  <h2>${escapeHtml(item.name)}</h2>
+  <p class="kb-card-desc">${item.description ? escapeHtml(item.description) : "暂无简介"}</p>
+  <div class="kb-card-meta">
+    <span class="author-inline">
+      ${renderAvatar(ownerName, item.avatarUrl, "sm")}
+      <span>${escapeHtml(ownerName)}${renderRoleBadge(item.owner, options.adminIds)}</span>
+    </span>
+    <span class="kb-card-stats">
+      <span>${item.docCount} 篇文档</span>
+      <span>更新于 ${escapeHtml(formatDate(item.updatedAt))}</span>
+    </span>
+  </div>
+  <span class="kb-card-more">进入知识库 →</span>
+</a>`;
+    })
+    .join("\n");
+
+  const listPart =
+    options.items.length > 0
+      ? `<div class="kb-grid">${cards}</div>`
+      : `<div class="empty">
+  <h2>${options.q ? `没有找到与「${escapeHtml(options.q)}」相关的知识库` : "还没有公开的知识库"}</h2>
+  <p>${options.q ? "换个关键词试试，支持知识库名称、简介和作者。" : "登录后在编辑器里创建自己的知识库并发布文档吧。"}</p>
+  ${options.q ? `<a class="btn" href="/tutorials">查看全部知识库</a>` : `<a class="btn primary" href="/tutorial/login">写教程</a>`}
+</div>`;
+
+  const paginationHtml =
+    options.totalPages > 1
+      ? `<nav class="pagination" aria-label="分页">
+${options.page > 1 ? `<a class="page-link" href="${escapeHtml(buildKbPlazaUrl({ q: options.q, sort: options.sort, order: options.order, page: options.page - 1 }))}">上一页</a>` : ""}
+${pageNumbers(options.page, options.totalPages)
+  .map((item) =>
+    item === "gap"
+      ? `<span class="page-gap">…</span>`
+      : item === options.page
+        ? `<span class="page-current">${item}</span>`
+        : `<a class="page-link" href="${escapeHtml(buildKbPlazaUrl({ q: options.q, sort: options.sort, order: options.order, page: item }))}">${item}</a>`,
+  )
+  .join("")}
+${options.page < options.totalPages ? `<a class="page-link" href="${escapeHtml(buildKbPlazaUrl({ q: options.q, sort: options.sort, order: options.order, page: options.page + 1 }))}">下一页</a>` : ""}
+</nav>`
+      : "";
+
+  const body = `<section class="kb-hero">
+  <h1>缺氧知识库</h1>
+  <p>像语雀一样整理你的缺氧经验：知识库 → 目录树 → 文档。当前共 ${options.total} 个公开知识库。</p>
+  <div class="search-panel">
+    <form class="search-form" method="get" action="/tutorials">
+      ${searchHidden.join("")}
+      <div class="search-input-wrap">
+        <span class="search-icon">🔍</span>
+        <input class="search-input" type="search" name="q" value="${escapeHtml(options.q)}" placeholder="搜索知识库名称、简介或作者" autocomplete="off">
+      </div>
+      <button class="btn primary" type="submit">搜索</button>
+      ${options.q ? `<a class="btn" href="/tutorials">清空</a>` : ""}
+    </form>
+  </div>
+  <div class="kb-hero-actions">
+    <a class="btn primary" href="/tutorial/login">创建我的知识库</a>
+    <a class="btn" href="/tutorial/articles">浏览全部文章</a>
+  </div>
+</section>
+<div class="feed-toolbar">
+  <div class="feed-count">${options.q ? `搜索「${escapeHtml(options.q)}」找到 <strong>${options.total}</strong> 个知识库` : `共 <strong>${options.total}</strong> 个知识库`}</div>
+  <form class="sort-form" method="get" action="/tutorials">
+    ${sortHidden.join("")}
+    <label class="feed-count" for="kb-sort-select">排序</label>
+    <select id="kb-sort-select" class="select" name="sort" onchange="this.form.submit()">${sortSelect}</select>
+    <select class="select" name="order" aria-label="排序方向" onchange="this.form.submit()">${orderSelect}</select>
+    <noscript><button class="btn small" type="submit">应用</button></noscript>
+  </form>
+</div>
+${listPart}
+${paginationHtml}`;
+
+  return renderLayout({
+    title: options.q ? `搜索知识库：${options.q} - 缺氧教程` : "缺氧知识库",
+    description: "缺氧社区知识库与教程集合",
+    body,
+    isAdmin: options.isAdmin,
+  });
+}
+
+function renderKbTree(
+  toc: LibraryTocNode[],
+  docsBySlug: Map<string, TutorialCard>,
+  currentSlug = "",
+): string {
+  const visit = (nodes: LibraryTocNode[]): string => {
+    return nodes
+      .map((node) => {
+        if (node.type === "doc") {
+          const card = docsBySlug.get(node.slug);
+          if (!card) return "";
+          const active = node.slug === currentSlug;
+          return `<a class="kb-doc-link${active ? " active" : ""}" href="/tutorials/${encodeURIComponent(node.slug)}"${
+            active ? ' aria-current="page"' : ""
+          }>${escapeHtml(card.title)}</a>`;
+        }
+        const children = visit(node.children);
+        if (!children) return "";
+        const countDocs = (nodes: LibraryTocNode[]): number =>
+          nodes.reduce(
+            (sum, item) =>
+              sum + (item.type === "doc" ? 1 : countDocs(item.children)),
+            0,
+          );
+        const count = countDocs(node.children);
+        return `<details class="kb-group" open>
+  <summary>${escapeHtml(node.title)} <span class="muted">${count || ""}</span></summary>
+  <div class="kb-group-children">${children}</div>
+</details>`;
+      })
+      .join("");
+  };
+  return visit(toc);
+}
+
+export interface KbPageOptions extends PublicRenderOptions {
+  library: KnowledgeBase;
+  toc: LibraryTocNode[];
+  cards: TutorialCard[];
+  ownerAvatarUrl?: string;
+  isOwner?: boolean;
+}
+
+/** 知识库公开页 `/tutorial/kb/:id` */
+export function renderKbPage(options: KbPageOptions): string {
+  const library = options.library;
+  const cardsBySlug = new Map(options.cards.map((card) => [card.slug, card]));
+  const ownerName = displayName(library.ownerName || library.owner);
+  const treeHtml = renderKbTree(options.toc, cardsBySlug);
+  const docSlugs: string[] = [];
+  const collect = (nodes: LibraryTocNode[]) => {
+    for (const node of nodes) {
+      if (node.type === "doc") docSlugs.push(node.slug);
+      else collect(node.children);
+    }
+  };
+  collect(options.toc);
+  const docs = docSlugs
+    .map((slug) => cardsBySlug.get(slug))
+    .filter((card): card is TutorialCard => Boolean(card));
+  const docListHtml = docs.length
+    ? `<div class="kb-doc-list">${docs
+        .map(
+          (card) => `<a class="kb-doc-card" href="/tutorials/${encodeURIComponent(card.slug)}">
+  <h3>${escapeHtml(card.title)}</h3>
+  ${card.summary ? `<p>${escapeHtml(card.summary.slice(0, 120))}</p>` : ""}
+  <div class="post-meta">
+    <span>更新于 ${escapeHtml(formatDate(card.updated))}</span>
+    <span>约 ${card.readingMinutes} 分钟读完</span>
+  </div>
+</a>`,
+        )
+        .join("")}</div>`
+    : `<div class="empty"><h2>这个知识库还没有已发布文档</h2><p>等作者发布文档后，就会显示在这里。</p></div>`;
+
+  const body = `<a class="breadcrumb" href="/tutorials">← 返回知识库广场</a>
+<section class="kb-head-card">
+  <h1>${escapeHtml(library.name)}</h1>
+  ${library.description ? `<p class="kb-head-desc">${escapeHtml(library.description)}</p>` : ""}
+  <div class="kb-head-meta">
+    <span class="author-inline">
+      ${renderAvatar(ownerName, options.ownerAvatarUrl)}
+      <span>${escapeHtml(ownerName)}${renderRoleBadge(library.owner, options.adminIds)}</span>
+    </span>
+    <span>${docs.length} 篇已发布文档</span>
+    <span>更新于 ${escapeHtml(formatDate(library.updatedAt))}</span>
+    ${options.isOwner ? `<a class="btn small" href="/tutorial/edit?kb=${encodeURIComponent(library.id)}">管理知识库</a>` : ""}
+  </div>
+</section>
+<div class="kb-layout">
+  <aside class="kb-tree-card">
+    <div class="kb-tree-head"><span>目录</span><span class="muted">${docs.length} 篇</span></div>
+    <div class="kb-tree">${treeHtml || '<span class="side-note">暂无已发布文档</span>'}</div>
+  </aside>
+  <section>${docListHtml}</section>
+</div>`;
+
+  return renderLayout({
+    title: `${library.name} - 缺氧知识库`,
+    description: library.description || `${library.name} 知识库`,
+    body,
+    isAdmin: options.isAdmin,
+  });
+}
+
+export interface ArticlePageOptions extends PublicRenderOptions {
   toc: TocItem[];
   prev: TutorialCard | null;
   next: TutorialCard | null;
   related: TutorialCard[];
   avatarUrl?: string;
+  library?: KnowledgeBase | null;
+  libraryToc?: LibraryTocNode[];
+  libraryCards?: TutorialCard[];
 }
 
 function renderDeclarationNotice(tutorial: Tutorial): string {
@@ -1422,8 +1989,27 @@ export function renderArticlePage(
 </nav>`
       : "";
 
-  const body = `<a class="breadcrumb" href="/tutorials">← 返回教程列表</a>
-<div class="article-layout">
+  const library = options.library ?? null;
+  const libraryCardsBySlug = new Map(
+    (options.libraryCards ?? []).map((card) => [card.slug, card]),
+  );
+  const libraryTree =
+    library && options.libraryToc
+      ? renderKbTree(options.libraryToc, libraryCardsBySlug, tutorial.slug)
+      : "";
+  const topNav = library
+    ? `<div class="doc-breadcrumb">
+  <a href="/tutorials">知识库广场</a><span>/</span>
+  <a href="/tutorial/kb/${encodeURIComponent(library.id)}">${escapeHtml(library.name)}</a><span>/</span>
+  <span>${escapeHtml(tutorial.title)}</span>
+</div>`
+    : `<a class="breadcrumb" href="/tutorials">← 返回知识库广场</a>`;
+
+  const adminButton = options.isAdmin
+    ? `<button type="button" class="btn small danger" id="admin-unpublish-btn" data-slug="${escapeHtml(tutorial.slug)}" data-title="${escapeHtml(tutorial.title)}">管理员下架</button>`
+    : "";
+
+  const articleLayoutHtml = `<div class="article-layout">
   <div>
     <article class="article">
       ${renderDeclarationNotice(tutorial)}
@@ -1432,12 +2018,13 @@ export function renderArticlePage(
         <div class="article-meta">
           <span class="author-inline">
             ${renderAvatar(author, options.avatarUrl, "large")}
-            <span>${escapeHtml(author)}</span>
+            <span>${escapeHtml(author)}${renderRoleBadge(tutorial.author, options.adminIds)}</span>
           </span>
           <span>发布于 ${escapeHtml(formatDate(tutorial.created))}</span>
           <span>更新于 ${escapeHtml(formatDate(tutorial.updated))}</span>
           <span>约 ${readingMinutes} 分钟读完</span>
           <span>${wordCount} 字</span>
+          ${adminButton}
         </div>
         ${renderTags(tutorial.tags, true)}
       </header>
@@ -1461,7 +2048,83 @@ export function renderArticlePage(
   </aside>`
       : `<aside class="article-aside"></aside>`
   }
+</div>`;
+
+  const fullArticle =
+    library && libraryTree
+      ? `<div class="doc-shell">
+  <aside class="kb-tree-card">
+    <div class="kb-tree-head"><a href="/tutorial/kb/${encodeURIComponent(library.id)}">${escapeHtml(library.name)}</a><span class="muted">目录</span></div>
+    <div class="kb-tree">${libraryTree}</div>
+  </aside>
+  <div>${topNav}${articleLayoutHtml}</div>
+</div>`
+      : `${topNav}${articleLayoutHtml}`;
+
+  const adminModalHtml = options.isAdmin
+    ? `<div id="admin-modal" class="admin-modal hidden" role="dialog" aria-modal="true" aria-labelledby="admin-modal-title">
+  <div class="admin-modal-backdrop" id="admin-modal-backdrop"></div>
+  <div class="admin-modal-card">
+    <h2 id="admin-modal-title">管理员下架文章</h2>
+    <p>下架后文章会变回作者草稿，作者确认下架原因后才能重新发布。</p>
+    <textarea id="admin-reason" maxlength="500" placeholder="请填写下架原因（必填）"></textarea>
+    <div id="admin-error" class="admin-modal-error"></div>
+    <div class="admin-modal-actions">
+      <button type="button" class="btn" id="admin-cancel">取消</button>
+      <button type="button" class="btn primary" id="admin-confirm">确认下架</button>
+    </div>
+  </div>
 </div>
+<script>
+(function () {
+  "use strict";
+  var btn = document.getElementById("admin-unpublish-btn");
+  if (!btn) return;
+  var modal = document.getElementById("admin-modal");
+  var reason = document.getElementById("admin-reason");
+  var error = document.getElementById("admin-error");
+  var cancel = document.getElementById("admin-cancel");
+  var confirm = document.getElementById("admin-confirm");
+  var backdrop = document.getElementById("admin-modal-backdrop");
+  if (!modal || !reason || !error || !cancel || !confirm || !backdrop) return;
+  function close() { modal.classList.add("hidden"); error.textContent = ""; }
+  function open() { reason.value = ""; error.textContent = ""; modal.classList.remove("hidden"); reason.focus(); }
+  btn.addEventListener("click", open);
+  cancel.addEventListener("click", close);
+  backdrop.addEventListener("click", close);
+  document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && !modal.classList.contains("hidden")) close();
+  });
+  confirm.addEventListener("click", function () {
+    var text = reason.value.trim();
+    if (!text) { error.textContent = "请填写下架原因"; reason.focus(); return; }
+    confirm.disabled = true;
+    cancel.disabled = true;
+    confirm.textContent = "提交中…";
+    fetch("/api/tutorial/admin/unpublish", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ slug: btn.getAttribute("data-slug"), reason: text })
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (!res.ok || data.ok === false) throw new Error(data.error || ("操作失败（" + res.status + "）"));
+        return data;
+      });
+    }).then(function () {
+      window.location.href = "/tutorial/admin";
+    }).catch(function (err) {
+      error.textContent = (err && err.message) || "操作失败";
+      confirm.disabled = false;
+      cancel.disabled = false;
+      confirm.textContent = "确认下架";
+    });
+  });
+})();
+</script>`
+    : "";
+
+  const body = `${fullArticle}
 <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="图片预览">
   <button type="button" class="lightbox-close" id="lightbox-close" aria-label="关闭图片预览">×</button>
   <img class="lightbox-img" id="lightbox-img" alt="">
@@ -1563,12 +2226,14 @@ export function renderArticlePage(
     })(copyButtons[c]);
   }
 })();
-</script>`;
+</script>
+${adminModalHtml}`;
 
   return renderLayout({
     title: `${tutorial.title} - 缺氧教程`,
     description: tutorial.title,
     body,
+    isAdmin: options.isAdmin,
   });
 }
 
@@ -1745,6 +2410,7 @@ export interface ProfilePageOptions {
   displayName: string;
   avatarUrl?: string;
   maxImageSize?: number;
+  isAdmin?: boolean;
 }
 
 /** 个人中心：查看自己的 ID / 名称并上传头像 */
@@ -1784,6 +2450,10 @@ export function renderProfilePage(options: ProfilePageOptions): string {
         <span id="profile-display-name">${escapeHtml(displayName)}</span>
       </div>
       <div class="profile-field">
+        <span class="field-label">身份</span>
+        <span>${options.isAdmin ? '<span class="role-badge admin">管理员</span>' : "普通用户"}</span>
+      </div>
+      <div class="profile-field">
         <span class="field-label">头像</span>
         <span class="profile-hint">支持 png / jpg / gif / webp / avif，最大 ${maxMb}MB</span>
       </div>
@@ -1798,7 +2468,8 @@ export function renderProfilePage(options: ProfilePageOptions): string {
   <div class="profile-actions">
     <a class="btn" href="/tutorial/edit">返回编辑器</a>
     <a class="btn" href="/tutorial/trash">个人回收站</a>
-    <a class="btn" href="/tutorials">教程广场</a>
+    <a class="btn" href="/tutorials">知识库广场</a>
+    ${options.isAdmin ? `<a class="btn" href="/tutorial/admin">管理后台</a><a class="btn" href="/tutorial/admin/banned">封禁用户</a>` : ""}
   </div>
 </section>
 <script>
@@ -1986,6 +2657,7 @@ export function renderProfilePage(options: ProfilePageOptions): string {
   return renderLayout({
     title: "个人中心 - 缺氧教程",
     body,
+    isAdmin: options.isAdmin,
   });
 }
 
@@ -2100,5 +2772,356 @@ export function renderTrashPage(options: TrashPageOptions): string {
   return renderLayout({
     title: "个人回收站 - 缺氧教程",
     body,
+  });
+}
+
+export interface AdminArticleItem {
+  slug: string;
+  title: string;
+  author: string;
+  authorName: string;
+  published: boolean;
+  updated: string;
+  hasPendingTakedown: boolean;
+}
+
+export interface AdminUserItem {
+  userId: string;
+  displayName: string;
+  articleCount: number;
+  publishedCount: number;
+  isAdmin: boolean;
+  banned: BanRecord | null;
+}
+
+export interface AdminPageOptions {
+  adminId: string;
+  articles: AdminArticleItem[];
+  users: AdminUserItem[];
+  totalBanned: number;
+  adminIds?: string[];
+}
+
+/** 管理员后台 `/tutorial/admin`：文章下架与用户封禁 */
+export function renderAdminPage(options: AdminPageOptions): string {
+  const articleRows = options.articles.length
+    ? options.articles
+        .map((item) => {
+          const authorName = displayName(item.authorName || item.author);
+          return `<div class="admin-row">
+  <div class="admin-row-main">
+    <div class="admin-row-title">${escapeHtml(item.title)} ${renderRoleBadge(item.author, options.adminIds)}</div>
+    <div class="admin-row-meta">
+      <span>作者：${escapeHtml(authorName)}（${escapeHtml(item.author)}）</span>
+      <span>${escapeHtml(item.slug)}</span>
+      <span>更新于 ${escapeHtml(formatDate(item.updated))}</span>
+      <span class="role-badge ${item.published ? "admin-badge-published" : "admin-badge-draft"}">${item.published ? "已发布" : "草稿/已下架"}</span>
+      ${item.hasPendingTakedown ? '<span class="role-badge admin-badge-banned">待作者确认下架原因</span>' : ""}
+    </div>
+  </div>
+  <div class="admin-row-actions">
+    ${item.published ? `<a class="btn small" href="/tutorials/${encodeURIComponent(item.slug)}" target="_blank" rel="noopener">查看 ↗</a>` : ""}
+    <button type="button" class="btn small danger admin-unpublish-btn" data-slug="${escapeHtml(item.slug)}" data-title="${escapeHtml(item.title)}">下架文章</button>
+  </div>
+</div>`;
+        })
+        .join("\n")
+    : `<div class="empty"><h2>还没有文章</h2><p>站内还没有任何教程文档。</p></div>`;
+
+  const userRows = options.users.length
+    ? options.users
+        .map((user) => {
+          const name = displayName(user.displayName || user.userId);
+          return `<div class="admin-row">
+  <div class="admin-row-main">
+    <div class="admin-row-title">${escapeHtml(name)} ${user.isAdmin ? '<span class="role-badge admin">管理员</span>' : ""} ${user.banned ? '<span class="role-badge admin-badge-banned">已封禁</span>' : ""}</div>
+    <div class="admin-row-meta">
+      <span>ID：${escapeHtml(user.userId)}</span>
+      <span>文档 ${user.articleCount} 篇（已发布 ${user.publishedCount}）</span>
+      ${user.banned ? `<span>封禁原因：${escapeHtml(user.banned.reason)}</span>` : ""}
+    </div>
+  </div>
+  <div class="admin-row-actions">
+    ${user.banned ? `<a class="btn small" href="/tutorial/admin/banned">前往封禁页解封</a>` : ""}
+    ${!user.isAdmin && !user.banned ? `<button type="button" class="btn small danger admin-ban-btn" data-user-id="${escapeHtml(user.userId)}" data-user-name="${escapeHtml(name)}">封禁用户</button>` : ""}
+  </div>
+</div>`;
+        })
+        .join("\n")
+    : `<div class="empty"><h2>还没有用户</h2><p>暂无作者资料。</p></div>`;
+
+  const body = `<section class="admin-card">
+  <h1>管理后台</h1>
+  <p class="muted">管理员：${escapeHtml(options.adminId)} · 共 ${options.articles.length} 篇文章 · ${options.users.length} 位用户 · ${options.totalBanned} 个封禁</p>
+  <div class="admin-tabs">
+    <a class="admin-tab active" href="/tutorial/admin">文章与用户</a>
+    <a class="admin-tab" href="/tutorial/admin/banned">封禁用户（${options.totalBanned}）</a>
+    <a class="admin-tab" href="/tutorials">返回知识库广场</a>
+  </div>
+  <section class="admin-section">
+    <h2>文章管理</h2>
+    <div class="admin-list">${articleRows}</div>
+  </section>
+  <section class="admin-section">
+    <h2>用户管理</h2>
+    <div class="admin-row" style="margin-bottom:10px">
+      <div class="admin-row-main">
+        <div class="admin-row-title">按用户 ID 封禁</div>
+        <div class="admin-row-meta">
+          <input id="admin-ban-user-input" class="admin-input" type="text" placeholder="输入用户 ID（个人中心可查看）" autocomplete="off">
+        </div>
+      </div>
+      <div class="admin-row-actions">
+        <button type="button" class="btn small danger" id="admin-ban-user-btn">封禁</button>
+      </div>
+    </div>
+    <div class="admin-list">${userRows}</div>
+  </section>
+</section>
+<div id="admin-modal" class="admin-modal hidden" role="dialog" aria-modal="true" aria-labelledby="admin-modal-title">
+  <div class="admin-modal-backdrop" id="admin-modal-backdrop"></div>
+  <div class="admin-modal-card">
+    <h2 id="admin-modal-title">管理员下架文章</h2>
+    <p id="admin-modal-desc"></p>
+    <textarea id="admin-modal-reason" maxlength="500" placeholder="请填写原因（必填）"></textarea>
+    <div id="admin-modal-error" class="admin-modal-error"></div>
+    <div class="admin-modal-actions">
+      <button type="button" class="btn" id="admin-modal-cancel">取消</button>
+      <button type="button" class="btn primary" id="admin-modal-confirm">确认</button>
+    </div>
+  </div>
+</div>
+<script>
+(function () {
+  "use strict";
+  var modal = document.getElementById("admin-modal");
+  var titleEl = document.getElementById("admin-modal-title");
+  var descEl = document.getElementById("admin-modal-desc");
+  var reasonEl = document.getElementById("admin-modal-reason");
+  var errorEl = document.getElementById("admin-modal-error");
+  var cancelBtn = document.getElementById("admin-modal-cancel");
+  var confirmBtn = document.getElementById("admin-modal-confirm");
+  var backdrop = document.getElementById("admin-modal-backdrop");
+  if (!modal || !titleEl || !descEl || !reasonEl || !errorEl || !cancelBtn || !confirmBtn || !backdrop) return;
+  var action = null;
+
+  function reset() {
+    errorEl.textContent = "";
+    reasonEl.value = "";
+    confirmBtn.disabled = false;
+    cancelBtn.disabled = false;
+    confirmBtn.textContent = "确认";
+    action = null;
+  }
+  function close() { modal.classList.add("hidden"); reset(); }
+  function open(config) {
+    action = config;
+    titleEl.textContent = config.title;
+    descEl.textContent = config.desc;
+    reasonEl.placeholder = config.placeholder;
+    confirmBtn.textContent = config.confirmText;
+    errorEl.textContent = "";
+    reasonEl.value = "";
+    confirmBtn.disabled = false;
+    cancelBtn.disabled = false;
+    modal.classList.remove("hidden");
+    reasonEl.focus();
+  }
+  cancelBtn.addEventListener("click", close);
+  backdrop.addEventListener("click", close);
+  document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && !modal.classList.contains("hidden")) close();
+  });
+
+  var unpublishButtons = document.querySelectorAll(".admin-unpublish-btn");
+  for (var i = 0; i < unpublishButtons.length; i++) {
+    (function (btn) {
+      btn.addEventListener("click", function () {
+        var slug = btn.getAttribute("data-slug") || "";
+        var title = btn.getAttribute("data-title") || slug;
+        open({
+          type: "unpublish",
+          slug: slug,
+          title: "管理员下架文章",
+          desc: "将《" + title + "》下架为作者草稿；作者确认下架原因后才能重新发布。",
+          placeholder: "请填写下架原因（作者可见，必填）",
+          confirmText: "确认下架",
+          url: "/api/tutorial/admin/unpublish",
+          payload: function (reason) { return { slug: slug, reason: reason }; }
+        });
+      });
+    })(unpublishButtons[i]);
+  }
+
+  function openBanDialog(userId, name) {
+    open({
+      type: "ban",
+      userId: userId,
+      title: "封禁用户",
+      desc: "封禁「" + (name || userId) + "」后，该用户不能发布文章，已发布文章将锁定编辑；仍可创建和编辑草稿。",
+      placeholder: "请填写封禁原因（用户可见，必填）",
+      confirmText: "确认封禁",
+      url: "/api/tutorial/admin/ban",
+      payload: function (reason) { return { userId: userId, reason: reason }; }
+    });
+  }
+  var banButtons = document.querySelectorAll(".admin-ban-btn");
+  for (var j = 0; j < banButtons.length; j++) {
+    (function (btn) {
+      btn.addEventListener("click", function () {
+        var userId = btn.getAttribute("data-user-id") || "";
+        var name = btn.getAttribute("data-user-name") || userId;
+        openBanDialog(userId, name);
+      });
+    })(banButtons[j]);
+  }
+  var banByIdBtn = document.getElementById("admin-ban-user-btn");
+  var banByIdInput = document.getElementById("admin-ban-user-input");
+  if (banByIdBtn && banByIdInput) {
+    banByIdBtn.addEventListener("click", function () {
+      var userId = banByIdInput.value.trim();
+      if (!userId) {
+        banByIdInput.focus();
+        return;
+      }
+      openBanDialog(userId, userId);
+    });
+  }
+
+  confirmBtn.addEventListener("click", function () {
+    if (!action) return;
+    var reason = reasonEl.value.trim();
+    if (!reason) { errorEl.textContent = "请填写原因"; reasonEl.focus(); return; }
+    confirmBtn.disabled = true;
+    cancelBtn.disabled = true;
+    confirmBtn.textContent = "提交中…";
+    fetch(action.url, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(action.payload(reason))
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (res.status === 401) { window.location.href = "/tutorial/login"; throw new Error("登录已过期"); }
+        if (res.status === 403) throw new Error(data.error || "没有管理员权限");
+        if (!res.ok || data.ok === false) throw new Error(data.error || ("操作失败（" + res.status + "）"));
+        return data;
+      });
+    }).then(function () {
+      window.location.reload();
+    }).catch(function (err) {
+      errorEl.textContent = (err && err.message) || "操作失败";
+      confirmBtn.disabled = false;
+      cancelBtn.disabled = false;
+      confirmBtn.textContent = action ? action.confirmText : "确认";
+    });
+  });
+})();
+</script>`;
+
+  return renderLayout({
+    title: "管理后台 - 缺氧教程",
+    body,
+    isAdmin: true,
+  });
+}
+
+export interface BannedPageOptions {
+  adminId: string;
+  items: BanRecord[];
+}
+
+/** 封禁用户列表 `/tutorial/admin/banned`：查看原因并解封 */
+export function renderBannedPage(options: BannedPageOptions): string {
+  const rows = options.items.length
+    ? options.items
+        .map(
+          (item) => `<div class="admin-row banned-row" data-user-id="${escapeHtml(item.userId)}">
+  <div class="admin-row-main">
+    <div class="admin-row-title">${escapeHtml(item.displayName || item.userId)} <span class="role-badge admin-badge-banned">已封禁</span></div>
+    <div class="admin-row-meta">
+      <span>ID：${escapeHtml(item.userId)}</span>
+      <span>封禁于 ${escapeHtml(formatWikiTime(item.bannedAt))}</span>
+      <span>操作人：${escapeHtml(item.bannedBy || "未知")}</span>
+    </div>
+    <div class="admin-row-meta"><span>原因：${escapeHtml(item.reason)}</span></div>
+  </div>
+  <div class="admin-row-actions">
+    <button type="button" class="btn small primary admin-unban-btn" data-user-id="${escapeHtml(item.userId)}">解封用户</button>
+  </div>
+</div>`,
+        )
+        .join("\n")
+    : "";
+
+  const body = `<section class="admin-card">
+  <h1>封禁用户</h1>
+  <p class="muted">管理员：${escapeHtml(options.adminId)} · 当前共 ${options.items.length} 个被封禁用户</p>
+  <div class="admin-tabs">
+    <a class="admin-tab" href="/tutorial/admin">文章与用户</a>
+    <a class="admin-tab active" href="/tutorial/admin/banned">封禁用户（${options.items.length}）</a>
+    <a class="admin-tab" href="/tutorials">返回知识库广场</a>
+  </div>
+  <div id="ban-status" class="profile-status"></div>
+  <div id="banned-list" class="admin-list${options.items.length ? "" : " hidden"}">${rows}</div>
+  <div id="banned-empty" class="empty${options.items.length ? " hidden" : ""}">
+    <h2>没有被封禁的用户</h2>
+    <p>当前没有用户处于封禁状态。</p>
+  </div>
+</section>
+<script>
+(function () {
+  "use strict";
+  var statusEl = document.getElementById("ban-status");
+  var listEl = document.getElementById("banned-list");
+  var emptyEl = document.getElementById("banned-empty");
+  function setStatus(text, kind) {
+    if (!statusEl) return;
+    statusEl.textContent = text || "";
+    statusEl.className = "profile-status" + (kind ? " " + kind : "");
+  }
+  function bindUnban(btn) {
+    btn.addEventListener("click", function () {
+      var userId = btn.getAttribute("data-user-id") || "";
+      if (!userId) return;
+      btn.disabled = true;
+      btn.textContent = "解封中…";
+      setStatus("正在解封…", "");
+      fetch("/api/tutorial/admin/unban", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userId: userId })
+      }).then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          if (res.status === 401) { window.location.href = "/tutorial/login"; throw new Error("登录已过期"); }
+          if (res.status === 403) throw new Error(data.error || "没有管理员权限");
+          if (!res.ok || data.ok === false) throw new Error(data.error || ("解封失败（" + res.status + "）"));
+          return data;
+        });
+      }).then(function () {
+        var row = btn.closest ? btn.closest(".banned-row") : btn.parentNode;
+        if (row && row.parentNode) row.parentNode.removeChild(row);
+        setStatus("已解封该用户", "ok");
+        if (listEl && !listEl.querySelector(".banned-row")) {
+          listEl.classList.add("hidden");
+          if (emptyEl) emptyEl.classList.remove("hidden");
+        }
+      }).catch(function (err) {
+        btn.disabled = false;
+        btn.textContent = "解封用户";
+        setStatus((err && err.message) || "解封失败", "error");
+      });
+    });
+  }
+  var buttons = document.querySelectorAll(".admin-unban-btn");
+  for (var i = 0; i < buttons.length; i++) bindUnban(buttons[i]);
+})();
+</script>`;
+
+  return renderLayout({
+    title: "封禁用户 - 管理后台",
+    body,
+    isAdmin: true,
   });
 }

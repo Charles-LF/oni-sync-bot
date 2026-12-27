@@ -3,6 +3,22 @@ import { createHash, randomBytes } from "node:crypto";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { Context } from "koishi";
 import { logger } from "../../utils/tools";
+import {
+  appendDocToToc,
+  countTocDocs,
+  filterPublicToc,
+  flattenTocDocs,
+  generateTocNodeId,
+  isValidLibraryId,
+  MAX_LIBRARIES_PER_USER,
+  normalizeLibraryDescription,
+  normalizeLibraryName,
+  removeDocFromToc,
+  sanitizeToc,
+  tocHasDoc,
+  type KnowledgeBase,
+  type LibraryTocNode,
+} from "./libraries";
 
 /**
  * 教程文件存储（无数据库）：
@@ -39,6 +55,7 @@ export const TRASH_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
 export const MAX_TAGS = 20;
 export const MAX_TAG_LENGTH = 40;
 export const MAX_SOURCE_URL_LENGTH = 2000;
+export const MAX_MODERATION_REASON_LENGTH = 500;
 export const ARTICLE_ID_LENGTH = 7;
 
 /** slug（文章 id）只允许小写字母、数字与连字符 */
@@ -71,7 +88,8 @@ export type TutorialErrorCode =
   | "invalid-input"
   | "not-found"
   | "forbidden"
-  | "too-large";
+  | "too-large"
+  | "banned";
 
 export class TutorialError extends Error {
   constructor(
@@ -85,6 +103,21 @@ export class TutorialError extends Error {
 
 export type TutorialOrigin = "original" | "reprint";
 
+export interface TakedownInfo {
+  reason: string;
+  by: string;
+  at: string;
+  acknowledgedAt: string;
+}
+
+export interface BanRecord {
+  userId: string;
+  displayName: string;
+  reason: string;
+  bannedBy: string;
+  bannedAt: string;
+}
+
 export interface TutorialMeta {
   slug: string;
   title: string;
@@ -94,6 +127,8 @@ export interface TutorialMeta {
   published: boolean;
   origin: TutorialOrigin;
   source: string;
+  library: string;
+  takedown: TakedownInfo | null;
   created: string;
   updated: string;
 }
@@ -125,6 +160,21 @@ export interface TutorialCreateInput {
   title?: string;
   tags?: unknown;
   body?: string;
+  library?: unknown;
+  parentId?: unknown;
+}
+
+export interface LibraryWithStats extends KnowledgeBase {
+  docCount: number;
+}
+
+export interface AdminUserSummary {
+  userId: string;
+  displayName: string;
+  articleCount: number;
+  publishedCount: number;
+  isAdmin: boolean;
+  banned: BanRecord | null;
 }
 
 export interface UploadedImageInput {
@@ -171,6 +221,11 @@ interface ArticleLocation {
   articleDir: string;
   file: string;
   legacy: boolean;
+}
+
+interface LibraryLocation {
+  id: string;
+  file: string;
 }
 
 export interface AuthorAvatar {
@@ -429,9 +484,10 @@ function splitFrontmatter(raw: string): SplitResult | null {
 /**
  * 解析 Markdown 文件为教程。
  *
- * 固定字段：title、author、tags、published、origin、source、created、updated、slug，
+ * 固定字段：title、author、tags、published、origin、source、library、created、updated、slug，
  * 以及可选的 authorName（展示用昵称）；缺省 slug 时用文件名。
- * origin 为 original（原创）或 reprint（转载），转载时 source 为来源地址。
+ * origin 为 original（原创）或 reprint（转载），转载时 source 为来源地址；
+ * library 为所属知识库 id；管理员下架时写入 takedown* 字段。
  */
 export function parseTutorial(
   raw: string,
@@ -489,6 +545,19 @@ export function parseTutorial(
   const author = String(fields.author ?? "").trim();
   const origin = normalizeOrigin(fields.origin);
   const source = origin === "reprint" ? normalizeSource(fields.source) : "";
+  const rawLibrary = String(fields.library ?? "").trim();
+  const library = isValidSlug(rawLibrary) ? rawLibrary : "";
+  const takedownReason = String(fields.takedownreason ?? "").trim();
+  const takedownAt = String(fields.takedownat ?? "").trim();
+  const takedown =
+    takedownReason || takedownAt
+      ? {
+          reason: takedownReason.slice(0, MAX_MODERATION_REASON_LENGTH),
+          by: String(fields.takedownby ?? "").trim(),
+          at: takedownAt,
+          acknowledgedAt: String(fields.takedownackat ?? "").trim(),
+        }
+      : null;
 
   return {
     slug,
@@ -499,6 +568,8 @@ export function parseTutorial(
     published: parseBoolean(fields.published ?? ""),
     origin,
     source,
+    library,
+    takedown,
     created,
     updated,
     body,
@@ -528,6 +599,26 @@ export function serializeTutorial(tutorial: Tutorial): string {
   lines.push(`origin: ${origin}`);
   const source = origin === "reprint" ? normalizeSource(tutorial.source) : "";
   if (source) lines.push(`source: ${yamlScalar(source)}`);
+  if (isValidSlug(tutorial.library)) {
+    lines.push(`library: ${yamlScalar(tutorial.library)}`);
+  }
+  if (tutorial.takedown) {
+    lines.push(
+      `takedownReason: ${yamlScalar(
+        String(tutorial.takedown.reason ?? "").slice(
+          0,
+          MAX_MODERATION_REASON_LENGTH,
+        ),
+      )}`,
+    );
+    lines.push(`takedownBy: ${yamlScalar(tutorial.takedown.by ?? "")}`);
+    lines.push(`takedownAt: ${yamlScalar(tutorial.takedown.at ?? "")}`);
+    if (tutorial.takedown.acknowledgedAt) {
+      lines.push(
+        `takedownAckAt: ${yamlScalar(tutorial.takedown.acknowledgedAt)}`,
+      );
+    }
+  }
   lines.push(`created: ${yamlScalar(tutorial.created)}`);
   lines.push(`updated: ${yamlScalar(tutorial.updated)}`);
   lines.push(`slug: ${yamlScalar(tutorial.slug)}`);
@@ -743,6 +834,13 @@ export class TutorialStorage {
           }),
         )
         .then(() =>
+          this.migrateArticlesToLibrariesRaw().catch((error) => {
+            logger.warn(
+              `[教程] 迁移知识库失败：${(error as Error).message}`,
+            );
+          }),
+        )
+        .then(() =>
           this.trimAllHistoryRaw().catch((error) => {
             logger.warn(
               `[教程] 清理多余历史版本失败：${(error as Error).message}`,
@@ -811,6 +909,802 @@ export class TutorialStorage {
       this.revision++;
       logger.info(`[教程] 已迁移 ${migrated} 篇旧版教程到作者目录`);
     }
+  }
+
+  // ------------------------------------------------------------ 知识库 / 目录树
+
+  private librariesRoot(): string {
+    return resolve(this.dir, ".libraries");
+  }
+
+  private libraryPath(id: string): string {
+    if (!isValidLibraryId(id)) {
+      throw new TutorialError("invalid-slug", "无效的知识库标识");
+    }
+    const root = this.librariesRoot();
+    const target = resolve(root, `${id}.json`);
+    if (dirname(target) !== root || !target.startsWith(root + sep)) {
+      throw new TutorialError("invalid-slug", "非法的知识库路径");
+    }
+    return target;
+  }
+
+  private async readLibraryRaw(id: string): Promise<KnowledgeBase | null> {
+    if (!isValidLibraryId(id)) return null;
+    let raw = "";
+    try {
+      raw = await fs.readFile(this.libraryPath(id), "utf8");
+    } catch {
+      return null;
+    }
+    try {
+      const data = JSON.parse(raw) as Record<string, unknown>;
+      const owner = String(data.owner ?? "").trim();
+      if (!owner) return null;
+      const sanitized = sanitizeToc(data.toc ?? []);
+      if (!sanitized.ok) {
+        logger.warn(`[教程] 知识库 ${id} 的目录数据无效：${sanitized.error}`);
+      }
+      const now = new Date().toISOString();
+      return {
+        id,
+        name: normalizeLibraryName(data.name) || "未命名知识库",
+        description: normalizeLibraryDescription(data.description),
+        owner,
+        ownerName: normalizeAuthorName(data.ownerName, owner),
+        isDefault: data.isDefault === true,
+        createdAt:
+          typeof data.createdAt === "string" && data.createdAt
+            ? data.createdAt
+            : now,
+        updatedAt:
+          typeof data.updatedAt === "string" && data.updatedAt
+            ? data.updatedAt
+            : now,
+        toc: sanitized.ok ? sanitized.toc : [],
+      };
+    } catch (error) {
+      logger.warn(
+        `[教程] 读取知识库 ${id} 失败：${(error as Error).message}`,
+      );
+      return null;
+    }
+  }
+
+  private async writeLibraryRaw(library: KnowledgeBase): Promise<void> {
+    const file = this.libraryPath(library.id);
+    await fs.mkdir(this.librariesRoot(), { recursive: true });
+    await this.atomicWritePath(file, JSON.stringify(library, null, 2));
+  }
+
+  private async listLibrariesRaw(): Promise<KnowledgeBase[]> {
+    const root = this.librariesRoot();
+    let entries;
+    try {
+      entries = await fs.readdir(root, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const libraries: KnowledgeBase[] = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      const id = entry.name.slice(0, -5);
+      if (!isValidLibraryId(id)) continue;
+      const library = await this.readLibraryRaw(id);
+      if (library) libraries.push(library);
+    }
+    return libraries.sort(
+      (a, b) =>
+        (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0) ||
+        a.name.localeCompare(b.name),
+    );
+  }
+
+  private async generateUniqueLibraryIdRaw(): Promise<string> {
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const id = generateArticleId();
+      const exists = await fs
+        .access(this.libraryPath(id))
+        .then(() => true)
+        .catch(() => false);
+      if (!exists) return id;
+    }
+    throw new TutorialError("invalid-input", "无法生成唯一知识库 ID，请重试");
+  }
+
+  private async createDefaultLibraryRaw(
+    owner: string,
+    ownerName: string,
+  ): Promise<KnowledgeBase> {
+    const now = new Date().toISOString();
+    const name = normalizeLibraryName(
+      `${normalizeAuthorName(ownerName, owner) || owner}的知识库`,
+    );
+    const library: KnowledgeBase = {
+      id: await this.generateUniqueLibraryIdRaw(),
+      name: name || "我的知识库",
+      description: "自动创建的知识库，用于整理你的教程",
+      owner,
+      ownerName: normalizeAuthorName(ownerName, owner),
+      isDefault: true,
+      createdAt: now,
+      updatedAt: now,
+      toc: [],
+    };
+    await this.writeLibraryRaw(library);
+    return library;
+  }
+
+  /** 启动 / 首次访问时，把没有归属知识库的旧文章迁移到作者的默认知识库 */
+  private async migrateArticlesToLibrariesRaw(): Promise<number> {
+    const locations = await this.refreshLocations();
+    if (locations.size === 0) return 0;
+
+    const libraries = new Map<string, KnowledgeBase>();
+    for (const lib of await this.listLibrariesRaw()) {
+      libraries.set(lib.id, lib);
+    }
+
+    const tutorials: Tutorial[] = [];
+    const locList = [...locations.values()];
+    const BATCH = 8;
+    for (let i = 0; i < locList.length; i += BATCH) {
+      const batch = locList.slice(i, i + BATCH);
+      const loaded = await Promise.all(
+        batch.map(async (loc) => {
+          try {
+            const tutorial = await this.readLocation(loc);
+            return tutorial ? { loc, tutorial } : null;
+          } catch {
+            return null;
+          }
+        }),
+      );
+      for (const item of loaded) {
+        if (item) tutorials.push(item.tutorial);
+      }
+    }
+    if (tutorials.length === 0) return 0;
+    tutorials.sort(sortByUpdatedDesc);
+
+    const changedLibraries = new Set<string>();
+    let changedTutorials = 0;
+
+    const ensureDefault = async (
+      owner: string,
+      ownerName: string,
+    ): Promise<KnowledgeBase> => {
+      for (const lib of libraries.values()) {
+        if (lib.owner === owner && lib.isDefault) return lib;
+      }
+      const created = await this.createDefaultLibraryRaw(owner, ownerName);
+      libraries.set(created.id, created);
+      changedLibraries.add(created.id);
+      return created;
+    };
+
+    for (const tutorial of tutorials) {
+      const owner = tutorial.author || "unknown";
+      const ownerName = tutorial.authorName || owner;
+      let library =
+        tutorial.library && libraries.has(tutorial.library)
+          ? libraries.get(tutorial.library)!
+          : null;
+      if (library && library.owner && library.owner !== owner) {
+        library = null;
+      }
+      if (!library) {
+        library = await ensureDefault(owner, ownerName);
+      }
+
+      let tutorialChanged = false;
+      if (tutorial.library !== library.id) {
+        tutorial.library = library.id;
+        tutorialChanged = true;
+      }
+      if (!tocHasDoc(library.toc, tutorial.slug)) {
+        const nextToc = appendDocToToc(library.toc, tutorial.slug);
+        if (nextToc) {
+          library.toc = nextToc;
+          library.updatedAt =
+            Date.parse(library.updatedAt) >= Date.parse(tutorial.updated)
+              ? library.updatedAt
+              : tutorial.updated || new Date().toISOString();
+          changedLibraries.add(library.id);
+        }
+      }
+      if (tutorialChanged) {
+        const loc = locations.get(tutorial.slug);
+        if (loc) {
+          await this.atomicWritePath(loc.file, serializeTutorial(tutorial));
+          changedTutorials++;
+        }
+      }
+    }
+
+    for (const id of changedLibraries) {
+      const library = libraries.get(id);
+      if (library) await this.writeLibraryRaw(library);
+    }
+    if (changedTutorials > 0 || changedLibraries.size > 0) {
+      this.revision++;
+      logger.info(
+        `[教程] 知识库迁移完成：归属 ${changedTutorials} 篇文章，整理 ${changedLibraries.size} 个知识库`,
+      );
+    }
+    return changedTutorials;
+  }
+
+  async listLibraries(): Promise<KnowledgeBase[]> {
+    await this.ensureReady();
+    return this.listLibrariesRaw();
+  }
+
+  async listLibrariesWithStats(): Promise<LibraryWithStats[]> {
+    const [libraries, tutorials] = await Promise.all([
+      this.listLibraries(),
+      this.scanAll(),
+    ]);
+    const counts = new Map<string, number>();
+    for (const tutorial of tutorials) {
+      if (!tutorial.library) continue;
+      counts.set(tutorial.library, (counts.get(tutorial.library) ?? 0) + 1);
+    }
+    return libraries.map((library) => ({
+      ...library,
+      docCount: Math.max(
+        counts.get(library.id) ?? 0,
+        countTocDocs(library.toc),
+      ),
+    }));
+  }
+
+  async listLibrariesByOwner(owner: string): Promise<KnowledgeBase[]> {
+    const userId = requireAuthor(owner);
+    await this.ensureReady();
+    const libraries = await this.listLibrariesRaw();
+    return libraries.filter((library) => library.owner === userId);
+  }
+
+  async getLibrary(id: string): Promise<KnowledgeBase | null> {
+    if (!isValidLibraryId(id)) return null;
+    await this.ensureReady();
+    return this.readLibraryRaw(id);
+  }
+
+  /** 用户的默认知识库；没有则自动创建 */
+  async ensureDefaultLibrary(
+    ownerInput: string,
+    ownerName?: string,
+  ): Promise<KnowledgeBase> {
+    const owner = requireAuthor(ownerInput);
+    await this.ensureReady();
+    return this.enqueue(`default:${owner}`, async () => {
+      const libraries = await this.listLibrariesRaw();
+      const existing = libraries.find(
+        (library) => library.owner === owner && library.isDefault,
+      );
+      if (existing) return existing;
+      const created = await this.createDefaultLibraryRaw(
+        owner,
+        normalizeAuthorName(ownerName, owner),
+      );
+      this.revision++;
+      return created;
+    });
+  }
+
+  private async requireOwnedLibrary(
+    idInput: unknown,
+    owner: string,
+  ): Promise<KnowledgeBase> {
+    const id = typeof idInput === "string" ? idInput.trim() : "";
+    if (!isValidLibraryId(id)) {
+      throw new TutorialError("invalid-input", "无效的知识库标识");
+    }
+    const library = await this.readLibraryRaw(id);
+    if (!library) throw new TutorialError("not-found", "知识库不存在");
+    if (library.owner !== owner) {
+      throw new TutorialError("forbidden", "无权修改他人的知识库");
+    }
+    return library;
+  }
+
+  async createLibrary(
+    ownerInput: string,
+    ownerName: string | undefined,
+    input: { name?: unknown; description?: unknown },
+  ): Promise<KnowledgeBase> {
+    const owner = requireAuthor(ownerInput);
+    const name = normalizeLibraryName(input.name);
+    if (!name) {
+      throw new TutorialError("invalid-input", "请输入知识库名称");
+    }
+    const description = normalizeLibraryDescription(input.description);
+    await this.ensureReady();
+    const owned = (await this.listLibrariesRaw()).filter(
+      (library) => library.owner === owner,
+    );
+    if (owned.length >= MAX_LIBRARIES_PER_USER) {
+      throw new TutorialError(
+        "invalid-input",
+        `每个用户最多创建 ${MAX_LIBRARIES_PER_USER} 个知识库`,
+      );
+    }
+    const now = new Date().toISOString();
+    const library: KnowledgeBase = {
+      id: await this.generateUniqueLibraryIdRaw(),
+      name,
+      description,
+      owner,
+      ownerName: normalizeAuthorName(ownerName, owner),
+      isDefault: false,
+      createdAt: now,
+      updatedAt: now,
+      toc: [],
+    };
+    await this.writeLibraryRaw(library);
+    this.revision++;
+    return library;
+  }
+
+  async updateLibrary(
+    idInput: string,
+    ownerInput: string,
+    input: { name?: unknown; description?: unknown },
+  ): Promise<KnowledgeBase> {
+    const owner = requireAuthor(ownerInput);
+    await this.ensureReady();
+    const library = await this.enqueue(`lib:${String(idInput ?? "")}`, async () => {
+      const existing = await this.requireOwnedLibrary(idInput, owner);
+      const hasName = input.name !== undefined;
+      const name = hasName ? normalizeLibraryName(input.name) : existing.name;
+      if (!name) {
+        throw new TutorialError("invalid-input", "请输入知识库名称");
+      }
+      const description =
+        input.description === undefined
+          ? existing.description
+          : normalizeLibraryDescription(input.description);
+      if (name === existing.name && description === existing.description) {
+        return existing;
+      }
+      const next: KnowledgeBase = {
+        ...existing,
+        name,
+        description,
+        updatedAt: new Date().toISOString(),
+      };
+      await this.writeLibraryRaw(next);
+      this.revision++;
+      return next;
+    });
+    return library;
+  }
+
+  async deleteLibrary(
+    idInput: string,
+    ownerInput: string,
+  ): Promise<{ movedDocs: number }> {
+    const owner = requireAuthor(ownerInput);
+    await this.ensureReady();
+    const id = typeof idInput === "string" ? idInput.trim() : "";
+    const existing = await this.requireOwnedLibrary(id, owner);
+    if (existing.isDefault) {
+      throw new TutorialError("invalid-input", "默认知识库不能删除");
+    }
+
+    const all = await this.scanAll();
+    const docs = all.filter((item) => item.library === existing.id);
+    const defaultLib = await this.ensureDefaultLibrary(
+      owner,
+      existing.ownerName,
+    );
+    let defaultToc = defaultLib.toc;
+    let defaultUpdated = defaultLib.updatedAt;
+    for (const doc of docs) {
+      if (doc.author !== owner) {
+        throw new TutorialError(
+          "invalid-input",
+          `知识库中包含非本人文档《${doc.title}》，无法删除`,
+        );
+      }
+      const nextTut: Tutorial = {
+        ...doc,
+        library: defaultLib.id,
+        updated: new Date().toISOString(),
+      };
+      const loc = await this.locate(doc.slug);
+      if (!loc) continue;
+      await this.archiveVersion(doc.slug, await this.readRawFromPath(loc.file));
+      await this.atomicWritePath(loc.file, serializeTutorial(nextTut));
+      const nextToc = appendDocToToc(defaultToc, doc.slug);
+      if (nextToc) defaultToc = nextToc;
+      defaultUpdated = nextTut.updated;
+    }
+    await this.writeLibraryRaw({
+      ...defaultLib,
+      toc: defaultToc,
+      updatedAt: defaultUpdated,
+    });
+    await fs.rm(this.libraryPath(existing.id), { force: true });
+    this.invalidateLocations();
+    this.revision++;
+    return { movedDocs: docs.length };
+  }
+
+  async saveLibraryToc(
+    idInput: string,
+    ownerInput: string,
+    rawToc: unknown,
+  ): Promise<KnowledgeBase> {
+    const owner = requireAuthor(ownerInput);
+    await this.ensureReady();
+    const id = typeof idInput === "string" ? idInput.trim() : "";
+    const sanitized = sanitizeToc(rawToc);
+    if (!sanitized.ok) {
+      throw new TutorialError("invalid-input", sanitized.error);
+    }
+    return this.enqueue(`lib:${id}`, async () => {
+      const existing = await this.requireOwnedLibrary(id, owner);
+      const tocSlugs = flattenTocDocs(sanitized.toc).map((node) => node.slug);
+      const ownedDocs = (await this.scanAll()).filter(
+        (tutorial) =>
+          tutorial.library === existing.id && tutorial.author === owner,
+      );
+      const ownedSlugs = new Set(ownedDocs.map((doc) => doc.slug));
+      for (const slug of tocSlugs) {
+        const loc = await this.locate(slug);
+        if (!loc) {
+          throw new TutorialError(
+            "invalid-input",
+            `目录中的文档不存在：${slug}`,
+          );
+        }
+        const tutorial = await this.readLocation(loc);
+        if (!tutorial) {
+          throw new TutorialError(
+            "invalid-input",
+            `目录中的文档不存在：${slug}`,
+          );
+        }
+        if (tutorial.author !== owner) {
+          throw new TutorialError("forbidden", "目录中包含他人的文档");
+        }
+        if (tutorial.library !== existing.id) {
+          throw new TutorialError(
+            "invalid-input",
+            `文档《${tutorial.title}》不属于当前知识库`,
+          );
+        }
+      }
+      const missing = [...ownedSlugs].filter(
+        (slug) => !tocSlugs.includes(slug),
+      );
+      if (missing.length > 0) {
+        throw new TutorialError(
+          "invalid-input",
+          "目录必须包含知识库中的全部文档，不能遗漏",
+        );
+      }
+      const next: KnowledgeBase = {
+        ...existing,
+        toc: sanitized.toc,
+        updatedAt: new Date().toISOString(),
+      };
+      await this.writeLibraryRaw(next);
+      this.revision++;
+      return next;
+    });
+  }
+
+  private async addDocToLibraryTocRaw(
+    libraryId: string,
+    slug: string,
+    parentId?: string,
+  ): Promise<KnowledgeBase | null> {
+    if (!isValidLibraryId(libraryId)) return null;
+    return this.enqueue(`lib:${libraryId}`, async () => {
+      const library = await this.readLibraryRaw(libraryId);
+      if (!library) return null;
+      if (tocHasDoc(library.toc, slug)) return library;
+      const nextToc = appendDocToToc(library.toc, slug, parentId);
+      if (!nextToc) return null;
+      const next: KnowledgeBase = {
+        ...library,
+        toc: nextToc,
+        updatedAt: new Date().toISOString(),
+      };
+      await this.writeLibraryRaw(next);
+      this.revision++;
+      return next;
+    });
+  }
+
+  private async removeDocFromLibraryTocRaw(
+    libraryId: string,
+    slug: string,
+  ): Promise<void> {
+    if (!isValidLibraryId(libraryId)) return;
+    await this.enqueue(`lib:${libraryId}`, async () => {
+      const library = await this.readLibraryRaw(libraryId);
+      if (!library || !tocHasDoc(library.toc, slug)) return;
+      const next: KnowledgeBase = {
+        ...library,
+        toc: removeDocFromToc(library.toc, slug),
+        updatedAt: new Date().toISOString(),
+      };
+      await this.writeLibraryRaw(next);
+      this.revision++;
+    });
+  }
+
+  async moveTutorialToLibrary(
+    slugInput: string,
+    authorInput: string,
+    targetLibraryIdInput: unknown,
+    parentIdInput?: unknown,
+  ): Promise<Tutorial> {
+    const slug = assertSlug(slugInput);
+    const owner = requireAuthor(authorInput);
+    const targetId =
+      typeof targetLibraryIdInput === "string"
+        ? targetLibraryIdInput.trim()
+        : "";
+    if (!isValidLibraryId(targetId)) {
+      throw new TutorialError("invalid-input", "无效的目标知识库");
+    }
+    const parentId =
+      typeof parentIdInput === "string" ? parentIdInput.trim() : "";
+    await this.ensureReady();
+    return this.enqueue(slug, async () => {
+      await this.ensureReady();
+      const loc = await this.locate(slug);
+      if (!loc) throw new TutorialError("not-found", "教程不存在");
+      const tutorial = await this.readLocation(loc);
+      if (!tutorial) throw new TutorialError("not-found", "教程不存在");
+      if (tutorial.author !== owner) {
+        throw new TutorialError("forbidden", "无权修改他人的教程");
+      }
+      const target = await this.requireOwnedLibrary(targetId, owner);
+      const oldLibraryId = tutorial.library;
+      const baseToc =
+        oldLibraryId === target.id
+          ? removeDocFromToc(target.toc, slug)
+          : target.toc;
+      const nextTargetToc = appendDocToToc(
+        baseToc,
+        slug,
+        parentId || undefined,
+      );
+      if (!nextTargetToc) {
+        throw new TutorialError("invalid-input", "目标分组不存在");
+      }
+      const now = new Date().toISOString();
+      await this.enqueue(`lib:${target.id}`, async () => {
+        const latest = (await this.readLibraryRaw(target.id)) ?? target;
+        const latestBase =
+          oldLibraryId === target.id
+            ? removeDocFromToc(latest.toc, slug)
+            : latest.toc;
+        const finalToc = appendDocToToc(
+          latestBase,
+          slug,
+          parentId || undefined,
+        );
+        if (!finalToc) {
+          throw new TutorialError("invalid-input", "目标分组不存在");
+        }
+        await this.writeLibraryRaw({
+          ...latest,
+          toc: finalToc,
+          updatedAt: now,
+        });
+      });
+      if (oldLibraryId && oldLibraryId !== target.id) {
+        await this.removeDocFromLibraryTocRaw(oldLibraryId, slug);
+      }
+      const nextTutorial: Tutorial = {
+        ...tutorial,
+        library: target.id,
+        updated: now,
+      };
+      const rawOld = await this.readRawFromPath(loc.file);
+      await this.archiveVersion(slug, rawOld);
+      await this.atomicWritePath(loc.file, serializeTutorial(nextTutorial));
+      this.invalidateLocations();
+      this.revision++;
+      return nextTutorial;
+    });
+  }
+
+  // ------------------------------------------------------------ 管理员封禁 / 下架
+
+  private bansFile(): string {
+    return resolve(this.dir, ".bans.json");
+  }
+
+  private async readBansRaw(): Promise<Record<string, BanRecord>> {
+    try {
+      const raw = await fs.readFile(this.bansFile(), "utf8");
+      const data = JSON.parse(raw) as Record<string, unknown>;
+      if (!data || typeof data !== "object" || Array.isArray(data)) return {};
+      const result: Record<string, BanRecord> = {};
+      for (const [userId, value] of Object.entries(data)) {
+        if (!value || typeof value !== "object" || Array.isArray(value)) {
+          continue;
+        }
+        const record = value as Record<string, unknown>;
+        const id = String(record.userId ?? userId).trim();
+        if (!id) continue;
+        result[id] = {
+          userId: id,
+          displayName: String(record.displayName ?? id),
+          reason: String(record.reason ?? ""),
+          bannedBy: String(record.bannedBy ?? ""),
+          bannedAt: String(record.bannedAt ?? ""),
+        };
+      }
+      return result;
+    } catch {
+      return {};
+    }
+  }
+
+  private async writeBansRaw(
+    bans: Record<string, BanRecord>,
+  ): Promise<void> {
+    await fs.mkdir(this.dir, { recursive: true });
+    await this.atomicWritePath(this.bansFile(), JSON.stringify(bans, null, 2));
+  }
+
+  async listBans(): Promise<BanRecord[]> {
+    const bans = await this.readBansRaw();
+    return Object.values(bans).sort(
+      (a, b) => (Date.parse(b.bannedAt) || 0) - (Date.parse(a.bannedAt) || 0),
+    );
+  }
+
+  async getBan(userIdInput: string): Promise<BanRecord | null> {
+    const userId = String(userIdInput ?? "").trim();
+    if (!userId) return null;
+    const bans = await this.readBansRaw();
+    return bans[userId] ?? null;
+  }
+
+  async banUser(
+    adminIdInput: string,
+    targetUserIdInput: string,
+    reasonInput: unknown,
+    displayName?: string,
+  ): Promise<BanRecord> {
+    const adminId = requireAuthor(adminIdInput);
+    const targetUserId = String(targetUserIdInput ?? "").trim();
+    if (!targetUserId) {
+      throw new TutorialError("invalid-input", "缺少要封禁的用户 ID");
+    }
+    const reason =
+      typeof reasonInput === "string"
+        ? reasonInput.trim().slice(0, MAX_MODERATION_REASON_LENGTH)
+        : "";
+    if (!reason) {
+      throw new TutorialError("invalid-input", "请填写封禁原因");
+    }
+    const bans = await this.readBansRaw();
+    const existingName = bans[targetUserId]?.displayName;
+    let resolvedName = String(displayName ?? "").trim() || existingName || "";
+    if (!resolvedName) {
+      const profile = await this.getProfileByUser(targetUserId).catch(() => null);
+      if (profile?.authorName) resolvedName = profile.authorName;
+    }
+    const record: BanRecord = {
+      userId: targetUserId,
+      displayName: resolvedName || targetUserId,
+      reason,
+      bannedBy: adminId,
+      bannedAt: new Date().toISOString(),
+    };
+    bans[targetUserId] = record;
+    await this.writeBansRaw(bans);
+    this.revision++;
+    return record;
+  }
+
+  async unbanUser(targetUserIdInput: string): Promise<boolean> {
+    const userId = String(targetUserIdInput ?? "").trim();
+    if (!userId) return false;
+    const bans = await this.readBansRaw();
+    if (!bans[userId]) return false;
+    delete bans[userId];
+    await this.writeBansRaw(bans);
+    this.revision++;
+    return true;
+  }
+
+  /** 管理员下架：按作者自行下架处理，同时记录原因等待作者确认 */
+  async unpublishByAdmin(
+    slugInput: string,
+    adminIdInput: string,
+    reasonInput: unknown,
+  ): Promise<Tutorial> {
+    const slug = assertSlug(slugInput);
+    const adminId = requireAuthor(adminIdInput);
+    const reason =
+      typeof reasonInput === "string"
+        ? reasonInput.trim().slice(0, MAX_MODERATION_REASON_LENGTH)
+        : "";
+    if (!reason) {
+      throw new TutorialError("invalid-input", "请填写下架原因");
+    }
+    await this.ensureReady();
+    return this.enqueue(slug, async () => {
+      await this.ensureReady();
+      let loc = await this.locate(slug);
+      if (!loc) throw new TutorialError("not-found", "教程不存在");
+      let tutorial = await this.readLocation(loc);
+      if (!tutorial) throw new TutorialError("not-found", "教程不存在");
+      if (loc.legacy) {
+        const migrated = await this.migrateLegacyLocation(loc, tutorial).catch(
+          () => null,
+        );
+        if (migrated) {
+          loc = migrated;
+          this.invalidateLocations();
+        }
+      }
+      const now = new Date().toISOString();
+      const next: Tutorial = {
+        ...tutorial,
+        published: false,
+        takedown: {
+          reason,
+          by: adminId,
+          at: now,
+          acknowledgedAt: "",
+        },
+        updated: now,
+      };
+      await this.archiveVersion(slug, await this.readRawFromPath(loc.file));
+      await this.atomicWritePath(loc.file, serializeTutorial(next));
+      this.invalidateLocations();
+      this.revision++;
+      return next;
+    });
+  }
+
+  /** 作者确认已知晓下架原因后，才允许重新发布 */
+  async acknowledgeTakedown(
+    slugInput: string,
+    authorInput: string,
+  ): Promise<Tutorial> {
+    const slug = assertSlug(slugInput);
+    const owner = requireAuthor(authorInput);
+    await this.ensureReady();
+    return this.enqueue(slug, async () => {
+      await this.ensureReady();
+      const loc = await this.locate(slug);
+      if (!loc) throw new TutorialError("not-found", "教程不存在");
+      const tutorial = await this.readLocation(loc);
+      if (!tutorial) throw new TutorialError("not-found", "教程不存在");
+      if (tutorial.author !== owner) {
+        throw new TutorialError("forbidden", "无权操作他人的教程");
+      }
+      if (!tutorial.takedown) {
+        throw new TutorialError("invalid-input", "这篇文章没有管理员下架通知");
+      }
+      if (tutorial.takedown.acknowledgedAt) return tutorial;
+      const next: Tutorial = {
+        ...tutorial,
+        takedown: {
+          ...tutorial.takedown,
+          acknowledgedAt: new Date().toISOString(),
+        },
+      };
+      await this.atomicWritePath(loc.file, serializeTutorial(next));
+      this.invalidateLocations();
+      this.revision++;
+      return next;
+    });
   }
 
   private async readAuthorProfile(
@@ -1034,6 +1928,10 @@ export class TutorialStorage {
     );
     // 文件名/目录名是权威 id，避免 frontmatter 写着不同的 slug 导致链接打不开
     tutorial.slug = loc.slug;
+    // 未确认的管理员下架通知存在时，绝不允许公开显示
+    if (tutorial.takedown && !tutorial.takedown.acknowledgedAt) {
+      tutorial.published = false;
+    }
     // 历史遗留的空白“已发布”文章按草稿处理，避免出现在公开页
     tutorial.published = tutorial.published && isPublishable(tutorial);
     return tutorial;
@@ -1282,6 +2180,31 @@ export class TutorialStorage {
     const authorDir = await this.resolveAuthorDirRaw(author, authorName);
     const existing = await this.getLocations(true);
 
+    const requestedLibrary =
+      typeof input.library === "string" ? input.library.trim() : "";
+    let library: KnowledgeBase;
+    if (requestedLibrary) {
+      if (!isValidLibraryId(requestedLibrary)) {
+        throw new TutorialError("invalid-input", "无效的知识库标识");
+      }
+      const found = await this.readLibraryRaw(requestedLibrary);
+      if (!found) throw new TutorialError("not-found", "知识库不存在");
+      if (found.owner !== author) {
+        throw new TutorialError("forbidden", "无权在他人的知识库中创建文档");
+      }
+      library = found;
+    } else {
+      library = await this.ensureDefaultLibrary(author, authorName);
+    }
+    const parentId =
+      typeof input.parentId === "string" ? input.parentId.trim() : "";
+    if (
+      parentId &&
+      appendDocToToc(library.toc, "probe-doc", parentId) === null
+    ) {
+      throw new TutorialError("invalid-input", "目标分组不存在");
+    }
+
     for (let attempt = 0; attempt < 30; attempt++) {
       const slug = generateArticleId();
       if (existing.has(slug)) continue;
@@ -1303,6 +2226,8 @@ export class TutorialStorage {
         published: false,
         origin: "original",
         source: "",
+        library: library.id,
+        takedown: null,
         created: now,
         updated: now,
         body: typeof input.body === "string" ? input.body : "",
@@ -1317,6 +2242,17 @@ export class TutorialStorage {
         );
       }
       await this.atomicWritePath(join(articleDir, "index.md"), serialized);
+      const updatedLibrary = await this.addDocToLibraryTocRaw(
+        library.id,
+        slug,
+        parentId || undefined,
+      );
+      if (!updatedLibrary) {
+        await fs
+          .rm(articleDir, { recursive: true, force: true })
+          .catch(() => undefined);
+        throw new TutorialError("invalid-input", "目标分组不存在");
+      }
       this.invalidateLocations();
       this.revision++;
       return tutorial;
@@ -1348,6 +2284,13 @@ export class TutorialStorage {
       if (existing && existing.author !== author) {
         throw new TutorialError("forbidden", "无权修改他人的教程");
       }
+      const ban = await this.getBan(author);
+      if (ban && existing?.published) {
+        throw new TutorialError(
+          "banned",
+          `账号已被封禁，已发布文章已锁定编辑，请先下架后再编辑草稿：${ban.reason || "未填写原因"}`,
+        );
+      }
       if (loc?.legacy && existing) {
         const migrated = await this.migrateLegacyLocation(loc, existing).catch(
           () => null,
@@ -1375,6 +2318,9 @@ export class TutorialStorage {
           ? existing.authorName
           : providedName || existing?.authorName || author;
       const created = existing?.created ?? now;
+      const newLibrary = existing
+        ? null
+        : await this.ensureDefaultLibrary(author, authorName);
 
       if (
         existing &&
@@ -1395,6 +2341,8 @@ export class TutorialStorage {
         published: existing?.published ?? false,
         origin: existing?.origin ?? "original",
         source: existing?.source ?? "",
+        library: existing?.library ?? newLibrary?.id ?? "",
+        takedown: existing?.takedown ?? null,
         created,
         updated: now,
         body,
@@ -1435,6 +2383,11 @@ export class TutorialStorage {
 
       if (existing) await this.archiveVersion(slug, rawOld);
       await this.atomicWritePath(loc.file, serialized);
+      if (newLibrary) {
+        await this.addDocToLibraryTocRaw(newLibrary.id, slug).catch(
+          () => null,
+        );
+      }
       this.invalidateLocations();
       this.revision++;
       return { tutorial: next, created: !existing };
@@ -1476,8 +2429,21 @@ export class TutorialStorage {
       let source = existing.source;
 
       if (target) {
+        const ban = await this.getBan(owner);
+        if (ban) {
+          throw new TutorialError(
+            "banned",
+            `账号已被封禁，无法发布文章：${ban.reason || "未填写原因"}`,
+          );
+        }
         const baseReason = basePublishBlockReason(existing);
         if (baseReason) throw new TutorialError("invalid-input", baseReason);
+        if (existing.takedown && !existing.takedown.acknowledgedAt) {
+          throw new TutorialError(
+            "invalid-input",
+            `文章已被管理员下架：${existing.takedown.reason || "未填写原因"}。请先在编辑器确认下架原因后再重新发布`,
+          );
+        }
       }
 
       if (target && options.requireDeclaration) {
@@ -1827,6 +2793,13 @@ export class TutorialStorage {
         });
         throw error;
       }
+      await this.removeDocFromLibraryTocRaw(tutorial.library, slug).catch(
+        (error) => {
+          logger.warn(
+            `[教程] 从知识库目录移除 ${slug} 失败：${(error as Error).message}`,
+          );
+        },
+      );
       this.invalidateLocations();
       this.revision++;
       return { tutorial, deletedAt, expiresAt };
@@ -1941,7 +2914,29 @@ export class TutorialStorage {
       if (!restored) {
         throw new TutorialError("not-found", "恢复失败，文件可能已损坏");
       }
-      return restored;
+      let library = restored.library
+        ? await this.readLibraryRaw(restored.library)
+        : null;
+      let finalTutorial = restored;
+      if (!library || (library.owner && library.owner !== restored.author)) {
+        library = await this.ensureDefaultLibrary(
+          restored.author,
+          restored.authorName,
+        );
+        finalTutorial = { ...restored, library: library.id };
+        const restoreLoc = await this.locate(slug);
+        if (restoreLoc) {
+          await this.atomicWritePath(
+            restoreLoc.file,
+            serializeTutorial(finalTutorial),
+          );
+        }
+      }
+      if (!tocHasDoc(library.toc, slug)) {
+        await this.addDocToLibraryTocRaw(library.id, slug);
+      }
+      this.revision++;
+      return finalTutorial;
     });
   }
 

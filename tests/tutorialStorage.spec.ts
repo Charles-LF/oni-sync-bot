@@ -78,6 +78,8 @@ describe("tutorial/storage frontmatter", () => {
       published: true,
       origin: "original" as const,
       source: "",
+      library: "",
+      takedown: null,
       created: "2026-01-01T00:00:00.000Z",
       updated: "2026-01-02T03:04:05.000Z",
       body: "# 标题\n\n正文第一行\n---\n还在正文里\n",
@@ -97,6 +99,8 @@ describe("tutorial/storage frontmatter", () => {
       published: true,
       origin: "reprint" as const,
       source: "https://example.com/posts/123",
+      library: "",
+      takedown: null,
       created: "2026-01-01T00:00:00.000Z",
       updated: "2026-01-02T03:04:05.000Z",
       body: "正文",
@@ -814,5 +818,367 @@ describe("tutorial/storage 列表", () => {
     assert.deepEqual(byU1.map((item) => item.slug).sort(), ["draft", "old"]);
     assert.equal(await storage.getPublishedBySlug("draft"), null);
     assert.equal((await storage.getPublishedBySlug("old"))?.title, "旧");
+  });
+});
+
+describe("tutorial/storage 知识库与目录树", () => {
+  it("默认知识库自动创建，旧文章自动归入；支持自定义知识库与嵌套目录", async () => {
+    const { storage } = await newStorage();
+    const first = await storage.save({
+      slug: "doc-a",
+      author: "u1",
+      authorName: "Dave",
+      title: "文档 A",
+      body: "A",
+    });
+    const libs = await storage.listLibrariesByOwner("u1");
+    assert.equal(libs.length, 1);
+    assert.equal(libs[0].isDefault, true);
+    assert.equal(libs[0].name, "Dave的知识库");
+    assert.equal(first.tutorial.library, libs[0].id);
+    assert.equal(libs[0].toc.length, 1);
+    assert.equal(libs[0].toc[0].type, "doc");
+
+    const custom = await storage.createLibrary("u1", "Dave", {
+      name: "  电力系统  ",
+      description: "电力相关教程",
+    });
+    assert.equal(custom.name, "电力系统");
+    assert.equal(custom.owner, "u1");
+    assert.equal(custom.isDefault, false);
+
+    const a = await storage.create({
+      author: "u1",
+      authorName: "Dave",
+      title: "基础电力",
+      body: "A",
+      library: custom.id,
+    });
+    const b = await storage.create({
+      author: "u1",
+      authorName: "Dave",
+      title: "进阶电力",
+      body: "B",
+      library: custom.id,
+    });
+    assert.equal(a.library, custom.id);
+    let lib = await storage.getLibrary(custom.id);
+    assert.ok(lib);
+    assert.equal(lib!.toc.length, 2);
+    const [nodeA, nodeB] = lib!.toc as any[];
+    await storage.saveLibraryToc(custom.id, "u1", [
+      {
+        id: "group-1",
+        type: "group",
+        title: "基础篇",
+        children: [{ id: nodeA.id, type: "doc", slug: a.slug }],
+      },
+      {
+        id: "group-2",
+        type: "group",
+        title: "进阶篇",
+        children: [{ id: "doc-b", type: "doc", slug: b.slug }],
+      },
+    ]);
+    lib = await storage.getLibrary(custom.id);
+    assert.equal((lib!.toc[0] as any).children[0].slug, a.slug);
+    assert.equal((lib!.toc[1] as any).children[0].slug, b.slug);
+
+    // 超过 4 层被拒绝
+    await assert.rejects(
+      () =>
+        storage.saveLibraryToc(custom.id, "u1", [
+          {
+            id: "g1",
+            type: "group",
+            title: "1",
+            children: [
+              {
+                id: "g2",
+                type: "group",
+                title: "2",
+                children: [
+                  {
+                    id: "g3",
+                    type: "group",
+                    title: "3",
+                    children: [
+                      {
+                        id: "g4",
+                        type: "group",
+                        title: "4",
+                        children: [{ id: nodeA.id, type: "doc", slug: a.slug }],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ]),
+      (error: any) =>
+        error instanceof TutorialError && error.message.includes("最多支持 4 层"),
+    );
+
+    // 目录遗漏文档被拒绝
+    await assert.rejects(
+      () =>
+        storage.saveLibraryToc(custom.id, "u1", [
+          { id: "g1", type: "group", title: "只有 A", children: [{ id: "doc-a", type: "doc", slug: a.slug }] },
+        ]),
+      (error: any) => error instanceof TutorialError && error.message.includes("全部文档"),
+    );
+
+    // 移动文档到默认知识库
+    const moved = await storage.moveTutorialToLibrary(
+      b.slug,
+      "u1",
+      libs[0].id,
+    );
+    assert.equal(moved.library, libs[0].id);
+    const customAfterMove = await storage.getLibrary(custom.id);
+    assert.equal(
+      JSON.stringify(customAfterMove!.toc).includes(b.slug),
+      false,
+    );
+    const defaultAfterMove = await storage.getLibrary(libs[0].id);
+    assert.ok(JSON.stringify(defaultAfterMove!.toc).includes(b.slug));
+
+    // 删除自定义知识库时文档移动到默认知识库
+    const removed = await storage.deleteLibrary(custom.id, "u1");
+    assert.equal(removed.movedDocs, 1);
+    assert.equal(await storage.getLibrary(custom.id), null);
+    const aAfter = await storage.readBySlug(a.slug);
+    assert.equal(aAfter?.library, libs[0].id);
+  });
+
+  it("用户只能管理自己的知识库，默认知识库不可删除", async () => {
+    const { storage } = await newStorage();
+    const own = await storage.ensureDefaultLibrary("u1", "Dave");
+    assert.equal(await storage.getLibrary("not"), null);
+    await assert.rejects(
+      () => storage.updateLibrary(own.id, "u2", { name: "篡改" }),
+      (error: any) => error instanceof TutorialError && error.code === "forbidden",
+    );
+    await assert.rejects(
+      () => storage.deleteLibrary(own.id, "u1"),
+      (error: any) => error instanceof TutorialError && error.message.includes("默认知识库"),
+    );
+    await assert.rejects(
+      () =>
+        storage.create({
+          author: "u2",
+          authorName: "Other",
+          title: "越权",
+          body: "x",
+          library: own.id,
+        }),
+      (error: any) => error instanceof TutorialError && error.code === "forbidden",
+    );
+    const created = await storage.createLibrary("u1", "Dave", { name: "第二库" });
+    const updated = await storage.updateLibrary(created.id, "u1", {
+      name: "改名后",
+      description: "新简介",
+    });
+    assert.equal(updated.name, "改名后");
+    assert.equal(updated.description, "新简介");
+  });
+
+  it("旧版没有 library 字段的文章在扫描时自动归入默认知识库", async () => {
+    const { dir, storage } = await newStorage();
+    const raw = [
+      "---",
+      'title: "旧文章"',
+      'author: "u1"',
+      'authorName: "Dave"',
+      'tags: []',
+      "published: true",
+      'created: "2026-01-01T00:00:00.000Z"',
+      'updated: "2026-01-01T00:00:00.000Z"',
+      'slug: "legacy-lib"',
+      "---",
+      "",
+      "正文",
+    ].join("\n");
+    await fs.mkdir(join(dir, "Dave", "legacy-lib"), { recursive: true });
+    await fs.writeFile(join(dir, "Dave", "legacy-lib", "index.md"), raw);
+    await fs.writeFile(
+      join(dir, "Dave", ".author.json"),
+      JSON.stringify({ userId: "u1", authorName: "Dave" }),
+    );
+    const tutorial = await storage.readBySlug("legacy-lib");
+    assert.ok(tutorial?.library);
+    const lib = await storage.getLibrary(tutorial!.library);
+    assert.equal(lib?.owner, "u1");
+    assert.ok(JSON.stringify(lib!.toc).includes("legacy-lib"));
+    const saved = await fs.readFile(join(dir, "Dave", "legacy-lib", "index.md"), "utf8");
+    assert.ok(saved.includes(`library: "${tutorial!.library}"`));
+  });
+});
+
+describe("tutorial/storage 管理员下架与封禁", () => {
+  it("管理员下架记录原因，作者确认前不能重新发布，确认后可发布", async () => {
+    const { storage } = await newStorage();
+    const doc = await storage.create({
+      author: "u1",
+      authorName: "Dave",
+      title: "待下架",
+      body: "内容",
+    });
+    await storage.setPublished(doc.slug, "u1", true, {
+      origin: "original",
+      agreement: true,
+      requireDeclaration: true,
+    });
+    await assert.rejects(
+      () => storage.unpublishByAdmin(doc.slug, "admin-1", "  "),
+      (error: any) => error instanceof TutorialError && error.message.includes("下架原因"),
+    );
+    const removed = await storage.unpublishByAdmin(
+      doc.slug,
+      "admin-1",
+      "包含错误信息",
+    );
+    assert.equal(removed.published, false);
+    assert.equal(removed.takedown?.reason, "包含错误信息");
+    assert.equal(removed.takedown?.by, "admin-1");
+    assert.equal(removed.takedown?.acknowledgedAt, "");
+    assert.equal(await storage.getPublishedBySlug(doc.slug), null);
+    const stored = await storage.readBySlug(doc.slug);
+    assert.equal(stored?.takedown?.reason, "包含错误信息");
+
+    await assert.rejects(
+      () =>
+        storage.setPublished(doc.slug, "u1", true, {
+          origin: "original",
+          agreement: true,
+          requireDeclaration: true,
+        }),
+      (error: any) =>
+        error instanceof TutorialError && error.message.includes("确认下架原因"),
+    );
+    // 作者可以编辑草稿，但下架通知保留
+    const edited = await storage.save({
+      slug: doc.slug,
+      author: "u1",
+      title: "修改后的标题",
+      body: "修改后的内容",
+    });
+    assert.equal(edited.tutorial.takedown?.reason, "包含错误信息");
+
+    await assert.rejects(
+      () => storage.acknowledgeTakedown(doc.slug, "u2"),
+      (error: any) => error instanceof TutorialError && error.code === "forbidden",
+    );
+    const acked = await storage.acknowledgeTakedown(doc.slug, "u1");
+    assert.ok(acked.takedown?.acknowledgedAt);
+    const republished = await storage.setPublished(doc.slug, "u1", true, {
+      origin: "original",
+      agreement: true,
+      requireDeclaration: true,
+    });
+    assert.equal(republished.published, true);
+  });
+
+  it("封禁用户可创建、编辑草稿和下架已发布文章，但不能发布或编辑已发布文章", async () => {
+    const { storage } = await newStorage();
+    const published = await storage.create({
+      author: "u1",
+      authorName: "Dave",
+      title: "已发布",
+      body: "内容",
+    });
+    await storage.setPublished(published.slug, "u1", true, {
+      origin: "original",
+      agreement: true,
+      requireDeclaration: true,
+    });
+    const draft = await storage.create({
+      author: "u1",
+      authorName: "Dave",
+      title: "草稿",
+      body: "草稿内容",
+    });
+
+    await assert.rejects(
+      () => storage.banUser("admin-1", "u1", "", "Dave"),
+      (error: any) => error instanceof TutorialError && error.message.includes("封禁原因"),
+    );
+    const ban = await storage.banUser("admin-1", "u1", "刷屏", "Dave");
+    assert.equal(ban.reason, "刷屏");
+    assert.equal((await storage.getBan("u1"))?.bannedBy, "admin-1");
+    assert.equal((await storage.listBans()).length, 1);
+
+    // 草稿仍可编辑和创建
+    const editedDraft = await storage.save({
+      slug: draft.slug,
+      author: "u1",
+      title: "草稿 2",
+      body: "继续编辑",
+    });
+    assert.equal(editedDraft.tutorial.title, "草稿 2");
+    const created = await storage.create({
+      author: "u1",
+      authorName: "Dave",
+      title: "新草稿",
+    });
+    assert.equal(created.published, false);
+
+    // 已发布文章锁定编辑
+    await assert.rejects(
+      () =>
+        storage.save({
+          slug: published.slug,
+          author: "u1",
+          title: "篡改已发布",
+          body: "篡改",
+        }),
+      (error: any) => error instanceof TutorialError && error.code === "banned",
+    );
+
+    // 不能发布
+    await assert.rejects(
+      () =>
+        storage.setPublished(draft.slug, "u1", true, {
+          origin: "original",
+          agreement: true,
+          requireDeclaration: true,
+        }),
+      (error: any) =>
+        error instanceof TutorialError &&
+        error.code === "banned" &&
+        error.message.includes("刷屏"),
+    );
+
+    // 可先下架已发布文章，再编辑草稿
+    const unpublished = await storage.setPublished(published.slug, "u1", false);
+    assert.equal(unpublished.published, false);
+    const editedUnpublished = await storage.save({
+      slug: published.slug,
+      author: "u1",
+      title: "下架后编辑",
+      body: "修改",
+    });
+    assert.equal(editedUnpublished.tutorial.title, "下架后编辑");
+    await assert.rejects(
+      () =>
+        storage.setPublished(published.slug, "u1", true, {
+          origin: "original",
+          agreement: true,
+          requireDeclaration: true,
+        }),
+      (error: any) => error instanceof TutorialError && error.code === "banned",
+    );
+
+    // 解封后可编辑已发布文章（重新发布需按正常流程）
+    assert.equal(await storage.unbanUser("u1"), true);
+    assert.equal(await storage.getBan("u1"), null);
+    const republished = await storage.setPublished(published.slug, "u1", true, {
+      origin: "original",
+      agreement: true,
+      requireDeclaration: true,
+    });
+    assert.equal(republished.published, true);
+    assert.equal(await storage.unbanUser("u1"), false);
   });
 });
