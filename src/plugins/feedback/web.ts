@@ -993,7 +993,7 @@ function renderCommentRoleBadge(
     if (uid) {
       return `<span class="role-badge wiki">wiki组</span>`;
     }
-    return `<span class="role-badge wiki">管理组</span>`;
+    return `<span class="role-badge admin">管理员</span>`;
   }
   return `<span class="role-badge user">提交者</span>`;
 }

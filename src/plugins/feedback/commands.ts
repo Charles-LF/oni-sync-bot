@@ -220,6 +220,7 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
           feedbackId,
           reply,
           resolveDisplayName(session),
+          { userId: String(session?.userId ?? "") },
         );
         return result.ok ? `✅ ${result.message}` : `⚠️ ${result.message}`;
       });
