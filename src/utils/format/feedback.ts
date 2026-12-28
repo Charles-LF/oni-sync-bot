@@ -192,7 +192,7 @@ export interface FeedbackAcceptedInput {
   platform?: string;
   /** 本群是否允许机器人主动发消息；false 时提示「可能收不到回复」 */
   allowProactive?: boolean;
-  /** 反馈页地址（控制台 /feedbacks），QQ 下作为跳转按钮 */
+  /** 反馈页地址（独立网页 /feedback），QQ 下作为跳转按钮 */
   feedbackUrl?: string;
   createdAt?: number;
 }
@@ -235,7 +235,7 @@ export function formatFeedbackAccepted(input: FeedbackAcceptedInput): string {
         ]
       : [
           "",
-          "> 管理员回复后会推送到本群；也可以点下方「查看进度」按钮随时查看。",
+          "> 管理员回复后会推送到本群；也可以点下方「查看进度」或「网页查看」按钮随时查看。",
         ]),
   ].join("\n");
 }

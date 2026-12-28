@@ -413,6 +413,12 @@ export class DatabaseService {
     return this.feedbackRepo.listOpenFeedbacks(...args);
   }
 
+  listOpenFeedbacksPage(
+    ...args: Parameters<FeedbackRepository["listOpenFeedbacksPage"]>
+  ) {
+    return this.feedbackRepo.listOpenFeedbacksPage(...args);
+  }
+
   feedbackDigest(...args: Parameters<FeedbackRepository["feedbackDigest"]>) {
     return this.feedbackRepo.feedbackDigest(...args);
   }

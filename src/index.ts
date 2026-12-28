@@ -6,6 +6,7 @@ import { WikiService } from "./services/wiki";
 import { SyncService } from "./services/sync";
 import { ChatPlugin } from "./plugins/chat";
 import { TutorialPlugin } from "./plugins/tutorial";
+import type { TutorialAuth } from "./plugins/tutorial/auth";
 import { SyncPlugin } from "./plugins/sync";
 import { FeedbackPlugin } from "./plugins/feedback";
 import { ChannelAuthorityPlugin } from "./plugins/channel-authority";
@@ -24,6 +25,8 @@ declare module "koishi" {
     oniDb: DatabaseService;
     oniWiki: WikiService;
     oniSync: SyncService;
+    /** 教程 / 工单网页共用的设备码登录服务（由 TutorialPlugin 注册） */
+    oniTutorialAuth: TutorialAuth;
   }
 }
 

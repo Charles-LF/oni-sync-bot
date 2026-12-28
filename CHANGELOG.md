@@ -7,6 +7,28 @@
 
 ---
 
+## [0.35.3] — 2026-12-29
+
+### Added
+
+- **独立工单网页**：新增 `/feedback` 首页（未关闭工单卡片：提交者 / 时间 / 频道 / 内容 / 讨论，底部「回复」「关闭工单」按钮与弹窗）、`/feedback/closed` 归档、`/feedback/t/:id` 详情页；`/工单` 302 跳转 `/feedback`
+- **工单设备码登录**：`/feedback/login` 与教程共用设备码流程、`oni_tutorial_session` 登录态与 `tutorialAdminIds` 管理员列表；新增 `工单网页`（别名 `反馈网页`）命令返回网页与登录页地址；确认登录时记录群聊上下文用于 Wiki 组判定
+- **Wiki 组角色**：属于 channel-authority `defaultAuthority >= 2` 频道（Wiki 编辑群）的成员为「wiki组」（只认群成员，不按个人 Koishi 权限自动授予），与「管理员」「普通用户」标识区分；提交者本人可补充自己的工单，wiki 组 / 管理员可回复、关闭他人工单（关单理由必填）
+- **主动消息结果检测**：工单回复 / 关单前刷新查询 QQ 群 `allow_proactive_msg`，并通过直发队列等待真实发送结果；未发出时接口返回 `warning`，页面提示机器人没有权限或平台拒绝原因；队列直发支持 `enqueueDirectMessageAndWait` / `pushFeedbackReplyAwait` / `pushFeedbackClosedAwait`
+- 数据库 `listOpenFeedbacksPage`：网页首页未关闭工单分页、搜索与待回复 / 已回复筛选
+- 每日工单提醒、`反馈列表` 命令与提交反馈回执新增「🌐 网页处理 / 网页查看」链接按钮与网址提示，可直接打开 `/feedback` 处理
+- 工单网页昵称超过 15 个字符时只显示前 15 位 + 省略号（悬停 title 保留完整昵称）
+
+### Changed
+
+- 反馈工单网页从 Koishi 控制台移出：删除 `client/feedback/` 页面与控制台 `feedback/*` RPC 监听，`feedbackPageUrl()` 改为指向 `/feedback`
+- 工单回复 / 关单命令改用 `replyAndNotify` / `closeAndNotify` 统一封装，命令与网页共用主动消息检测逻辑
+- 工单卡片（首页与已关闭列表）讨论区改为默认折叠的 `<details>`，详情页保持展开；工单页脚移除「授权协议」链接
+- 工单弹窗成功提示不再 550ms 自动刷新，保留结果提示并由用户点击「关闭 / 刷新页面」再刷新；toast 展示时间延长到 5 秒
+- 修复 `oniTutorialAuth` 未注册的 cordis 警告：改用 `ctx.get()/ctx.set()` 共享登录服务，不再直接访问未声明属性
+
+---
+
 ## [0.35.2] — 2026-12-28
 
 ### Added

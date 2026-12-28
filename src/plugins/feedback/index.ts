@@ -1,14 +1,20 @@
 import { Context, Session } from "koishi";
 import type { Config } from "../../config";
 import type { FeedbackRow } from "../../services/database";
+import type {
+  DirectMessageDispatchResult,
+  DirectMessageStatus,
+} from "../../services/sync";
 import { getErrorMessage, logger } from "../../utils/tools";
 import { TtlCache } from "../../utils/cache";
+import { MessageRenderer } from "../chat/renderer";
 import { registerCommands } from "./commands";
 import {
   pushDailyReport,
   reportWatchedChanges,
 } from "./notify";
-import { formatFeedbackReply } from "../../utils/format";
+import { registerFeedbackRoutes } from "./web";
+import { formatFeedbackReply, normalizeChannelId } from "../../utils/format";
 
 /**
  * 反馈工单插件：接命令 → 调库 → 走 `ctx.oniSync.enqueueDirectMessage`
@@ -22,14 +28,48 @@ export class FeedbackPlugin {
 
   /** 群机器人主动消息开关缓存：5 分钟内复用，避免每条反馈都打一次 QQ OpenAPI */
   private readonly botStateCache = new TtlCache<boolean>(5 * 60_000);
+  /** 命令回执用（工单网页链接等） */
+  readonly renderer: MessageRenderer;
 
   constructor(
     private readonly ctx: Context,
     readonly config: Config,
   ) {
+    this.renderer = new MessageRenderer(ctx, config.domain);
     registerCommands(this, ctx);
     this.registerDailyReport(ctx);
     this.setupWatchedReporting(ctx);
+    this.registerWebRoutes(ctx);
+  }
+
+  /** 独立工单网页（不放在 Koishi 控制台里，与教程一样挂 ctx.server） */
+  private registerWebRoutes(ctx: Context): void {
+    const anyCtx = ctx as any;
+    if (typeof anyCtx.inject !== "function") return;
+    anyCtx.inject(["server"], (inner: Context) => {
+      const readService = (target: any, name: string) =>
+        target && typeof target.get === "function"
+          ? target.get(name)
+          : undefined;
+      const auth =
+        readService(inner, "oniTutorialAuth") ??
+        readService(ctx, "oniTutorialAuth");
+      if (!auth) {
+        logger.warn("[反馈] 未找到共享登录服务，工单网页路由未注册");
+        return;
+      }
+      registerFeedbackRoutes(inner, this.config, {
+        auth,
+        db: ctx.oniDb as any,
+        sync: ctx.oniSync as any,
+        host: this,
+        ctx,
+        database:
+          readService(inner, "database") ?? readService(ctx, "database"),
+        bots: readService(inner, "bots") ?? readService(ctx, "bots"),
+        config: this.config,
+      });
+    });
   }
 
   /**
@@ -92,10 +132,21 @@ export class FeedbackPlugin {
   async proactiveState(
     session?: Session,
   ): Promise<{ allowed: boolean; known: boolean }> {
-    if (!session || session.platform !== "qq") {
+    if (!session) return { allowed: true, known: false };
+    const groupId = String(session.guildId || session.channelId || "").trim();
+    return this.proactiveStateForChannel(groupId, session.platform);
+  }
+
+  /** 按频道查主动消息权限（网页回复 / 关单前检查机器人是否真的能发出去） */
+  async proactiveStateForChannel(
+    channelIdInput: string,
+    platform = "qq",
+    options: { refresh?: boolean } = {},
+  ): Promise<{ allowed: boolean; known: boolean }> {
+    if ((platform || "").toLowerCase() !== "qq") {
       return { allowed: true, known: false };
     }
-    const groupId = String(session.guildId || session.channelId || "").trim();
+    const groupId = normalizeChannelId(String(channelIdInput || "").trim());
     if (!groupId) return { allowed: true, known: false };
 
     const bots = this.ctx?.bots ? [...this.ctx.bots] : [];
@@ -106,6 +157,7 @@ export class FeedbackPlugin {
     }
 
     try {
+      if (options.refresh) this.botStateCache.delete(groupId);
       const allowed = await this.botStateCache.get(groupId, async () => {
         const state = await internal.getGuildBotState(groupId);
         return Boolean(state?.allow_proactive_msg);
@@ -163,45 +215,205 @@ export class FeedbackPlugin {
   /** 管理员群：`feedbackNotifyGroupIds` 优先，留空沿用 `notifyGroupIds` */
 
   /**
+   * 把通知结果翻译成适合网页展示的失败原因。
+   * 平台报错里常见 403 / 主动消息权限不足，统一提示「机器人没有权限」。
+   */
+  private describePushFailure(
+    status: DirectMessageStatus,
+    error?: string,
+  ): string {
+    const detail = String(error ?? "").trim();
+    if (status === "timeout") {
+      return "等待机器人发送通知超时，消息可能仍在队列中；请稍后确认群内是否收到。";
+    }
+    if (status === "unavailable") {
+      return `通知未发出：${detail || "未配置推送 bot 或本月主动消息额度已用尽"}`;
+    }
+    if (
+      /403|401|无权|权限|proactive|主动消息|forbidden|unauthorized|鉴权/i.test(
+        detail,
+      )
+    ) {
+      return `机器人没有权限发送主动消息：${detail || "平台拒绝发送"}`;
+    }
+    return `通知发送失败：${detail || "机器人没有主动消息权限或平台拒绝发送"}`;
+  }
+
+  /**
+   * 真正发一条工单通知并等待结果：
+   * 1. 先查 QQ 群 `allow_proactive_msg`，明确没权限时直接返回 forbidden；
+   * 2. 调用同步服务的 *Await 方法等待队列真实发送结果；
+   * 3. 兼容测试 / 旧调用：没有 *Await 方法时退回 boolean 入队。
+   */
+  private async deliverFeedbackPush(
+    ctx: Context,
+    kind: "reply" | "closed",
+    row: { channelId: string; platform?: string; [key: string]: any },
+  ): Promise<{
+    notified: boolean;
+    status: DirectMessageStatus;
+    warning?: string;
+  }> {
+    const platform = String(
+      row.platform || this.config.notifyBotPlatform || "qq",
+    ).toLowerCase();
+    const proactive = await this.proactiveStateForChannel(
+      row.channelId,
+      platform,
+      { refresh: true },
+    );
+    if (proactive.known && !proactive.allowed) {
+      return {
+        notified: false,
+        status: "forbidden",
+        warning:
+          "机器人没有权限在该群发送主动消息（allow_proactive_msg=false）。请群主或管理员在 QQ 群设置 → 机器人 → 允许主动消息 中开启后重试。",
+      };
+    }
+
+    const sync: any = ctx.oniSync;
+    try {
+      const awaitMethod =
+        kind === "reply"
+          ? sync?.pushFeedbackReplyAwait
+          : sync?.pushFeedbackClosedAwait;
+      if (typeof awaitMethod === "function") {
+        const dispatch = (await awaitMethod.call(
+          sync,
+          row,
+        )) as DirectMessageDispatchResult;
+        if (dispatch && dispatch.status === "sent") {
+          return { notified: true, status: "sent" };
+        }
+        const status = (dispatch?.status ?? "failed") as DirectMessageStatus;
+        return {
+          notified: false,
+          status,
+          warning: this.describePushFailure(status, dispatch?.error),
+        };
+      }
+
+      const fallback =
+        kind === "reply"
+          ? sync?.pushFeedbackReply
+          : sync?.pushFeedbackClosed;
+      const queued =
+        typeof fallback === "function" ? fallback.call(sync, row) : false;
+      if (queued) return { notified: true, status: "sent" };
+      return {
+        notified: false,
+        status: "unavailable",
+        warning: "未配置推送 bot 或本月主动消息额度已用尽，通知未发出。",
+      };
+    } catch (error) {
+      return {
+        notified: false,
+        status: "failed",
+        warning: `通知发送失败：${getErrorMessage(error)}`,
+      };
+    }
+  }
+
+  /**
    * 写回复 + 回推。
    *
-   * 命令与控制台共用这一条路径：先落库（状态置 replied，仍可继续讨论），
-   * 再入安全队列推送；推送失败不会回滚状态，但会把失败原因带回去让管理员重试。
+   * 命令与工单网页共用这一条路径：先落库（状态置 replied，仍可继续讨论），
+   * 再等待主动消息真实发送结果；推送失败不会回滚状态，但会把失败原因带回去。
    */
   async replyAndNotify(
     ctx: Context,
     id: number,
     replyContent: string,
     adminId: string,
-  ): Promise<{ ok: boolean; message: string; entry?: FeedbackRow }> {
+    options: { userId?: string } = {},
+  ): Promise<{
+    ok: boolean;
+    message: string;
+    notified?: boolean;
+    warning?: string;
+    entry?: FeedbackRow;
+  }> {
     let row: FeedbackRow;
     try {
-      row = await ctx.oniDb.replyFeedback(id, replyContent, adminId);
+      row = await ctx.oniDb.replyFeedback(
+        id,
+        replyContent,
+        adminId,
+        options.userId ?? "",
+      );
     } catch (error) {
       return { ok: false, message: getErrorMessage(error) };
     }
 
-    const queued = ctx.oniSync.pushFeedbackReply(row);
-
-    if (!queued) {
+    const push = await this.deliverFeedbackPush(ctx, "reply", row);
+    if (push.notified) {
+      logger.info(
+        `[反馈] #${row.id} 已由 ${adminId || "控制台"} 回复，通知已发送 → ${row.channelId}`,
+      );
       return {
         ok: true,
-        message:
-          `工单 #${id} 已回复，但推送未发出（未配置推送 bot 或本月主动消息额度已用尽）；` +
-          `可让管理员手动转达：\n${formatFeedbackReply({ ...row, platform: "text" })}`,
+        notified: true,
+        message: `工单 #${id} 已回复（仍未关闭，可以继续讨论），通知已发送；确认解决后用「关闭工单 ${id} [理由]」结单`,
         entry: row,
       };
     }
 
-    logger.info(
-      `[反馈] #${row.id} 已由 ${adminId || "控制台"} 回复，推送排队 → ${row.channelId}`,
+    logger.warn(
+      `[反馈] #${row.id} 已回复，但通知未发出：${push.warning ?? push.status}`,
     );
-
     return {
       ok: true,
+      notified: false,
+      warning: push.warning,
       message:
-        `工单 #${id} 已回复（仍未关闭，可以继续讨论），通知正在推送；` +
-        `确认解决后用「关闭工单 ${id} [理由]」结单`,
+        `工单 #${id} 已回复（仍未关闭，可以继续讨论），但通知未发出：${push.warning || "未知原因"}；` +
+        `可让管理员手动转达：\n${formatFeedbackReply({ ...row, platform: "text" })}`,
+      entry: row,
+    };
+  }
+
+  /** 关单 + 推进同步版本 + 等待通知结果（命令与网页共用） */
+  async closeAndNotify(
+    ctx: Context,
+    id: number,
+    closedBy: string,
+    reason: string,
+  ): Promise<{
+    ok: boolean;
+    message: string;
+    notified?: boolean;
+    warning?: string;
+    entry?: FeedbackRow;
+  }> {
+    let row: FeedbackRow;
+    try {
+      row = await ctx.oniDb.closeFeedback(id, closedBy, reason);
+    } catch (error) {
+      return { ok: false, message: getErrorMessage(error) };
+    }
+
+    // 关单 = 管理员确认源站与镜像站已同步：模块工单要推进已确认版本
+    try {
+      await ctx.oniSync.acknowledgeClosedTicket(id);
+    } catch (error) {
+      logger.warn(
+        `[反馈] 关单后推进模块/模板版本失败：${getErrorMessage(error)}`,
+      );
+    }
+
+    const push = await this.deliverFeedbackPush(ctx, "closed", row);
+    const base = `工单 #${id} 已关闭${row.closeReason ? `：${row.closeReason}` : ""}`;
+    if (push.notified) {
+      return { ok: true, notified: true, message: base, entry: row };
+    }
+    logger.warn(
+      `[反馈] #${row.id} 已关闭，但通知未发出：${push.warning ?? push.status}`,
+    );
+    return {
+      ok: true,
+      notified: false,
+      warning: push.warning,
+      message: `${base}，但通知未发出：${push.warning || "未知原因"}`,
       entry: row,
     };
   }

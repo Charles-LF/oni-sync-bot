@@ -29,10 +29,6 @@ import type {
 import type { StoredIgnoreRule } from "../../utils/ignore";
 import type {
   EditorRankRow,
-  FeedbackCommentRow,
-  FeedbackListPage,
-  FeedbackListQuery,
-  FeedbackRow,
   KeywordRankRow,
   RankQuery,
   SyncLogPage,
@@ -40,7 +36,7 @@ import type {
   SyncLogRow,
 } from "../../services/database";
 import { TtlCache } from "../../utils/cache";
-import { formatFeedbackReply, siteUrl } from "../../utils/format";
+import { siteUrl } from "../../utils/format";
 import { getErrorMessage, logger } from "../../utils/tools";
 
 /** 排行榜接口返回体：附带查询窗口，前端可直接展示「最近 N 天」 */
@@ -122,24 +118,6 @@ declare module "@koishijs/console" {
     "wiki/editor-rank"(payload?: RankQuery): Promise<EditorRankResult>;
     "get-keyword-rank"(payload?: RankQuery): Promise<KeywordRankResult>;
     "get-editor-rank"(payload?: RankQuery): Promise<EditorRankResult>;
-    /** 工单：分页列表（支持按状态筛选），别名 get-feedbacks */
-    "feedback/list"(payload?: FeedbackListQuery): Promise<FeedbackListPage>;
-    "get-feedbacks"(payload?: FeedbackListQuery): Promise<FeedbackListPage>;
-    /** 工单：管理员回复并回推群聊，别名 reply-feedback */
-    "feedback/reply"(
-      payload: FeedbackReplyPayload,
-    ): Promise<FeedbackReplyResult>;
-    "reply-feedback"(
-      payload: FeedbackReplyPayload,
-    ): Promise<FeedbackReplyResult>;
-    /** 工单讨论区 */
-    "feedback/comments"(payload: {
-      id: number;
-    }): Promise<FeedbackCommentRow[]>;
-    /** 工单关单（需要控制台管理员权限） */
-    "feedback/close"(
-      payload: FeedbackClosePayload,
-    ): Promise<FeedbackReplyResult>;
     /** 服务运维面板：查询 Koishi / Caddy 状态（需要 4 级权限） */
     "ops/status"(this: Client): Promise<OpsStatusResult>;
     /** 服务运维面板：启动 / 停止 / 重启 / 重载 Koishi、Caddy（需要 4 级权限） */
@@ -148,27 +126,6 @@ declare module "@koishijs/console" {
       payload: OpsActionPayload,
     ): Promise<OpsActionResult>;
   }
-}
-
-/** 控制台关单入参 */
-export interface FeedbackClosePayload {
-  id: number;
-  reason?: string;
-  adminId?: string;
-}
-
-/** 控制台回复工单的入参 */
-export interface FeedbackReplyPayload {
-  id: number;
-  replyContent: string;
-  /** 控制台填写的管理员标识（缺失时记为「控制台」） */
-  adminId?: string;
-}
-
-export interface FeedbackReplyResult {
-  ok: boolean;
-  message: string;
-  entry?: FeedbackRow;
 }
 
 class ConsoleSyncData extends DataService<SyncPanelStatus> {
@@ -314,24 +271,7 @@ export class ConsolePlugin {
     ctx.console.addListener("wiki/editor-rank", editorRank, { authority: 0 });
     ctx.console.addListener("get-editor-rank", editorRank, { authority: 0 });
 
-    // 工单：列表读取（0，控制台登录即可查看），写入（回复 / 关单）要求 4
-    // 注意 QQ 命令里的 feedback.reply 只要求 2，这里是更严格的控制台侧限制
-    const feedbackList = (payload?: FeedbackListQuery) =>
-      ctx.oniDb.listFeedbacks(payload ?? {});
-    const replyFeedback = (payload: FeedbackReplyPayload) =>
-      this.replyFeedback(ctx, payload);
-    ctx.console.addListener("feedback/list", feedbackList, { authority: 0 });
-    ctx.console.addListener("get-feedbacks", feedbackList, { authority: 0 });
-    ctx.console.addListener("feedback/reply", replyFeedback, { authority: 4 });
-    ctx.console.addListener("reply-feedback", replyFeedback, { authority: 4 });
-    ctx.console.addListener(
-      "feedback/comments",
-      (payload) => ctx.oniDb.listFeedbackComments(Number(payload?.id)),
-      { authority: 0 },
-    );
-    const closeFeedback = (payload: FeedbackClosePayload) =>
-      this.closeFeedback(ctx, payload);
-    ctx.console.addListener("feedback/close", closeFeedback, { authority: 4 });
+    // 工单网页已独立为 /feedback（与教程一样挂在 ctx.server，不在控制台内）
 
     // 服务运维面板：除 listener 的 authority=4 外，回调里再校验一次登录态与等级，
     // 防止没启用 auth 插件时 console/intercept 为空导致越权。
@@ -357,83 +297,6 @@ export class ConsolePlugin {
       },
       { authority: OPS_MIN_AUTHORITY },
     );
-  }
-
-  // ------------------------------------------------------------ 工单
-
-  /**
-   * 控制台回复工单：落库 → 复用 `SyncService` 的安全队列回推群聊。
-   *
-   * 推送失败不会回滚状态，但会把原文带回去，管理员可以手动转达或稍后重试。
-   */
-  private async replyFeedback(
-    ctx: Context,
-    payload: FeedbackReplyPayload,
-  ): Promise<FeedbackReplyResult> {
-    const id = Number(payload?.id);
-    const content = (payload?.replyContent ?? "").trim();
-    if (!Number.isInteger(id) || id <= 0) {
-      return { ok: false, message: "无效的工单号" };
-    }
-    if (!content) return { ok: false, message: "回复内容不能为空" };
-
-    let entry: FeedbackRow;
-    try {
-      entry = await ctx.oniDb.replyFeedback(
-        id,
-        content,
-        (payload.adminId ?? "").trim() || "Charles",
-      );
-    } catch (error) {
-      return { ok: false, message: (error as Error).message };
-    }
-
-    const queued = ctx.oniSync.pushFeedbackReply(entry);
-    return {
-      ok: true,
-      entry,
-      message: queued
-        ? `工单 #${id} 已回复（未关闭，可继续讨论），通知已排队推送至 ${entry.channelId}`
-        : `工单 #${id} 已回复，但推送未发出（未配置推送 bot 或本月主动消息额度已用尽），请手动转达：\n${formatFeedbackReply({ ...entry, platform: "text" })}`,
-    };
-  }
-
-  /** 控制台关单：落库 + 通知提交者（权限由监听器声明的 authority=4 保证） */
-  private async closeFeedback(
-    ctx: Context,
-    payload: FeedbackClosePayload,
-  ): Promise<FeedbackReplyResult> {
-    const id = Number(payload?.id);
-    if (!Number.isInteger(id) || id <= 0) {
-      return { ok: false, message: "无效的工单号" };
-    }
-
-    let entry: FeedbackRow;
-    try {
-      entry = await ctx.oniDb.closeFeedback(
-        id,
-        (payload.adminId ?? "").trim() || "Charles",
-        payload.reason ?? "",
-      );
-    } catch (error) {
-      return { ok: false, message: (error as Error).message };
-    }
-
-    // 关单 = 管理员确认源站与镜像站已同步：模块工单要推进已确认版本
-    try {
-      await ctx.oniSync.acknowledgeClosedTicket(id);
-    } catch (error) {
-      logger.warn(`[反馈] 关单后推进模块版本失败：${getErrorMessage(error)}`);
-    }
-
-    const queued = ctx.oniSync.pushFeedbackClosed(entry);
-    return {
-      ok: true,
-      entry,
-      message: queued
-        ? `工单 #${id} 已关闭，已通知提交者`
-        : `工单 #${id} 已关闭，但通知未发出（未配置推送 bot 或额度已用尽）`,
-    };
   }
 
   // ------------------------------------------------------------ 数据看板

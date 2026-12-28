@@ -6,6 +6,7 @@ import { notifyAdmins, notifyComment } from "./notify";
 import { cardElements } from "../../utils/card";
 import { askOnce, parsePositiveInt as parseTicketId, usageNotice } from "../../utils/usage";
 import { formatFeedbackAccepted, formatFeedbackListCard, formatFeedbackThread } from "../../utils/format";
+import { resolveTutorialBaseUrl } from "../tutorial/router";
 
 /**
  * 取一个能让人看懂的名字：优先 QQ 群名片，其次通用用户名。
@@ -124,28 +125,46 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
           }
 
           if (session.platform === "qq") {
-            // 同样用卡片回执：底部按钮一键打开工单详情
+            // 同样用卡片回执：底部按钮一键打开工单详情 / 网页
+            const feedbackUrl = ctx.oniSync.feedbackPageUrl();
+            const ticketUrl = feedbackUrl
+              ? `${feedbackUrl.replace(/\/+$/, "")}/t/${row.id}`
+              : "";
+            const buttons: OutboundButton[] = [
+              {
+                label: "🔍 查看进度",
+                type: "input",
+                text: `/反馈详情 ${row.id}`,
+                primary: true,
+              },
+            ];
+            if (ticketUrl) {
+              buttons.push({
+                label: "🌐 网页查看",
+                type: "link",
+                href: ticketUrl,
+              });
+            }
             return cardElements(
               formatFeedbackAccepted({
                 id: row.id,
                 platform: "qq",
                 allowProactive: true,
+                feedbackUrl: ticketUrl,
                 createdAt: row.createdAt,
               }),
-              [
-                {
-                  label: "🔍 查看进度",
-                  type: "input",
-                  text: `/反馈详情 ${row.id}`,
-                  primary: true,
-                },
-              ],
+              buttons,
             );
           }
 
+          const feedbackUrl = ctx.oniSync.feedbackPageUrl();
+          const ticketUrl = feedbackUrl
+            ? `${feedbackUrl.replace(/\/+$/, "")}/t/${row.id}`
+            : "";
           return [
             `✅ 反馈已提交，工单号：#${row.id}`,
             `管理员回复后会推送到本群；也可以随时用「反馈详情 ${row.id}」查看进度。`,
+            ...(ticketUrl ? [`🌐 工单网页：${ticketUrl}`] : []),
           ].join("\n");
         } catch (error) {
           logger.error(`[反馈] 提交失败：${getErrorMessage(error)}`);
@@ -332,26 +351,26 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
 
         try {
           const closedBy = resolveDisplayName(session);
-          const row = await ctx.oniDb.closeFeedback(
+          const outcome = await host.closeAndNotify(
+            ctx,
             feedbackId,
             closedBy,
             reasonText,
           );
-          // 关单 = 管理员确认源站与镜像站已同步：模块工单要推进已确认版本
-          try {
-            await ctx.oniSync.acknowledgeClosedTicket(feedbackId);
-          } catch (error) {
-            logger.warn(
-              `[反馈] 关单后推进模块/模板版本失败：${getErrorMessage(error)}`,
-            );
+          if (!outcome.ok) {
+            const message = outcome.message;
+            if (message.includes("理由不能为空")) {
+              return [
+                `⚠️ ${message}`,
+                "",
+                `直接发送：关闭工单 ${feedbackId} 已修复`,
+              ].join("\n");
+            }
+            return `⚠️ ${message}`;
           }
-          const queued = ctx.oniSync.pushFeedbackClosed(row);
-          return [
-            `🔒 工单 #${feedbackId} 已关闭${row.closeReason ? `：${row.closeReason}` : ""}`,
-            queued
-              ? "已通知提交者。"
-              : "但通知未发出（未配置推送 bot 或额度已用尽）。",
-          ].join("\n");
+          return outcome.notified
+            ? `🔒 ${outcome.message}\n已通知提交者。`
+            : `🔒 ${outcome.message}`;
         } catch (error) {
           const message = getErrorMessage(error);
           // 缺理由时补一条可直接复制的示例，避免用户卡在同一个错误上
@@ -375,7 +394,7 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
         try {
           const rows = await ctx.oniDb.listOpenFeedbacks(10);
           const digest = await ctx.oniDb.feedbackDigest(0, 1);
-          const text = formatFeedbackListCard({
+          const baseText = formatFeedbackListCard({
             platform: session?.platform,
             rows: rows.map((row) => ({
               id: row.id,
@@ -385,6 +404,10 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
             })),
             total: digest.openTotal,
           });
+          const pageUrl = ctx.oniSync.feedbackPageUrl();
+          const text = pageUrl
+            ? `${baseText}\n\n🌐 网页处理：${pageUrl}`
+            : baseText;
 
           if (session?.platform !== "qq") return text;
 
@@ -396,6 +419,13 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
               text: `/反馈详情 ${row.id}`,
               primary: index === 0,
             }));
+          if (pageUrl) {
+            buttons.push({
+              label: "🌐 网页处理",
+              type: "link",
+              href: pageUrl,
+            });
+          }
           return cardElements(text, buttons);
         } catch (error) {
           return `❌ 读取反馈失败：${getErrorMessage(error)}`;
@@ -478,5 +508,36 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
           }
         }
         return cardElements(text, buttons);
+      });
+
+    ctx
+      .command("工单网页", "获取反馈工单网页地址与登录方式")
+      .alias("反馈网页")
+      .action(async ({ session }) => {
+        const baseUrl = resolveTutorialBaseUrl(ctx, host.config);
+        const homeUrl = `${baseUrl}/feedback`;
+        const loginUrl = `${baseUrl}/feedback/login`;
+        const markdown = [
+          "**🛠️ 缺氧工单网页**",
+          "",
+          "> 1. 打开工单网页查看未关闭工单",
+          "> 2. 需要回复 / 关单时点击登录，复制页面上的「确认登录 XXXX-XXXX」",
+          "> 3. 把确认指令发到 QQ 群或私聊，网页会自动登录",
+          "> （登录状态与教程编辑器共用）",
+          "",
+          `[打开工单网页](${homeUrl})`,
+          "",
+          homeUrl,
+          "",
+          `登录页：${loginUrl}`,
+        ].join("\n");
+        return host.renderer.send(
+          session,
+          markdown,
+          host.renderer.linkListKeyboard([
+            { id: "feedback-home", label: "打开工单网页", url: homeUrl },
+            { id: "feedback-login", label: "登录页", url: loginUrl },
+          ]),
+        );
       });
   }

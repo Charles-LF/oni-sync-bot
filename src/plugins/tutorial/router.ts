@@ -584,14 +584,20 @@ export function registerTutorialRoutes(
   /** 建立登录 session 并写 cookie（登录成功 / 群聊确认成功后共用） */
   const establishSession = (
     c: RouteContext,
-    record: { userId: string; displayName?: string },
+    record: { userId: string; displayName?: string; channelId?: string; platform?: string },
   ): void => {
     const oldCookie = parseCookie(
       headerValue(c.headers, "cookie"),
       SESSION_COOKIE,
     );
     if (oldCookie) auth.destroySession(oldCookie);
-    const session = auth.createSession(record.userId, record.displayName);
+    const session = auth.createSession(
+      record.userId,
+      record.displayName,
+      record.channelId || record.platform
+        ? { channelId: record.channelId, platform: record.platform }
+        : undefined,
+    );
     c.set(
       "Set-Cookie",
       buildSessionCookie(session.token, {
@@ -1104,6 +1110,8 @@ export function registerTutorialRoutes(
       establishSession(c, {
         userId: result.record.userId!,
         displayName: result.record.displayName,
+        channelId: result.record.channelId,
+        platform: result.record.platform,
       });
       sendJson(c, 200, {
         ok: true,

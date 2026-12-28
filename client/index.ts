@@ -4,7 +4,6 @@ import CalculatorIndex from "./Rocketcalculator/index.vue";
 import SyncIndex from "./onisync/index.vue";
 import SyncDashboard from "./onisync/dashboard.vue";
 import WikiDashboard from "./wiki/dashboard.vue";
-import FeedbackDashboard from "./feedback/dashboard.vue";
 import AdminDashboard from "./admin/dashboard.vue";
 
 export default (ctx: Context) => {
@@ -27,15 +26,7 @@ export default (ctx: Context) => {
     order: 990,
     component: WikiDashboard,
   });
-  // 反馈工单：列表 + 回复弹窗
-  ctx.page({
-    id: "feedbacks",
-    name: "反馈工单",
-    path: "/feedbacks",
-    icon: "paper-plane",
-    order: 980,
-    component: FeedbackDashboard,
-  });
+  // 反馈工单已独立为 /feedback 网页（不在控制台内）
   // 服务控制：控制 Koishi / Caddy 的启动、停止、重启与重载
   // 后端 listener 强制要求登录且 authority >= 4
   ctx.page({
@@ -63,8 +54,8 @@ export default (ctx: Context) => {
 
   // 覆盖内置欢迎页后需要强制重新解析一次当前路由，否则仍渲染旧组件。
   //
-  // 注：console 的首次导航发生在插件页面注册之前，直接刷新 `/feedbacks` /
-  // `/wiki-stats` 会先退回首页（console 自身机制），点侧边栏图标即可正常进入。
+  // 注：console 的首次导航发生在插件页面注册之前，直接刷新 `/wiki-stats`
+  // 会先退回首页（console 自身机制），点侧边栏图标即可正常进入。
   ctx.on("ready", () => {
     ctx.$router.cache["home"] = "/";
     if (ctx.$router.router.currentRoute.value.fullPath === "/") {

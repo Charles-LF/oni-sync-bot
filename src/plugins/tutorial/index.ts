@@ -60,8 +60,18 @@ export class TutorialPlugin {
       config.tutorialMaxFileSize,
       config.tutorialMaxImageSize,
     );
-    this.auth = new TutorialAuth(resolve(dir, ".auth.json"));
-    this.auth.startCleanup(ctx);
+    const sharedAuth =
+      typeof (ctx as any).get === "function"
+        ? ((ctx as any).get("oniTutorialAuth") as TutorialAuth | undefined)
+        : undefined;
+    this.auth = sharedAuth ?? new TutorialAuth(resolve(dir, ".auth.json"));
+    if (!sharedAuth) {
+      // 教程 / 工单网页共用同一套设备码登录与 session
+      if (typeof (ctx as any).set === "function") {
+        (ctx as any).set("oniTutorialAuth", this.auth);
+      }
+      this.auth.startCleanup(ctx);
+    }
     this.storage.startTrashCleanup(ctx);
     void this.storage.purgeExpiredTrash().catch(() => undefined);
     this.catalog = new TutorialCatalog(this.storage);
@@ -141,11 +151,18 @@ export class TutorialPlugin {
           rawCode,
           userId,
           resolveDisplayName(session),
+          {
+            channelId: String(
+              (session as any)?.guildId || session?.channelId || "",
+            ),
+            platform: session?.platform,
+            isDirect: Boolean((session as any)?.isDirect),
+          },
         );
         if (result === "ok") {
           return this.renderer.send(
             session,
-            "✅ 已确认登录，请回到刚才打开的登录网页，页面会自动进入教程编辑器。",
+            "✅ 已确认登录，请回到刚才打开的登录网页，页面会自动跳转。",
           );
         }
         if (result === "used") {

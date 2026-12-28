@@ -19,6 +19,8 @@ import {
 import { MinuteRateLimiter } from "../../utils/rateLimit";
 import {
   NotificationUnavailableError,
+  type DirectMessageDispatchResult,
+  type DirectMessageResult,
   type NotificationPayload,
   type NotificationSender,
   type OutboundMessage,
@@ -172,17 +174,76 @@ export class NotificationService {
     return true;
   }
 
-  /** 控制台反馈工单页地址（卡片按钮跳转用） */
-  feedbackPageUrl(): string {
-    return `${this.consoleUrl.replace(/\/+$/, "")}/feedbacks`;
+  /**
+   * 入队并等待真实发送结果（网页回复 / 关单需要判断是否真的发出主动消息）。
+   *
+   * `timeoutMs` 只是等待上限：超时后消息仍留在队列里继续发送，返回 timeout。
+   */
+  enqueueDirectMessageAndWait(
+    message: OutboundMessage,
+    timeoutMs = 12_000,
+  ): Promise<DirectMessageDispatchResult> {
+    if (!this.notificationSender) {
+      logger.warn(`[通知] 未配置推送 bot，无法发送「${message.label}」`);
+      return Promise.resolve({
+        queued: false,
+        status: "unavailable",
+        error: "未配置推送 bot",
+      });
+    }
+    if (!this.checkMonthlyQuota(message.channelId)) {
+      logger.warn(
+        `[通知] ${message.channelId} 本月主动消息额度已用尽，「${message.label}」未推送`,
+      );
+      return Promise.resolve({
+        queued: false,
+        status: "unavailable",
+        error: "该频道本月主动消息额度已用尽",
+      });
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (result: DirectMessageDispatchResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
+      };
+      const timer = setTimeout(() => {
+        finish({
+          queued: true,
+          status: "timeout",
+          error: "等待机器人发送通知超时",
+        });
+      }, Math.max(0, timeoutMs));
+      timer.unref?.();
+
+      const { onResult: _ignored, ...rest } = message;
+      const queuedMessage: OutboundMessage = {
+        ...rest,
+        onResult: (result) => finish({ queued: true, ...result }),
+      };
+      this.messageQueue.push(queuedMessage);
+      while (this.messageQueue.length > NOTIFY_QUEUE_MAX) {
+        this.messageQueue.shift();
+        logger.warn(`[通知] 直发队列超过 ${NOTIFY_QUEUE_MAX} 条，丢弃最早的一条`);
+      }
+      this.kickNotifications();
+    });
   }
 
-  /**
-   * 工单回复回推：@提交者 + 原反馈摘要 + 回复内容，走同一个安全队列。
-   * QQ 下附带「补充内容 / 工单详情」按钮，方便直接接着讨论。
-   * 返回 false 表示推送队列不可用（未配置 bot）。
-   */
-  pushFeedbackReply(row: {
+  /** 反馈工单网页地址（卡片按钮跳转用） */
+  feedbackPageUrl(): string {
+    const configuredBase = siteUrl(
+      String((this.config as any).tutorialBaseUrl ?? "").trim() ||
+        this.config.domain,
+    );
+    const base = configuredBase || this.consoleUrl.replace(/\/+$/, "");
+    return `${base}/feedback`;
+  }
+
+  private buildFeedbackReplyMessage(row: {
     id: number;
     userId?: string;
     channelId: string;
@@ -191,12 +252,12 @@ export class NotificationService {
     replyContent: string;
     repliedBy?: string;
     repliedAt?: number;
-  }): boolean {
+  }): OutboundMessage {
     // 老工单可能没记 platform：回落到推送 bot 的平台，保证 @ 标签可用
     const platform =
       (row.platform || this.config.notifyBotPlatform || "qq").toLowerCase();
 
-    return this.enqueueDirectMessage({
+    return {
       channelId: row.channelId,
       text: formatFeedbackReply({ ...row, platform }),
       buttons:
@@ -216,7 +277,71 @@ export class NotificationService {
             ]
           : undefined,
       label: `工单 #${row.id} 回复`,
-    });
+    };
+  }
+
+  /**
+   * 工单回复回推：@提交者 + 原反馈摘要 + 回复内容，走同一个安全队列。
+   * QQ 下附带「补充内容 / 工单详情」按钮，方便直接接着讨论。
+   * 返回 false 表示推送队列不可用（未配置 bot）。
+   */
+  pushFeedbackReply(row: {
+    id: number;
+    userId?: string;
+    channelId: string;
+    platform?: string;
+    content: string;
+    replyContent: string;
+    repliedBy?: string;
+    repliedAt?: number;
+  }): boolean {
+    return this.enqueueDirectMessage(this.buildFeedbackReplyMessage(row));
+  }
+
+  /** 工单回复回推并等待真实发送结果 */
+  pushFeedbackReplyAwait(
+    row: {
+      id: number;
+      userId?: string;
+      channelId: string;
+      platform?: string;
+      content: string;
+      replyContent: string;
+      repliedBy?: string;
+      repliedAt?: number;
+    },
+    timeoutMs = 12_000,
+  ): Promise<DirectMessageDispatchResult> {
+    return this.enqueueDirectMessageAndWait(
+      this.buildFeedbackReplyMessage(row),
+      timeoutMs,
+    );
+  }
+
+  private buildFeedbackClosedMessage(row: {
+    id: number;
+    /** 提交者（平台内的 userId），QQ 下用它生成官方 at 标签 */
+    userId?: string;
+    channelId: string;
+    platform?: string;
+    closedBy?: string;
+    closeReason?: string;
+    closedAt?: number;
+  }): OutboundMessage {
+    const platform =
+      (row.platform || this.config.notifyBotPlatform || "qq").toLowerCase();
+    return {
+      channelId: row.channelId,
+      text: formatFeedbackClosed({
+        id: row.id,
+        userId: row.userId,
+        platform,
+        closedBy: row.closedBy,
+        reason: row.closeReason,
+        closedAt: row.closedAt,
+      }),
+      label: `工单 #${row.id} 关闭`,
+    };
   }
 
   /** 关单通知：@ 提交者，推到提交者所在群 */
@@ -230,20 +355,26 @@ export class NotificationService {
     closeReason?: string;
     closedAt?: number;
   }): boolean {
-    const platform =
-      (row.platform || this.config.notifyBotPlatform || "qq").toLowerCase();
-    return this.enqueueDirectMessage({
-      channelId: row.channelId,
-      text: formatFeedbackClosed({
-        id: row.id,
-        userId: row.userId,
-        platform,
-        closedBy: row.closedBy,
-        reason: row.closeReason,
-        closedAt: row.closedAt,
-      }),
-      label: `工单 #${row.id} 关闭`,
-    });
+    return this.enqueueDirectMessage(this.buildFeedbackClosedMessage(row));
+  }
+
+  /** 关单通知并等待真实发送结果 */
+  pushFeedbackClosedAwait(
+    row: {
+      id: number;
+      userId?: string;
+      channelId: string;
+      platform?: string;
+      closedBy?: string;
+      closeReason?: string;
+      closedAt?: number;
+    },
+    timeoutMs = 12_000,
+  ): Promise<DirectMessageDispatchResult> {
+    return this.enqueueDirectMessageAndWait(
+      this.buildFeedbackClosedMessage(row),
+      timeoutMs,
+    );
   }
 
   /** 兼容旧调用：入队并等待本轮发送完成（测试与命令用） */
@@ -344,8 +475,22 @@ export class NotificationService {
    * 直发一条普通消息（工单回复等）：单频道、单条，同样受限流与日配额保护。
    */
   private async sendDirectMessage(message: OutboundMessage): Promise<void> {
-    if (!this.checkDailyQuota(message.channelId)) return;
+    const finish = (result: DirectMessageResult): void => {
+      try {
+        message.onResult?.(result);
+      } catch {
+        // 回调异常不影响队列
+      }
+    };
+    if (!this.checkDailyQuota(message.channelId)) {
+      finish({
+        status: "failed",
+        error: "该频道今日主动消息配额已用尽",
+      });
+      return;
+    }
 
+    let lastError = "";
     const result = await this.sendNotificationWithRetry(
       message.channelId,
       {
@@ -354,7 +499,14 @@ export class NotificationService {
         buttons: message.buttons,
       },
       message.label,
+      (errorMessage) => {
+        lastError = errorMessage;
+      },
     );
+    finish({
+      status: result,
+      ...(lastError ? { error: lastError } : {}),
+    });
     if (result !== "unavailable") await sleep(NOTIFY_INTERVAL_MS);
   }
 
@@ -406,9 +558,13 @@ export class NotificationService {
     channelId: string,
     payload: NotificationPayload,
     label: string,
+    onError?: (message: string) => void,
   ): Promise<"sent" | "failed" | "unavailable"> {
     const sender = this.notificationSender;
-    if (!sender) return "unavailable";
+    if (!sender) {
+      onError?.("没有可用的通知发送器");
+      return "unavailable";
+    }
 
     for (let attempt = 0; attempt <= NOTIFY_MAX_RETRIES; attempt++) {
       try {
@@ -421,34 +577,37 @@ export class NotificationService {
         );
         return "sent";
       } catch (error) {
+        const detail = getErrorMessage(error);
+        onError?.(detail);
         if (error instanceof NotificationUnavailableError) {
-          logger.warn(`[通知] 跳过 ${channelId}：${getErrorMessage(error)}`);
+          logger.warn(`[通知] 跳过 ${channelId}：${detail}`);
           return "unavailable";
         }
         // 群 ID 失效、参数错误这类 4xx 重试也没用，直接把平台给的原因写进日志
         if (isPermanentApiError(error)) {
           logger.error(
             `[通知] 推送「${label}」到 ${channelId} 失败（不可恢复，已放弃重试）：` +
-              getErrorMessage(error),
+              detail,
           );
           return "failed";
         }
         if (attempt >= NOTIFY_MAX_RETRIES) {
           logger.error(
             `[通知] 推送「${label}」到 ${channelId} 失败（已重试 ${NOTIFY_MAX_RETRIES} 次）：` +
-              getErrorMessage(error),
+              detail,
           );
           return "failed";
         }
         const delay = this.retryDelayFor(error, attempt);
         logger.warn(
           `[通知] 推送「${label}」失败（${attempt + 1}/${NOTIFY_MAX_RETRIES}），` +
-            `等待 ${Math.round(delay / 1000)}s 后重试：${getErrorMessage(error)}`,
+            `等待 ${Math.round(delay / 1000)}s 后重试：${detail}`,
         );
         await sleep(delay);
       }
     }
 
+    onError?.("发送失败（已超过最大重试次数）");
     return "failed";
   }
 

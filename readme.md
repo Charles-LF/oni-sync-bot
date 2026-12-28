@@ -121,11 +121,20 @@
 - **评论与站内信** — 登录用户可在已发布文章下评论并回复评论；文章作者、被回复者会收到站内信；管理员下架文章、封禁/解封用户也会发送站内信；`/tutorial/messages` 查看站内信与未读数量并标记已读；封禁用户不能发表评论；管理员可在文章页删除任意评论（连同其下回复）
 - **全站页脚** — 公开页与编辑器统一展示协议入口及备案号 `蜀ICP备2023018608号`
 
+### 📮 工单网页
+
+- **独立站点** — 工单系统不在 Koishi 控制台内，与教程一样直接挂在 `ctx.server`：`/feedback` 展示未关闭工单卡片（提交者 / 时间 / 频道 / 内容 / 讨论），卡片底部提供「回复」「关闭工单」按钮，点击弹出弹窗；`/feedback/closed` 查看已关闭工单归档，`/feedback/t/:id` 查看单张工单详情
+- **设备码登录（与教程共用）** — `/feedback/login` 复用教程的设备码流程和 `oni_tutorial_session`（登录一次两边通用）；命令 `工单网页` / `反馈网页` 返回网页与登录页地址。确认登录时若在群内发送，还会记录所在群，作为 wiki 组身份判定依据
+- **角色与权限** — 管理员（`tutorialAdminIds`）标识为「管理员」；属于 channel-authority 默认权限 2 级及以上频道（Wiki 编辑群）的成员为「wiki组」（只认群成员，不按个人 Koishi 权限自动授予）；其余登录用户为「普通用户」；未登录为游客。提交者本人可以补充自己的工单；wiki 组 / 管理员可以回复、关闭他人工单；关单理由必填
+- **主动消息结果检测** — 回复 / 关单前刷新查询 QQ 群 `allow_proactive_msg` 并等待队列真实发送结果；机器人无主动消息权限或平台拒发时，接口返回 `warning`，页面弹窗提示「已保存，但通知未发出」及具体原因
+- **列表接口** — 首页支持搜索与「全部未关闭 / 待回复 / 已回复」筛选；`POST /api/feedback/reply`、`POST /api/feedback/close` 均校验登录态与角色
+
 ### 🔌 路由
 
 - **短链跳转** — `/gg/:id`、`/bw/:id` 按数据库中的页面 ID 跳转
 - **通配转发** — `/ggwiki/*` 转发任意路径与查询参数到原站（含路径遍历防护）
 - **教程页面与 API** — `/tutorials`、`/tutorial/*`、`/api/tutorial/*`（设备码登录、编辑、头像、回收站等）
+- **工单网页与 API** — `/feedback`、`/feedback/*`、`/api/feedback/*`（设备码登录、卡片列表、回复、关单）
 
 ## 🚀 安装
 
@@ -304,6 +313,7 @@ koishi reload caddy      # 热加载；koishi reload 会回退为重启
 | `feedback.close <工单号> <理由>` | `关闭工单` | 关单（**理由必填**），之后不再接受补充 | `feedbackCloseAuthority`（默认 2） |
 | `feedback.list` | `反馈列表` | 最近 10 条未关闭工单，QQ 下带「详情」按钮 | 2 |
 | `feedback.view <工单号>` | `反馈详情` | 工单详情 + 完整讨论，QQ 下带「补充 / 关单」按钮 | 0（限提交者 / 管理员） |
+| `工单网页` | `反馈网页` | 获取独立工单网页与设备码登录页地址 | 0 |
 
 #### 频道默认权限
 
@@ -458,6 +468,14 @@ koishi reload caddy      # 热加载；koishi reload 会回退为重启
 | `/tutorial/messages` | GET          | 站内信列表（需登录）                                       |
 | `/tutorial/messages/read` | GET     | 标记站内信已读并跳转（`?all=1` 全部已读）                  |
 | `/api/tutorial/*` | GET / POST      | 知识库 / 文档 / 评论回复 / 发布 / 声明 / 回收站 / 图片头像 / 管理员下架与封禁解封（均校验 cookie、作者归属或管理员身份） |
+| `/feedback`、`/工单` | GET        | 工单网页首页（未关闭工单卡片；`/工单` 302 到 `/feedback`）  |
+| `/feedback/closed` | GET           | 已关闭工单归档                                             |
+| `/feedback/t/:id` | GET            | 单张工单详情                                               |
+| `/feedback/login` | GET            | 工单设备码登录页（与教程共用登录态）                       |
+| `/feedback/login/status` | GET     | 工单登录页轮询：确认后签发 session                         |
+| `/feedback/logout` | GET / POST    | 退出登录：销毁 session 并清除 cookie                       |
+| `/api/feedback/reply` | POST       | 回复 / 补充工单（提交者本人、wiki 组或管理员）              |
+| `/api/feedback/close` | POST       | 关闭工单（wiki 组或管理员，理由必填）                      |
 
 `/gg/:id` 与 `/bw/:id` 的 `:id` 是**数据库中的页面 ID**，不是标题。首次部署请先执行 `update` 填充缓存，否则会返回「未找到ID为【…】的页面」。
 
@@ -500,8 +518,9 @@ koishi reload caddy      # 热加载；koishi reload 会回退为重启
 | ------------- | ------------- | -------------------------- | ------------------------------------------- |
 | 同步运维      | `/`（首页）   | `client/onisync/`          | 任务卡片 + 进度 + 最近更改列表（diff 抽屉）  |
 | Wiki 数据     | `/wiki-stats` | `client/wiki/`             | 查询关键字 Top 50 + 编辑排行榜 Top 50        |
-| 反馈工单      | `/feedbacks`  | `client/feedback/`         | 待处理 / 已回复 / 已关闭 Tab + 讨论区 + 回复 / 关单弹窗 |
 | 火箭计算器    | `/calculator` | `client/Rocketcalculator/` | ONI 火箭设计计算器                          |
+
+> 反馈工单网页已独立为 `/feedback`（见上方「工单网页」章节），不再占用控制台页面与 RPC 事件。
 
 ### Wiki 数据看板
 
@@ -589,7 +608,7 @@ koishi reload caddy      # 热加载；koishi reload 会回退为重启
   （`allow_proactive_msg`，群号维度缓存 5 分钟）。若本群**未开启主动消息**，
   提交成功的被动回复会换成 markdown 卡片，明确提示「管理员回复可能收不到通知」、
   请群主在「群设置 → 机器人 → 允许主动消息」中开启，并附一个**查看反馈页**的跳转按钮
-  （`<notifyConsoleUrl 或短链域名>/feedbacks`），后续可以自己来看进度。
+  （`<短链域名>/feedback`），后续可以自己来看进度。
   查询失败 / 非 QQ 平台按「可用」处理，不误报
 - **查看（权限 2 / 提交者本人）** — `feedback.list`（别名 `反馈列表`）列最近 10 条**未关闭**工单，
   QQ 下带「#id 详情」指令按钮；`feedback.view <id>`（别名 `反馈详情`）看内容 + 完整讨论，
@@ -613,12 +632,9 @@ koishi reload caddy      # 热加载；koishi reload 会回退为重启
   没有未关闭工单时仍推一条「✅ 目前没有未关闭工单」；`feedbackDailyReportCron` 留空即关闭
 - **防重复** — 同一个工单可以多次回复（讨论），但已关闭的工单不再接受回复 / 补充
 
-| 事件 | 权限 | 说明 |
-| ---- | ---- | ---- |
-| `feedback/list`（别名 `get-feedbacks`） | 0 | `{ status?, offset?, limit?, keyword? }` → `{ entries, total, pendingTotal, repliedTotal, closedTotal }` |
-| `feedback/reply`（别名 `reply-feedback`） | 4 | `{ id, replyContent, adminId? }` → `{ ok, message, entry }` |
-| `feedback/comments` | 0 | `{ id }` → `FeedbackCommentRow[]`（讨论区，按时间正序） |
-| `feedback/close` | 4 | `{ id, reason, adminId? }`（reason 必填）→ `{ ok, message, entry }` |
+工单网页已从控制台移出（删除了旧 `client/feedback/` 页面与 `feedback/list`、`feedback/reply`、
+`feedback/comments`、`feedback/close` 等控制台事件）；新网页与 HTTP 接口见上文的「工单网页」章节与路由表：
+`/feedback` 卡片列表、`/feedback/closed`、`/feedback/t/:id`、`/feedback/login`、`/api/feedback/reply`、`/api/feedback/close`。
 
 ### 同步运维面板
 
@@ -682,8 +698,10 @@ src/
 │   │   ├── index.ts          # 通知发送器装配、定时任务、插件装配
 │   │   └── commands.ts       # sync.* 与忽略规则命令
 │   ├── feedback/
-│   │   ├── index.ts          # 权限判断 / 主动消息检测 / 生命周期
-│   │   ├── commands.ts       # feedback 命令：提交 / 回复 / 补充 / 关单 / 列表 / 详情
+│   │   ├── index.ts          # 权限判断 / 主动消息检测与发送结果等待 / 生命周期
+│   │   ├── commands.ts       # feedback 命令：提交 / 回复 / 补充 / 关单 / 列表 / 详情 / 工单网页
+│   │   ├── web.ts            # 独立工单网页：卡片列表 / 详情 / 设备码登录 / 回复与关单 API
+│   │   ├── access.ts         # 角色判定：管理员 / wiki 组（channel-authority 二级群）/ 普通用户
 │   │   └── notify.ts         # 新工单 / 补充 / 每日汇总 / 模块工单的推送
 │   ├── tutorial/
 │   │   ├── index.ts          # 教程编辑 / 确认登录 / 查教程 命令与插件装配

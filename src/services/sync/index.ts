@@ -1092,6 +1092,13 @@ export class SyncService {
     return this.notifications.enqueueDirectMessage(message);
   }
 
+  enqueueDirectMessageAndWait(
+    message: Parameters<NotificationService["enqueueDirectMessageAndWait"]>[0],
+    timeoutMs?: number,
+  ): ReturnType<NotificationService["enqueueDirectMessageAndWait"]> {
+    return this.notifications.enqueueDirectMessageAndWait(message, timeoutMs);
+  }
+
   feedbackPageUrl(): string {
     return this.notifications.feedbackPageUrl();
   }
@@ -1102,10 +1109,24 @@ export class SyncService {
     return this.notifications.pushFeedbackReply(row);
   }
 
+  pushFeedbackReplyAwait(
+    row: Parameters<NotificationService["pushFeedbackReplyAwait"]>[0],
+    timeoutMs?: number,
+  ): ReturnType<NotificationService["pushFeedbackReplyAwait"]> {
+    return this.notifications.pushFeedbackReplyAwait(row, timeoutMs);
+  }
+
   pushFeedbackClosed(
     row: Parameters<NotificationService["pushFeedbackClosed"]>[0],
   ): boolean {
     return this.notifications.pushFeedbackClosed(row);
+  }
+
+  pushFeedbackClosedAwait(
+    row: Parameters<NotificationService["pushFeedbackClosedAwait"]>[0],
+    timeoutMs?: number,
+  ): ReturnType<NotificationService["pushFeedbackClosedAwait"]> {
+    return this.notifications.pushFeedbackClosedAwait(row, timeoutMs);
   }
 
   async processNotificationQueue(changes: ChangeItem[]): Promise<void> {

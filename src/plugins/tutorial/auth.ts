@@ -45,12 +45,24 @@ export interface LoginCodeRecord {
   userId?: string;
   displayName?: string;
   approvedAt?: number;
+  /** 确认指令是在哪个群发送的（用于判断 Wiki 编辑群成员身份） */
+  channelId?: string;
+  platform?: string;
 }
 
 export interface SessionRecord {
   userId: string;
   displayName?: string;
   expiresAt: number;
+  /** 确认登录时所在的群（仅群聊记录；供工单网页判断 Wiki 组） */
+  channelId?: string;
+  platform?: string;
+}
+
+export interface LoginApprovalContext {
+  channelId?: string;
+  platform?: string;
+  isDirect?: boolean;
 }
 
 export type LoginApproveResult = "ok" | "used" | "expired" | "not-found";
@@ -162,6 +174,7 @@ export class TutorialAuth {
     codeInput: unknown,
     userId: unknown,
     displayName?: string,
+    context?: LoginApprovalContext,
   ): LoginApproveResult {
     const code = normalizeLoginCode(codeInput);
     const owner = String(userId ?? "").trim();
@@ -177,6 +190,14 @@ export class TutorialAuth {
     record.userId = owner;
     const name = normalizeDisplayName(displayName);
     if (name) record.displayName = name;
+    if (context && !context.isDirect) {
+      const channelId = String(context.channelId ?? "").trim();
+      if (channelId) {
+        record.channelId = channelId;
+        const platform = String(context.platform ?? "").trim();
+        if (platform) record.platform = platform;
+      }
+    }
     record.approvedAt = Date.now();
     this.schedulePersist();
     return "ok";
@@ -214,6 +235,7 @@ export class TutorialAuth {
   createSession(
     userId: string,
     displayName?: string,
+    context?: { channelId?: string; platform?: string },
   ): { token: string; expiresAt: number } {
     const owner = String(userId ?? "").trim();
     if (!owner) throw new Error("缺少用户 ID");
@@ -223,9 +245,13 @@ export class TutorialAuth {
     const token = randomBytes(32).toString("hex");
     const expiresAt = now + SESSION_TTL_MS;
     const name = normalizeDisplayName(displayName);
+    const channelId = String(context?.channelId ?? "").trim();
+    const platform = String(context?.platform ?? "").trim();
     this.sessions.set(token, {
       userId: owner,
       ...(name ? { displayName: name } : {}),
+      ...(channelId ? { channelId } : {}),
+      ...(channelId && platform ? { platform } : {}),
       expiresAt,
     });
     this.schedulePersist();
@@ -380,12 +406,18 @@ export class TutorialAuth {
         const userId =
           typeof record.userId === "string" ? record.userId.trim() : "";
         const displayName = normalizeDisplayName(record.displayName);
+        const channelId =
+          typeof record.channelId === "string" ? record.channelId.trim() : "";
+        const platform =
+          typeof record.platform === "string" ? record.platform.trim() : "";
         this.logins.set(code, {
           code,
           browserId: record.browserId,
           expiresAt: record.expiresAt,
           ...(userId ? { userId } : {}),
           ...(displayName ? { displayName } : {}),
+          ...(channelId ? { channelId } : {}),
+          ...(channelId && platform ? { platform } : {}),
           ...(typeof record.approvedAt === "number"
             ? { approvedAt: record.approvedAt }
             : {}),
@@ -398,11 +430,16 @@ export class TutorialAuth {
           typeof record.expiresAt === "number" &&
           record.expiresAt > now
         ) {
+          const displayName = normalizeDisplayName(record.displayName);
+          const channelId =
+            typeof record.channelId === "string" ? record.channelId.trim() : "";
+          const platform =
+            typeof record.platform === "string" ? record.platform.trim() : "";
           this.sessions.set(token, {
             userId: record.userId,
-            ...(normalizeDisplayName(record.displayName)
-              ? { displayName: normalizeDisplayName(record.displayName) }
-              : {}),
+            ...(displayName ? { displayName } : {}),
+            ...(channelId ? { channelId } : {}),
+            ...(channelId && platform ? { platform } : {}),
             expiresAt: record.expiresAt,
           });
         }

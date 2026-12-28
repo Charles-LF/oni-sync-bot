@@ -129,6 +129,53 @@ export class FeedbackRepository {
   }
 
   /**
+   * 网页首页用：未关闭工单分页列表（按提交时间倒序，可按 pending/replied 筛选）。
+   *
+   * 与 `listFeedbacks` 的区别是只返回未关闭工单；计数仍给出三类总数供页签展示。
+   */
+  async listOpenFeedbacksPage(
+    query: {
+      status?: FeedbackStatus | "open";
+      offset?: number;
+      limit?: number;
+      keyword?: string;
+    } = {},
+  ): Promise<FeedbackListPage> {
+    const limit = Math.max(1, Math.min(query.limit ?? 10, 100));
+    const offset = Math.max(0, query.offset ?? 0);
+    const rows = await this.ctx.database.get("feedbacks", {});
+    const pendingTotal = rows.filter((row) => row.status === "pending").length;
+    const repliedTotal = rows.filter((row) => row.status === "replied").length;
+    const closedTotal = rows.filter((row) => row.status === "closed").length;
+
+    let open = rows
+      .filter((row) => row.status !== "closed")
+      .sort((a, b) => b.createdAt - a.createdAt);
+    if (query.status === "pending" || query.status === "replied") {
+      open = open.filter((row) => row.status === query.status);
+    }
+
+    const keyword = (query.keyword ?? "").trim().toLowerCase();
+    if (keyword) {
+      open = open.filter(
+        (row) =>
+          (row.content ?? "").toLowerCase().includes(keyword) ||
+          (row.userName ?? "").toLowerCase().includes(keyword) ||
+          (row.userId ?? "").toLowerCase().includes(keyword) ||
+          (row.channelId ?? "").toLowerCase().includes(keyword),
+      );
+    }
+
+    return {
+      entries: open.slice(offset, offset + limit),
+      total: open.length,
+      pendingTotal,
+      repliedTotal,
+      closedTotal,
+    };
+  }
+
+  /**
    * 每日提醒用：未关闭总数 / 其中还没人回复的条数 / `since` 之后新增的条数 + 最早的 N 条明细。
    *
    * 只查一次表，计数与列表同源，避免「总数 3 条但列表只有 2 条」的错位。
@@ -220,12 +267,14 @@ export class FeedbackRepository {
     id: number,
     replyContent: string,
     repliedBy: string,
+    userId = "",
   ): Promise<FeedbackRow> {
     const content = (replyContent ?? "").trim();
     if (!content) throw new Error("回复内容不能为空");
 
     await this.addFeedbackComment(id, {
       role: "admin",
+      userId: String(userId ?? ""),
       userName: String(repliedBy ?? ""),
       content,
     });

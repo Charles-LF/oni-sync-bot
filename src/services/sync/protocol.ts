@@ -140,6 +140,25 @@ export interface OutboundButton {
   primary?: boolean;
 }
 
+/** 直发消息最终发送结果：网页回复 / 关单时用来判断是否真的发出去了 */
+export type DirectMessageStatus =
+  | "sent"
+  | "failed"
+  | "unavailable"
+  | "forbidden"
+  | "timeout";
+
+export interface DirectMessageResult {
+  status: DirectMessageStatus;
+  /** 失败原因（平台报错 / 额度用尽 / 权限不足等） */
+  error?: string;
+}
+
+export interface DirectMessageDispatchResult extends DirectMessageResult {
+  /** 是否成功进入发送队列 */
+  queued: boolean;
+}
+
 /** 控制台 / 插件推给群里的普通消息（走同一套安全队列） */
 export interface OutboundMessage {
   channelId: string;
@@ -149,6 +168,8 @@ export interface OutboundMessage {
   buttons?: OutboundButton[];
   /** 日志里显示的名字，如「工单 #12 回复」 */
   label: string;
+  /** 发送结束后的回调（等待真实发送结果用） */
+  onResult?: (result: DirectMessageResult) => void;
 }
 
 /** 控制台明细抽屉用：快照行 + 操作结果 */

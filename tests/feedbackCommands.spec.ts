@@ -152,7 +152,7 @@ function createHarness(
       return true;
     },
     feedbackPageUrl() {
-      return "https://klei.vip/feedbacks";
+      return "https://klei.vip/feedback";
     },
     enqueueDirectMessage(message: any) {
       if (options.enqueueThrows) throw new Error("queue boom");
@@ -598,11 +598,14 @@ describe("feedback 每日工单提醒", () => {
     assert.ok(!text.includes("#4 ·"), "已关闭的工单不再提醒");
     assert.ok(text.includes("`反馈列表`"), "提示用短别名");
     assert.ok(text.includes("`反馈详情 <工单号>`"));
+    assert.ok(text.includes("🌐 网页处理：https://klei.vip/feedback"));
     assert.deepEqual(
-      direct[0].buttons?.map((button: any) => button.text),
-      ["/反馈列表"],
-      "QQ 下附带「反馈列表」指令按钮",
+      direct[0].buttons?.map((button: any) => button.label),
+      ["📋 反馈列表", "🌐 网页处理"],
+      "QQ 下附带「反馈列表」与「网页处理」按钮",
     );
+    assert.equal(direct[0].buttons?.[1]?.type, "link");
+    assert.equal(direct[0].buttons?.[1]?.href, "https://klei.vip/feedback");
   });
 
   it("没有未关闭工单时仍推送一条汇总", async () => {
@@ -658,7 +661,7 @@ describe("feedback 命令：主动消息权限提示", () => {
     const button = findElement(reply, "button");
     assert.ok(button, "应附带反馈页链接按钮");
     assert.equal(button.attrs.type, "link");
-    assert.equal(button.attrs.href, "https://klei.vip/feedbacks");
+    assert.equal(button.attrs.href, "https://klei.vip/feedback");
   });
 
   it("已开启主动消息时回普通卡片（无警告，带查看进度按钮）", async () => {
@@ -676,8 +679,11 @@ describe("feedback 命令：主动消息权限提示", () => {
     const group = findElement(reply, "button-group");
     assert.deepEqual(
       group.children.map((button: any) => button.attrs.text),
-      ["/反馈详情 1"],
+      ["/反馈详情 1", undefined],
     );
+    assert.equal(group.children[1].attrs.type, "link");
+    assert.equal(group.children[1].attrs.href, "https://klei.vip/feedback/t/1");
+    assert.ok(text.includes("网页查看"), "应提醒可以去工单网页查看");
   });
 
   it("权限查询失败时按可用处理（不误报）", async () => {
@@ -863,8 +869,12 @@ describe("feedback 命令：列表与详情", () => {
     assert.ok(group, "QQ 下应附详情按钮");
     assert.deepEqual(
       group.children.map((button: any) => button.attrs.text),
-      ["/反馈详情 1", "/反馈详情 2"],
+      ["/反馈详情 1", "/反馈详情 2", undefined],
+      "详情按钮 + 网页处理跳转按钮",
     );
+    assert.equal(group.children[2].attrs.type, "link");
+    assert.equal(group.children[2].attrs.href, "https://klei.vip/feedback");
+    assert.ok(text.includes("🌐 网页处理：https://klei.vip/feedback"));
   });
 
   it("提交者可以查看自己的工单（MD + 补充按钮）", async () => {

@@ -112,13 +112,17 @@ export async function pushDailyReport(
       return;
     }
 
-    const text = formatFeedbackDailyReport({
+    const pageUrl = ctx.oniSync.feedbackPageUrl();
+    const reportText = formatFeedbackDailyReport({
       platform: config.notifyBotPlatform || "qq",
       openTotal: digest.openTotal,
       pendingTotal: digest.pendingTotal,
       recentTotal: digest.recentTotal,
       items: digest.entries,
     });
+    const text = pageUrl
+      ? `${reportText}\n\n🌐 网页处理：${pageUrl}`
+      : reportText;
 
     let queued = 0;
     for (const channelId of channels) {
@@ -135,6 +139,15 @@ export async function pushDailyReport(
                     text: "/反馈列表",
                     primary: true,
                   },
+                  ...(pageUrl
+                    ? [
+                        {
+                          label: "🌐 网页处理",
+                          type: "link" as const,
+                          href: pageUrl,
+                        },
+                      ]
+                    : []),
                 ]
               : undefined,
           label: "每日工单提醒",
