@@ -663,7 +663,13 @@ img { max-width: 100%; }
     0 1px 2px rgba(15, 23, 42, 0.28);
   text-shadow: 0 1px 1px rgba(0, 0, 0, 0.25);
 }
-.role-badge.admin { color: #58b7ff; }
+.role-badge.admin {
+  color: #fff;
+  background: linear-gradient(180deg, #ffd970 0%, #f7b731 52%, #d99112 100%);
+  border-color: #b7790a;
+  box-shadow: 0 2px 0 #9a6306, 0 3px 6px rgba(120, 70, 0, 0.22),
+    inset 0 1px 0 rgba(255, 255, 255, 0.55);
+}
 .role-badge.wiki { color: #58b7ff; }
 .role-badge.user {
   color: #cbd5e1;
