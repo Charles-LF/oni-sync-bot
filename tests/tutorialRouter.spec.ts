@@ -1333,6 +1333,16 @@ describe("tutorial/router 知识库模式", () => {
     assert.ok(kbHtml.includes("进阶篇"));
     assert.ok(kbHtml.includes("基础电力"));
     assert.ok(kbHtml.includes("进阶电力"));
+    assert.ok(kbHtml.includes('class="kb-tree-card"'), "左侧目录应使用独立滚动卡片");
+    assert.ok(kbHtml.includes('id="kb-tree-toggle"'), "左侧目录应提供折叠按钮");
+    assert.ok(kbHtml.includes("展开目录"));
+    assert.ok(kbHtml.includes("overflow-y: auto"), "目录容器应独立纵向滚动");
+    assert.ok(kbHtml.includes("(max-width: 960px)"), "移动端应检测窄屏并默认折叠");
+    assert.ok(kbHtml.includes('href="/feedback"'), "教程页面应能跳回工单页");
+    const kbScripts = [...kbHtml.matchAll(/<script>\n([\s\S]*?)\n<\/script>/g)];
+    for (const script of kbScripts) {
+      assert.doesNotThrow(() => new Function(script[1]), "知识库页脚本语法应正确");
+    }
 
     const article = await ctx.call("GET", "/tutorials/:slug", {
       params: { slug: docA.slug },
@@ -1341,6 +1351,12 @@ describe("tutorial/router 知识库模式", () => {
     assert.ok(articleHtml.includes('class="doc-shell"'));
     assert.ok(articleHtml.includes("基础篇"));
     assert.ok(articleHtml.includes('href="/tutorial/kb/' + library.id + '"'));
+    assert.ok(articleHtml.includes('id="kb-tree-toggle"'), "文档页目录同样支持折叠");
+    assert.ok(articleHtml.includes('href="/feedback"'), "文档页应能跳回工单页");
+    const articleScripts = [...articleHtml.matchAll(/<script>\n([\s\S]*?)\n<\/script>/g)];
+    for (const script of articleScripts) {
+      assert.doesNotThrow(() => new Function(script[1]), "文档页脚本语法应正确");
+    }
 
     const moved = await ctx.call("POST", "/api/tutorial/libraries/move-doc", {
       cookie,
@@ -1376,6 +1392,12 @@ describe("tutorial/router 知识库模式", () => {
     assert.ok(editorHtml.includes("onTocDragStart"), "目录整理应支持拖动");
     assert.ok(editorHtml.includes("toc-drag-handle"));
     assert.ok(editorHtml.includes("toc-root-drop"), "支持拖到最外层");
+    assert.ok(editorHtml.includes('id="move-modal"'), "整理目录应提供移动到分组弹窗");
+    assert.ok(editorHtml.includes("移动文档到分组"));
+    assert.ok(editorHtml.includes("openMoveModal"));
+    assert.ok(editorHtml.includes("moveTocNodeToGroup"));
+    assert.ok(editorHtml.includes("移动到指定分组"));
+    assert.ok(editorHtml.includes('href="/feedback"'), "编辑器应能跳回工单页");
     const editorScript = /<script>\n([\s\S]*?)\n<\/script>/.exec(editorHtml);
     assert.ok(editorScript);
     assert.doesNotThrow(() => new Function(editorScript![1]), "知识库编辑器脚本语法应正确");
@@ -2004,6 +2026,8 @@ describe("tutorial/router 管理员语雀导入", () => {
     assert.ok(pageHtml.includes('id="yuque-library"'));
     assert.ok(pageHtml.includes('id="yuque-group"'));
     assert.ok(pageHtml.includes('id="yuque-sources"'));
+    assert.ok(pageHtml.includes('id="yuque-tag"'), "语雀导入页应提供默认标签输入框");
+    assert.ok(pageHtml.includes('value="语雀"'), "默认标签输入框预填语雀");
     assert.ok(pageHtml.includes("转载文章"));
     assert.ok(pageHtml.includes(library.id));
     const pageScripts = [...pageHtml.matchAll(/<script>\n([\s\S]*?)\n<\/script>/g)];
@@ -2120,6 +2144,7 @@ describe("tutorial/router 管理员语雀导入", () => {
           libraryId: library.id,
           groupId: "group-reprint",
           cookies: "yuque=test-cookie",
+          tag: "  语雀   导入  ",
         },
       });
       assert.equal(created.status, 200);
@@ -2134,6 +2159,7 @@ describe("tutorial/router 管理员语雀导入", () => {
       assert.equal(tutorialA!.source, docA.sourceUrl);
       assert.equal(tutorialA!.library, library.id);
       assert.equal(tutorialA!.author, "admin-1");
+      assert.deepEqual(tutorialA!.tags, ["语雀 导入"], "导入时应写入规范化后的默认标签");
       assert.equal(tutorialA!.title, "文档 A");
       assert.ok(tutorialA!.body.includes("正文 A"));
       assert.ok(tutorialA!.body.includes('<font style="background-color:#FBDE28;">高亮</font>'));
@@ -2172,11 +2198,14 @@ describe("tutorial/router 管理员语雀导入", () => {
           doc: { ...previewAgain.sources[0].docs[0], existingSlug: slugA },
           libraryId: library.id,
           groupId: "group-reprint",
+          tag: "语雀 导入",
         },
       });
       assert.equal(updated.status, 200);
       assert.equal(JSON.parse(String(updated.body)).action, "updated");
-      assert.ok((await ctx.storage.readBySlug(slugA))!.body.includes("正文 A2"));
+      const updatedA = await ctx.storage.readBySlug(slugA);
+      assert.ok(updatedA!.body.includes("正文 A2"));
+      assert.deepEqual(updatedA!.tags, ["语雀 导入"], "更新草稿时重复标签不重复追加");
       libNow = await ctx.storage.getLibrary(library.id);
       group = libNow!.toc.find(
         (node: any) => node.type === "group" && node.id === "group-reprint",
@@ -2227,7 +2256,13 @@ describe("tutorial/router 管理员语雀导入", () => {
         },
       });
       assert.equal(createdB.status, 200);
-      assert.equal(JSON.parse(String(createdB.body)).action, "created");
+      const createdBData = JSON.parse(String(createdB.body));
+      assert.equal(createdBData.action, "created");
+      assert.deepEqual(
+        (await ctx.storage.readBySlug(createdBData.slug))!.tags,
+        [],
+        "未填写默认标签时不应添加标签",
+      );
       libNow = await ctx.storage.getLibrary(library.id);
       group = libNow!.toc.find(
         (node: any) => node.type === "group" && node.id === "group-reprint",

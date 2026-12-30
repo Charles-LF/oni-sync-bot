@@ -1004,13 +1004,20 @@ body.lightbox-open { overflow: hidden; }
 .kb-tree-card {
   position: sticky;
   top: 84px;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 100px);
+  overflow: hidden;
   background: var(--card);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 16px;
   min-width: 0;
 }
+.kb-tree-card.collapsed { max-height: none; }
+.kb-tree-card.collapsed .kb-tree { display: none; }
 .kb-tree-head {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1020,7 +1027,33 @@ body.lightbox-open { overflow: hidden; }
   font-weight: 700;
 }
 .kb-tree-head a { font-weight: 500; font-size: 12px; }
-.kb-tree { display: grid; gap: 2px; }
+.kb-tree-head-right { display: inline-flex; align-items: center; gap: 8px; font-weight: 400; }
+.kb-tree-toggle {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--text-soft);
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 1.5;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.kb-tree-toggle:hover { border-color: var(--accent); color: var(--accent); }
+.kb-tree {
+  display: grid;
+  gap: 2px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+  overscroll-behavior: contain;
+}
+.kb-tree::-webkit-scrollbar { width: 6px; }
+.kb-tree::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
+.kb-tree::-webkit-scrollbar-track { background: transparent; }
 .kb-group { margin: 2px 0; }
 .kb-group > summary {
   cursor: pointer;
@@ -1365,7 +1398,8 @@ body.lightbox-open { overflow: hidden; }
 .unread-dot { color: var(--danger); font-weight: 600; }
 @media (max-width: 960px) {
   .kb-layout, .doc-shell { grid-template-columns: 1fr; }
-  .kb-tree-card { position: static; }
+  .kb-tree-card { position: static; max-height: none; }
+  .kb-tree-card:not(.collapsed) .kb-tree { max-height: 58vh; }
   .doc-shell .article-layout { grid-template-columns: 1fr; }
   .kb-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
@@ -1383,7 +1417,8 @@ body.lightbox-open { overflow: hidden; }
 @media (max-width: 720px) {
   .site-header-inner { padding: 10px 14px; gap: 10px; }
   .brand { font-size: 18px; gap: 4px; }
-  .site-nav { gap: 10px; }
+  .site-nav { gap: 10px; flex: 0 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  .site-nav::-webkit-scrollbar { display: none; }
   .site-nav a { font-size: 13px; }
   .site-nav .nav-secondary { display: none; }
   .site-nav .nav-cta { padding: 5px 10px; }
@@ -1430,6 +1465,7 @@ ${options.extraHead ?? ""}
     <nav class="site-nav">
       <a href="/tutorials">全部文章</a>
       <a href="/tutorial/kbs">知识库</a>
+      <a href="/feedback">工单</a>
       ${options.isAdmin ? `<a class="nav-secondary" href="/tutorial/admin">管理后台</a>` : ""}
       ${options.isAdmin ? `<a class="nav-secondary" href="/tutorial/admin/banned">封禁用户</a>` : ""}
       <a href="/tutorial/messages">站内信${options.unreadMessages && options.unreadMessages > 0 ? ` <span class="nav-badge">${options.unreadMessages > 99 ? "99+" : options.unreadMessages}</span>` : ""}</a>
@@ -2043,6 +2079,33 @@ ${paginationHtml}`;
   });
 }
 
+/** 左侧知识库目录：手机端默认折叠，桌面端展开；可手动收起/展开 */
+function renderKbTreeScript(): string {
+  return `<script>
+(function () {
+  "use strict";
+  var card = document.getElementById("kb-tree-card");
+  var toggle = document.getElementById("kb-tree-toggle");
+  if (!card || !toggle) return;
+  var media = window.matchMedia ? window.matchMedia("(max-width: 960px)") : null;
+  function setCollapsed(collapsed) {
+    card.classList.toggle("collapsed", collapsed);
+    toggle.textContent = collapsed ? "展开目录" : "收起目录";
+    toggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  }
+  if (media && media.matches) setCollapsed(true);
+  toggle.addEventListener("click", function () {
+    setCollapsed(!card.classList.contains("collapsed"));
+  });
+  if (media) {
+    var onChange = function (event) { setCollapsed(event.matches); };
+    if (media.addEventListener) media.addEventListener("change", onChange);
+    else if (media.addListener) media.addListener(onChange);
+  }
+})();
+</script>`;
+}
+
 function renderKbTree(
   toc: LibraryTocNode[],
   docsBySlug: Map<string, TutorialCard>,
@@ -2133,12 +2196,19 @@ export function renderKbPage(options: KbPageOptions): string {
   </div>
 </section>
 <div class="kb-layout">
-  <aside class="kb-tree-card">
-    <div class="kb-tree-head"><span>目录</span><span class="muted">${docs.length} 篇</span></div>
+  <aside class="kb-tree-card" id="kb-tree-card">
+    <div class="kb-tree-head">
+      <span>目录</span>
+      <span class="kb-tree-head-right">
+        <span class="muted">${docs.length} 篇</span>
+        <button type="button" class="kb-tree-toggle" id="kb-tree-toggle" aria-expanded="true">收起目录</button>
+      </span>
+    </div>
     <div class="kb-tree">${treeHtml || '<span class="side-note">暂无已发布文档</span>'}</div>
   </aside>
   <section>${docListHtml}</section>
-</div>`;
+</div>
+${renderKbTreeScript()}`;
 
   return renderLayout({
     title: `${library.name} - 缺氧知识库`,
@@ -2408,11 +2478,18 @@ export function renderArticlePage(
   }
 </div>`;
 
+  const kbTreeScript = library && libraryTree ? renderKbTreeScript() : "";
   const fullArticle =
     library && libraryTree
       ? `<div class="doc-shell">
-  <aside class="kb-tree-card">
-    <div class="kb-tree-head"><a href="/tutorial/kb/${encodeURIComponent(library.id)}">${escapeHtml(library.name)}</a><span class="muted">目录</span></div>
+  <aside class="kb-tree-card" id="kb-tree-card">
+    <div class="kb-tree-head">
+      <a href="/tutorial/kb/${encodeURIComponent(library.id)}">${escapeHtml(library.name)}</a>
+      <span class="kb-tree-head-right">
+        <span class="muted">目录</span>
+        <button type="button" class="kb-tree-toggle" id="kb-tree-toggle" aria-expanded="true">收起目录</button>
+      </span>
+    </div>
     <div class="kb-tree">${libraryTree}</div>
   </aside>
   <div>${topNav}${articleLayoutHtml}</div>
@@ -2689,6 +2766,7 @@ export function renderArticlePage(
   }
 })();
 </script>
+${kbTreeScript}
 ${commentScript}
 ${adminModalHtml}`;
 
@@ -3714,6 +3792,10 @@ export function renderYuqueImportPage(options: YuqueImportPageOptions): string {
       <label for="yuque-sources">语雀知识库地址（每行一个，可填写多个不同作者的知识库）</label>
       <textarea id="yuque-sources" class="yuque-textarea" placeholder="https://www.yuque.com/yuqueyonghu13r9wj/vtg04u"></textarea>
     </div>
+    <div class="yuque-field">
+      <label for="yuque-tag">默认标签（可选，统一加到导入的文章，留空则不加）</label>
+      <input id="yuque-tag" class="select-input" type="text" maxlength="40" value="语雀" placeholder="例如：语雀">
+    </div>
     <details class="yuque-cookie">
       <summary>可选：语雀 Cookie（公开知识库留空即可；请求频繁被 400/500 或登录可见源时填写，仅本次使用不保存）</summary>
       <div class="yuque-cookie-help">
@@ -3745,6 +3827,7 @@ export function renderYuqueImportPage(options: YuqueImportPageOptions): string {
     library: document.getElementById("yuque-library"),
     group: document.getElementById("yuque-group"),
     sources: document.getElementById("yuque-sources"),
+    tag: document.getElementById("yuque-tag"),
     cookies: document.getElementById("yuque-cookies"),
     previewBtn: document.getElementById("yuque-preview-btn"),
     importBtn: document.getElementById("yuque-import-btn"),
@@ -3865,6 +3948,10 @@ export function renderYuqueImportPage(options: YuqueImportPageOptions): string {
     return els.cookies ? String(els.cookies.value || "").trim() : "";
   }
 
+  function getDefaultTag() {
+    return els.tag ? String(els.tag.value || "").replace(/\\s+/g, " ").trim().slice(0, 40) : "";
+  }
+
   function requestJson(url, body) {
     return fetch(url, {
       method: "POST",
@@ -3962,6 +4049,7 @@ export function renderYuqueImportPage(options: YuqueImportPageOptions): string {
     var libraryId = els.library.value;
     var groupId = els.group.value;
     var cookies = getCookies();
+    var defaultTag = getDefaultTag();
     var docs = [];
     (previewState.sources || []).forEach(function (source) {
       if (source.error) return;
@@ -4025,7 +4113,8 @@ export function renderYuqueImportPage(options: YuqueImportPageOptions): string {
         },
         libraryId: libraryId,
         groupId: groupId,
-        cookies: cookies
+        cookies: cookies,
+        tag: defaultTag
       }).then(function (data) {
         if (data.action === "created") {
           created++;

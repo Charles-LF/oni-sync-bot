@@ -687,6 +687,7 @@ a:hover { text-decoration: underline; }
   </div>
   <div class="topbar-right">
     <a class="nav-link" href="/tutorial/kbs" target="_blank" rel="noopener">知识库广场 ↗</a>
+    <a class="nav-link" href="/feedback" target="_blank" rel="noopener">工单 ↗</a>
     <a class="nav-link" href="/tutorial/messages">站内信${options.unreadMessages && options.unreadMessages > 0 ? ` <span class="nav-badge">${options.unreadMessages > 99 ? "99+" : options.unreadMessages}</span>` : ""}</a>
     ${options.isAdmin ? `<a class="nav-link" href="/tutorial/admin" target="_blank" rel="noopener">管理后台 ↗</a>` : ""}
     <form class="logout-form nav-link" method="post" action="/tutorial/logout"><button type="submit" class="logout-btn" title="退出当前账号">退出登录</button></form>
@@ -714,7 +715,7 @@ a:hover { text-decoration: underline; }
     </div>
     <div id="toc-tree" class="article-list toc-tree"></div>
     <div class="side-foot">
-      <a href="/tutorial/trash">个人回收站</a> · <a href="/tutorial/kbs" target="_blank" rel="noopener">知识库广场 ↗</a>
+      <a href="/tutorial/trash">个人回收站</a> · <a href="/feedback">工单</a> · <a href="/tutorial/kbs" target="_blank" rel="noopener">知识库广场 ↗</a>
       <form class="side-logout" method="post" action="/tutorial/logout"><button type="submit">退出登录</button></form>
     </div>
   </aside>
@@ -858,6 +859,22 @@ a:hover { text-decoration: underline; }
     </div>
   </div>
 </div>
+<div id="move-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="move-modal-title">
+  <div class="modal-backdrop" id="move-modal-backdrop"></div>
+  <div class="modal-card">
+    <h2 id="move-modal-title">移动文档到分组</h2>
+    <p class="modal-hint" id="move-modal-hint">选择目标分组，文档会移动到该分组的末尾；选择顶层目录表示移出分组。</p>
+    <div class="modal-field">
+      <label for="move-group-select">目标分组</label>
+      <select id="move-group-select" class="select-input"></select>
+    </div>
+    <div id="move-modal-error" class="modal-error hidden"></div>
+    <div class="modal-actions">
+      <button type="button" id="move-modal-cancel" class="btn">取消</button>
+      <button type="button" id="move-modal-save" class="btn primary">移动</button>
+    </div>
+  </div>
+</div>
 <footer class="editor-footer">
   <a href="/tutorial/terms" target="_blank" rel="noopener">用户协议</a>
   <span>·</span>
@@ -915,6 +932,7 @@ a:hover { text-decoration: underline; }
     groupModalMode: "create",
     groupModalId: "",
     groupModalParentId: "",
+    moveModalNodeId: "",
     dragNodeId: "",
     ban: INITIAL_BAN
   };
@@ -993,7 +1011,14 @@ a:hover { text-decoration: underline; }
     groupNameInput: $("group-name-input"),
     groupModalError: $("group-modal-error"),
     groupModalCancel: $("group-modal-cancel"),
-    groupModalSave: $("group-modal-save")
+    groupModalSave: $("group-modal-save"),
+    moveModal: $("move-modal"),
+    moveModalBackdrop: $("move-modal-backdrop"),
+    moveModalHint: $("move-modal-hint"),
+    moveGroupSelect: $("move-group-select"),
+    moveModalError: $("move-modal-error"),
+    moveModalCancel: $("move-modal-cancel"),
+    moveModalSave: $("move-modal-save")
   };
 
   els.userName.textContent = DISPLAY_NAME;
@@ -1490,10 +1515,8 @@ a:hover { text-decoration: underline; }
         controls.appendChild(makeMoveButton("改", "重命名分组", function () { openGroupModal("rename", node.id); }));
         controls.appendChild(makeMoveButton("删", "删除分组（组内文档移到上一层）", function () { deleteTocGroup(node.id); }, true));
       } else {
-        controls.appendChild(makeMoveButton("开", "打开文档", function () {
-          state.editingToc = false;
-          renderTocEditButton();
-          void openArticle(node.slug);
+        controls.appendChild(makeMoveButton("移", "移动到指定分组", function () {
+          openMoveModal(node.id);
         }));
       }
       row.appendChild(controls);
@@ -1528,7 +1551,7 @@ a:hover { text-decoration: underline; }
       if (!state.tocDraft) state.tocDraft = cloneToc(lib.toc);
       var manageHint = document.createElement("div");
       manageHint.className = "toc-manage-hint";
-      manageHint.textContent = "按住 ⋮⋮ 拖动排序；拖到分组上移入，拖到底部移到最外层；也可以使用按钮。";
+      manageHint.textContent = "按住 ⋮⋮ 拖动排序；拖到分组上移入，拖到底部移到最外层；也可以点「移」选择目标分组。";
       els.list.appendChild(manageHint);
       if (!state.tocDraft.length) {
         var emptyManage = document.createElement("div");
@@ -1799,7 +1822,7 @@ a:hover { text-decoration: underline; }
       if (node.type !== "group") return;
       var indent = "";
       for (var i = 0; i < depth; i++) indent += "　";
-      out.push({ id: node.id, label: indent + "📁 " + node.title });
+      out.push({ id: node.id, label: indent + "📁 " + node.title, depth: depth });
       collectGroupOptions(node.children || [], depth + 1, out);
     });
   }
@@ -1890,6 +1913,112 @@ a:hover { text-decoration: underline; }
     }
     closeGroupModal();
     persistTocDraft();
+  }
+
+  function setMoveModalError(text) {
+    if (!text) {
+      els.moveModalError.textContent = "";
+      els.moveModalError.classList.add("hidden");
+      return;
+    }
+    els.moveModalError.textContent = text;
+    els.moveModalError.classList.remove("hidden");
+  }
+
+  function openMoveModal(nodeId) {
+    if (state.unauthorized) return;
+    var lib = currentLibrary();
+    if (!lib) return;
+    if (!state.editingToc) state.tocDraft = cloneToc(lib.toc);
+    var node = findTocNode(state.tocDraft, nodeId);
+    if (!node || node.type !== "doc") return;
+    var path = findTocPath(state.tocDraft, nodeId);
+    var currentParentId = path && path.parentGroup ? path.parentGroup.id : "";
+    state.moveModalNodeId = nodeId;
+    els.moveGroupSelect.textContent = "";
+    var rootOpt = document.createElement("option");
+    rootOpt.value = "";
+    rootOpt.textContent = "顶层目录（移出分组）";
+    els.moveGroupSelect.appendChild(rootOpt);
+    var options = [];
+    collectGroupOptions(state.tocDraft || [], 0, options);
+    options.filter(function (opt) { return typeof opt.depth !== "number" || opt.depth <= 2; })
+      .forEach(function (opt) {
+        var el = document.createElement("option");
+        el.value = opt.id;
+        el.textContent = opt.label;
+        els.moveGroupSelect.appendChild(el);
+      });
+    els.moveGroupSelect.value = currentParentId;
+    var item = null;
+    for (var i = 0; i < state.list.length; i++) {
+      if (state.list[i].slug === node.slug) { item = state.list[i]; break; }
+    }
+    var title = item ? (item.title || node.slug) : node.slug;
+    if (els.moveModalHint) {
+      els.moveModalHint.textContent = "选择目标分组：文档「" + title + "」会移动到该分组末尾；选择顶层目录表示移出分组。";
+    }
+    setMoveModalError("");
+    els.moveModal.classList.remove("hidden");
+    setTimeout(function () { els.moveGroupSelect.focus(); }, 30);
+  }
+
+  function closeMoveModal() {
+    els.moveModal.classList.add("hidden");
+    state.moveModalNodeId = "";
+    setMoveModalError("");
+  }
+
+  function moveTocNodeToGroup(nodeId, groupId) {
+    if (!state.tocDraft) return false;
+    var path = findTocPath(state.tocDraft, nodeId);
+    if (!path) return false;
+    var node = path.node;
+    if (node.type === "group" && groupId && nodeContainsId(node, groupId)) {
+      return false;
+    }
+    var backup = cloneToc(state.tocDraft);
+    path.list.splice(path.index, 1);
+    if (groupId) {
+      var target = findTocNode(state.tocDraft, groupId);
+      if (!target || target.type !== "group") {
+        state.tocDraft = backup;
+        return false;
+      }
+      target.children = target.children || [];
+      target.children.push(node);
+    } else {
+      state.tocDraft.push(node);
+    }
+    if (maxTocDepth(state.tocDraft) > 4) {
+      state.tocDraft = backup;
+      return false;
+    }
+    persistTocDraft();
+    return true;
+  }
+
+  function saveMoveModal() {
+    if (!state.tocDraft || !state.moveModalNodeId) return;
+    var nodeId = state.moveModalNodeId;
+    var targetGroupId = els.moveGroupSelect ? els.moveGroupSelect.value : "";
+    var path = findTocPath(state.tocDraft, nodeId);
+    if (!path) {
+      setMoveModalError("文档不存在，请刷新后重试");
+      return;
+    }
+    var currentParentId = path.parentGroup ? path.parentGroup.id : "";
+    if (currentParentId === targetGroupId) {
+      closeMoveModal();
+      showNotice("文档已经在目标分组中。");
+      return;
+    }
+    if (!moveTocNodeToGroup(nodeId, targetGroupId)) {
+      setMoveModalError("无法移动到该分组（目录最多支持 4 层）");
+      return;
+    }
+    closeMoveModal();
+    showNotice("已移动到目标分组。");
   }
 
   function nodeContainsId(node, id) {
@@ -2930,7 +3059,7 @@ a:hover { text-decoration: underline; }
       state.tocDraft = cloneToc(currentLibrary().toc);
       els.listSearch.value = "";
       state.listSearch = "";
-      showNotice("整理目录：使用 ↑ ↓ 调整顺序，→ 移入上一个分组，← 移出分组。");
+      showNotice("整理目录：可拖动排序，或使用 ↑ ↓ → ← 与「移」按钮选择目标分组。");
     } else {
       if (state.tocDirty) flushTocSave();
       syncCurrentLibrary();
@@ -2943,6 +3072,7 @@ a:hover { text-decoration: underline; }
     if (!els.banModal.classList.contains("hidden")) { closeBanModal(); return true; }
     if (!els.kbModal.classList.contains("hidden")) { closeKbModal(); return true; }
     if (!els.groupModal.classList.contains("hidden")) { closeGroupModal(); return true; }
+    if (!els.moveModal.classList.contains("hidden")) { closeMoveModal(); return true; }
     if (!els.publishModal.classList.contains("hidden")) { closePublishModal(); return true; }
     return false;
   }
@@ -2979,6 +3109,9 @@ a:hover { text-decoration: underline; }
   els.groupModalCancel.addEventListener("click", closeGroupModal);
   els.groupModalBackdrop.addEventListener("click", closeGroupModal);
   els.groupModalSave.addEventListener("click", saveGroupModal);
+  els.moveModalCancel.addEventListener("click", closeMoveModal);
+  els.moveModalBackdrop.addEventListener("click", closeMoveModal);
+  els.moveModalSave.addEventListener("click", saveMoveModal);
   els.publishModalCancel.addEventListener("click", closePublishModal);
   els.publishModalBackdrop.addEventListener("click", closePublishModal);
   els.publishModalConfirm.addEventListener("click", confirmPublish);

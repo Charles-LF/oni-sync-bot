@@ -2025,6 +2025,10 @@ export function registerTutorialRoutes(
       }
       const existingSlug =
         typeof doc.existingSlug === "string" ? doc.existingSlug.trim() : "";
+      const defaultTag =
+        typeof body.tag === "string"
+          ? body.tag.replace(/\s+/g, " ").trim().slice(0, 40)
+          : "";
       const cookies = parseCookiesInput(body.cookies);
       const target = await resolveYuqueTarget(body.libraryId, body.groupId);
 
@@ -2090,11 +2094,16 @@ export function registerTutorialRoutes(
       }
 
       if (existing) {
+        const tags = [...(existing.tags || [])];
+        if (defaultTag && !tags.includes(defaultTag) && tags.length < 20) {
+          tags.push(defaultTag);
+        }
         const saved = await storage.save({
           slug: existing.slug,
           author: existing.author,
           authorName: existing.authorName,
           title,
+          tags,
           body: markdown,
           origin: "reprint",
           source: sourceUrl,
@@ -2112,6 +2121,7 @@ export function registerTutorialRoutes(
         author: target.library.owner,
         authorName: target.library.ownerName || target.library.owner,
         title,
+        tags: defaultTag ? [defaultTag] : [],
         body: markdown,
         library: target.library.id,
         parentId: target.group.id,
