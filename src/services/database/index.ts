@@ -542,8 +542,8 @@ export class DatabaseService {
   }
 
   async setConfig(key: string, value: string): Promise<void> {
-    this.configCache.set(key, value);
     await this.ctx.database.upsert("sync_config", [{ key, value }]);
+    this.configCache.set(key, value);
   }
 
   /** recentchanges 的查询起点（毫秒）；从未跑过返回 undefined */

@@ -1300,6 +1300,21 @@ a:hover { text-decoration: underline; }
     return max;
   }
 
+  function tocDepthInvalid(toc) {
+    var invalid = false;
+    function visit(nodes, depth) {
+      (nodes || []).forEach(function (node) {
+        if (depth > 4) invalid = true;
+        if (node.type === "group") {
+          if (depth >= 4) invalid = true;
+          visit(node.children || [], depth + 1);
+        }
+      });
+    }
+    visit(toc || [], 1);
+    return invalid;
+  }
+
   function makeNodeId() {
     return "n" + Date.now().toString(36) + Math.floor(Math.random() * 1e9).toString(36);
   }
@@ -1645,7 +1660,7 @@ a:hover { text-decoration: underline; }
     var node = path.list.splice(path.index, 1)[0];
     prev.children = prev.children || [];
     prev.children.push(node);
-    if (maxTocDepth(state.tocDraft) > 4) {
+    if (tocDepthInvalid(state.tocDraft)) {
       prev.children.pop();
       path.list.splice(path.index, 0, node);
       showNotice("目录最多支持 4 层");
@@ -1902,7 +1917,7 @@ a:hover { text-decoration: underline; }
         }
         parent.children = parent.children || [];
         parent.children.push(newGroup);
-        if (maxTocDepth(state.tocDraft) > 4) {
+        if (tocDepthInvalid(state.tocDraft)) {
           parent.children.pop();
           setGroupModalError("目录最多支持 4 层，不能继续嵌套分组");
           return;
@@ -1990,7 +2005,7 @@ a:hover { text-decoration: underline; }
     } else {
       state.tocDraft.push(node);
     }
-    if (maxTocDepth(state.tocDraft) > 4) {
+    if (tocDepthInvalid(state.tocDraft)) {
       state.tocDraft = backup;
       return false;
     }
@@ -2067,7 +2082,7 @@ a:hover { text-decoration: underline; }
       var insertIndex = targetPath.index + (position === "after" ? 1 : 0);
       targetPath.list.splice(insertIndex, 0, dragged);
     }
-    if (maxTocDepth(state.tocDraft) > 4) {
+    if (tocDepthInvalid(state.tocDraft)) {
       state.tocDraft = backup;
       showNotice("目录最多支持 4 层");
       renderTree();
@@ -2747,14 +2762,16 @@ a:hover { text-decoration: underline; }
       return;
     }
     var before = state.dirty ? saveNow(false) : Promise.resolve();
+    var unpublishSlug = state.current.slug;
     els.publishBtn.disabled = true;
     before.then(function () {
       if (state.dirty) throw new Error("当前内容尚未保存成功，请稍后再试");
       return api("/api/tutorial/publish", {
         method: "POST",
-        body: { slug: state.current.slug, published: false }
+        body: { slug: unpublishSlug, published: false }
       });
     }).then(function (data) {
+      if (!state.current || state.current.slug !== unpublishSlug) return;
       state.current.published = !!data.tutorial.published;
       state.current.updated = data.tutorial.updated;
       updateListFromTutorial(data.tutorial);

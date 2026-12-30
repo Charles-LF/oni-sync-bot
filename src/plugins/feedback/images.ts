@@ -137,16 +137,61 @@ function normalizeImageSrc(raw: unknown): string {
   return `https://${src}`;
 }
 
+function isPrivateIpv4(host: string): boolean {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!match) return false;
+  const parts = match.slice(1).map(Number);
+  if (parts.some((part) => part < 0 || part > 255)) return true;
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
 function isPrivateHost(hostname: string): boolean {
-  const host = hostname.toLowerCase();
+  let host = String(hostname ?? "").trim().toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+  host = host.replace(/\.+$/, "");
   if (!host) return true;
-  if (host === "localhost" || host.endsWith(".localhost")) return true;
-  if (host === "::1" || host === "[::1]" || host.endsWith(".local")) return true;
-  if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host)) {
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local")
+  ) {
     return true;
   }
-  if (/^169\.254\./.test(host)) return true;
-  if (/^172\.(1[6-9]|2\d|3[01])\./.test(host)) return true;
+  if (host.includes(":")) {
+    if (host === "::" || host === "::1") return true;
+    const mapped = /^::ffff:(.+)$/.exec(host);
+    if (mapped) {
+      const rest = mapped[1];
+      if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(rest)) {
+        return isPrivateIpv4(rest);
+      }
+      const groups = rest.split(":");
+      if (groups.length === 2) {
+        const hi = parseInt(groups[0], 16);
+        const lo = parseInt(groups[1], 16);
+        if (Number.isFinite(hi) && Number.isFinite(lo)) {
+          const ip = [hi >> 8, hi & 0xff, lo >> 8, lo & 0xff].join(".");
+          return isPrivateIpv4(ip);
+        }
+      }
+      return true;
+    }
+    const first = parseInt(host.split(":")[0] || "0", 16);
+    if (Number.isFinite(first)) {
+      if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+      if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+      if ((first & 0xff00) === 0xff00) return true; // multicast
+    }
+    return false;
+  }
+  if (isPrivateIpv4(host)) return true;
   return false;
 }
 
@@ -400,7 +445,7 @@ export class FeedbackImageStore {
     }
     let removed = 0;
     for (const entry of entries) {
-      if (!entry.isFile || !entry.isFile()) continue;
+      if (typeof entry.isFile !== "function" || !entry.isFile()) continue;
       const file = String(entry.name || "");
       if (!isValidFeedbackImageFile(file) || referenced.has(file)) continue;
       const path = this.pathFor(file);
@@ -461,61 +506,55 @@ export class FeedbackImageStore {
     if (isPrivateHost(parsed.hostname)) {
       throw new Error("不允许下载内网地址图片");
     }
-    const bytes = await this.downloadBytes(ctx, parsed.toString());
+    const bytes = await this.downloadBytes(parsed.toString());
     return this.saveBytes(bytes, source);
   }
 
-  private async downloadBytes(ctx: any, url: string): Promise<Buffer> {
-    const http =
-      ctx && typeof ctx.get === "function" ? ctx.get("http") : undefined;
-    if (http && typeof http.file === "function") {
-      try {
-        const file = await http.file(url, {
-          headers: { "User-Agent": "oni-sync-bot feedback image" },
-        });
-        const data = file?.data;
-        const buffer = Buffer.isBuffer(data)
-          ? data
-          : data instanceof ArrayBuffer
-            ? Buffer.from(new Uint8Array(data))
-            : ArrayBuffer.isView(data)
-              ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
-              : null;
-        if (!buffer) throw new Error("invalid http file response");
-        if (buffer.length > this.maxBytes) {
-          throw new Error(
-            `图片过大（上限 ${Math.max(1, Math.floor(this.maxBytes / 1024 / 1024))}MB）`,
-          );
+  /** 手动跟随重定向，每一跳都重新校验协议与目标主机，避免重定向 SSRF */
+  private async downloadBytes(url: string): Promise<Buffer> {
+    let current = url;
+    for (let hop = 0; hop <= 5; hop++) {
+      const response = await fetch(current, {
+        redirect: "manual",
+        headers: { "User-Agent": "oni-sync-bot feedback image" },
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get("location");
+        if (!location) throw new Error("图片重定向缺少目标地址");
+        let next: URL;
+        try {
+          next = new URL(location, current);
+        } catch {
+          throw new Error("无效的图片重定向地址");
         }
-        if (buffer.length > 0) return buffer;
-      } catch (error) {
-        if (/过大/.test(getErrorMessage(error))) throw error;
-        logger.debug(
-          `[反馈] http 服务下载图片失败，改用 fetch：${getErrorMessage(error)}`,
+        if (next.protocol !== "http:" && next.protocol !== "https:") {
+          throw new Error("仅支持 http(s) 图片地址");
+        }
+        if (isPrivateHost(next.hostname)) {
+          throw new Error("不允许下载内网地址图片");
+        }
+        current = next.toString();
+        continue;
+      }
+      if (!response.ok) {
+        throw new Error(`下载图片失败：HTTP ${response.status}`);
+      }
+      const declared = Number(response.headers.get("content-length") ?? 0);
+      if (declared > this.maxBytes) {
+        throw new Error(
+          `图片过大（上限 ${Math.max(1, Math.floor(this.maxBytes / 1024 / 1024))}MB）`,
         );
       }
+      const buffer = Buffer.from(await response.arrayBuffer());
+      if (buffer.length > this.maxBytes) {
+        throw new Error(
+          `图片过大（上限 ${Math.max(1, Math.floor(this.maxBytes / 1024 / 1024))}MB）`,
+        );
+      }
+      return buffer;
     }
-    const response = await fetch(url, {
-      redirect: "follow",
-      headers: { "User-Agent": "oni-sync-bot feedback image" },
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (!response.ok) {
-      throw new Error(`下载图片失败：HTTP ${response.status}`);
-    }
-    const declared = Number(response.headers.get("content-length") ?? 0);
-    if (declared > this.maxBytes) {
-      throw new Error(
-        `图片过大（上限 ${Math.max(1, Math.floor(this.maxBytes / 1024 / 1024))}MB）`,
-      );
-    }
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.length > this.maxBytes) {
-      throw new Error(
-        `图片过大（上限 ${Math.max(1, Math.floor(this.maxBytes / 1024 / 1024))}MB）`,
-      );
-    }
-    return buffer;
+    throw new Error("图片重定向次数过多");
   }
 
   /** 批量保存：最多 MAX_FEEDBACK_IMAGES 张，单张失败不影响其它图片与工单 */

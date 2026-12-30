@@ -2696,6 +2696,15 @@ export class TutorialStorage {
       await this.ensureReady();
       let loc = await this.locate(slug);
       const existing = loc ? await this.readLocation(loc) : null;
+      if (loc && !existing) {
+        const stat = await fs.stat(loc.file).catch(() => null);
+        if (stat) {
+          throw new TutorialError(
+            "forbidden",
+            "目标教程文件无法读取，拒绝覆盖他人或损坏的文件",
+          );
+        }
+      }
       if (existing && existing.author !== author) {
         throw new TutorialError("forbidden", "无权修改他人的教程");
       }

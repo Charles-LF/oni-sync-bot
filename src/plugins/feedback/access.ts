@@ -194,31 +194,6 @@ async function checkQqGroupMember(
   return false;
 }
 
-/** 兜底：该用户是否在某个 Wiki 群里提交过工单（说明至少当时在群内） */
-async function hasFeedbackInChannels(
-  database: any,
-  userId: string,
-  channelIds: string[],
-): Promise<boolean> {
-  if (!database || typeof database.get !== "function") return false;
-  if (!userId || channelIds.length === 0) return false;
-  try {
-    const rows = await database.get("feedbacks", { userId }, [
-      "id",
-      "userId",
-      "channelId",
-    ]);
-    if (!Array.isArray(rows)) return false;
-    const targets = new Set(channelIds.map((id) => normalizeChannelId(id)));
-    return rows.some((row) => {
-      const id = normalizeChannelId(String(row?.channelId ?? ""));
-      return Boolean(id && targets.has(id));
-    });
-  } catch {
-    return false;
-  }
-}
-
 export async function resolveFeedbackAccessBase(
   deps: FeedbackAccessDeps,
   userId: string,
@@ -247,13 +222,6 @@ export async function resolveFeedbackAccessBase(
         wikiMember = true;
         break;
       }
-    }
-    if (!wikiMember) {
-      wikiMember = await hasFeedbackInChannels(
-        deps.database,
-        userId,
-        wikiChannels.map((channel) => channel.id),
-      );
     }
   }
 

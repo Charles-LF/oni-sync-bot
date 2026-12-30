@@ -901,7 +901,13 @@ export function registerTutorialRoutes(
           ? "public, max-age=31536000, immutable"
           : "private, no-store",
       );
-      c.body = createReadStream(asset.path);
+      const assetStream = createReadStream(asset.path);
+      assetStream.on("error", (error) => {
+        logger.warn(
+          `[教程] 图片流读取失败：${(error as Error)?.message ?? String(error)}`,
+        );
+      });
+      c.body = assetStream;
     } catch (error) {
       logger.error(
         `[教程] 读取图片失败：${(error as Error)?.message ?? String(error)}`,
@@ -1481,7 +1487,13 @@ export function registerTutorialRoutes(
       c.set("Content-Length", String(info.size));
       c.set("X-Content-Type-Options", "nosniff");
       c.set("Cache-Control", "public, max-age=31536000, immutable");
-      c.body = createReadStream(info.path);
+      const avatarStream = createReadStream(info.path);
+      avatarStream.on("error", (error) => {
+        logger.warn(
+          `[教程] 头像流读取失败：${(error as Error)?.message ?? String(error)}`,
+        );
+      });
+      c.body = avatarStream;
     } catch (error) {
       logger.error(
         `[教程] 读取头像失败：${(error as Error)?.message ?? String(error)}`,
@@ -2072,6 +2084,39 @@ export function registerTutorialRoutes(
             title: existing.title,
           });
           return;
+        }
+      }
+
+      if (!existing) {
+        // 前端预览可能已过期（例如重复点击导入），服务端再按 sourceUrl 兜底查重
+        const sameSource = (await storage.scanAll()).find(
+          (item) => item.source === sourceUrl,
+        );
+        if (sameSource) {
+          if (sameSource.published) {
+            sendJson(c, 200, {
+              ok: true,
+              action: "skipped",
+              reason: "文章已发布，跳过",
+              slug: sameSource.slug,
+              title: sameSource.title,
+            });
+            return;
+          }
+          if (
+            sameSource.library &&
+            sameSource.library !== target.library.id
+          ) {
+            sendJson(c, 200, {
+              ok: true,
+              action: "skipped",
+              reason: "同源文章在其它知识库，跳过",
+              slug: sameSource.slug,
+              title: sameSource.title,
+            });
+            return;
+          }
+          existing = sameSource;
         }
       }
 

@@ -301,8 +301,11 @@ export class FeedbackPlugin {
     if (status === "unavailable") {
       return `通知未发出：${detail || "未配置推送 bot 或本月主动消息额度已用尽"}`;
     }
+    if (/配额|额度|quota|limit|用尽/i.test(detail)) {
+      return `通知发送失败：${detail}`;
+    }
     if (
-      /403|401|无权|权限|proactive|主动消息|forbidden|unauthorized|鉴权/i.test(
+      /403|401|无权|权限|proactive|forbidden|unauthorized|鉴权/i.test(
         detail,
       )
     ) {

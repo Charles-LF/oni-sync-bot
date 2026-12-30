@@ -39,6 +39,8 @@ function resolveDisplayName(session?: Session): string {
  */
 /** 管理员工单权限（回复 / 查看他人） */
 const ADMIN_AUTHORITY = 2;
+const MAX_FEEDBACK_TEXT_LENGTH = 2000;
+const MAX_FEEDBACK_CLOSE_REASON_LENGTH = 500;
 
 export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
     ctx
@@ -51,12 +53,16 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
         const imageSources = extractImageSources(session);
         let text = stripImageMarkup(content);
         if (!text && imageSources.length === 0) {
-          text = stripImageMarkup(
-            await askOnce(
-              session,
-              "请直接发送你的反馈内容（例如：页面 XX 的耗电数据不对）：",
-            ),
+          const answer = await askOnce(
+            session,
+            "请直接发送你的反馈内容（例如：页面 XX 的耗电数据不对）：",
           );
+          for (const source of extractImageSources({ content: answer })) {
+            if (!imageSources.some((item) => item.src === source.src)) {
+              imageSources.push(source);
+            }
+          }
+          text = stripImageMarkup(answer);
         }
         if (!text && imageSources.length === 0) {
           return usageNotice("提交反馈 / 工单", [
@@ -222,17 +228,24 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
         const imageSources = extractImageSources(session);
         let reply = stripImageMarkup(content);
         if (!reply && imageSources.length === 0) {
-          reply = stripImageMarkup(
-            await askOnce(
-              session,
-              `工单 #${feedbackId}：请发送回复内容：`,
-            ),
+          const answer = await askOnce(
+            session,
+            `工单 #${feedbackId}：请发送回复内容：`,
           );
+          for (const source of extractImageSources({ content: answer })) {
+            if (!imageSources.some((item) => item.src === source.src)) {
+              imageSources.push(source);
+            }
+          }
+          reply = stripImageMarkup(answer);
         }
         if (!reply && imageSources.length === 0) {
           return usageNotice(`回复工单 #${feedbackId}（还缺回复内容）`, [
             "回复内容不能为空（也可以直接附带截图）",
           ], `回复反馈 ${feedbackId} 已经修正，下个版本生效`);
+        }
+        if (reply.length > MAX_FEEDBACK_TEXT_LENGTH) {
+          return `❌ 回复内容太长（上限 ${MAX_FEEDBACK_TEXT_LENGTH} 字），请精简后重试`;
         }
 
         const savedImages =
@@ -285,17 +298,24 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
         const imageSources = extractImageSources(session);
         let text = stripImageMarkup(content);
         if (!text && imageSources.length === 0) {
-          text = stripImageMarkup(
-            await askOnce(
-              session,
-              `工单 #${feedbackId}：请发送要补充的内容：`,
-            ),
+          const answer = await askOnce(
+            session,
+            `工单 #${feedbackId}：请发送要补充的内容：`,
           );
+          for (const source of extractImageSources({ content: answer })) {
+            if (!imageSources.some((item) => item.src === source.src)) {
+              imageSources.push(source);
+            }
+          }
+          text = stripImageMarkup(answer);
         }
         if (!text && imageSources.length === 0) {
           return usageNotice(`补充工单 #${feedbackId}（还缺内容）`, [
             "补充内容不能为空（也可以直接附带截图）",
           ], `补充反馈 ${feedbackId} 我也遇到了同样的问题`);
+        }
+        if (text.length > MAX_FEEDBACK_TEXT_LENGTH) {
+          return `❌ 补充内容太长（上限 ${MAX_FEEDBACK_TEXT_LENGTH} 字），请精简后重试`;
         }
 
         const row = await ctx.oniDb.getFeedback(feedbackId);
@@ -391,6 +411,9 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
               `工单 #${feedbackId}：请发送关单理由（例如 已修复）：`,
             ),
           );
+        }
+        if (reasonText.length > MAX_FEEDBACK_CLOSE_REASON_LENGTH) {
+          return `❌ 关单理由太长（上限 ${MAX_FEEDBACK_CLOSE_REASON_LENGTH} 字），请精简后重试`;
         }
 
         try {

@@ -408,8 +408,8 @@ export async function handleDelete(
     const reason =
       type === "image" ? "源站文件已删除，同步删除" : "源站页面已删除，同步删除";
     const ok = await host.wiki.deletePage("target", title, reason);
-    await host.db.deleteSnapshotsByTitle(type, title);
     if (ok) {
+      await host.db.deleteSnapshotsByTitle(type, title);
       logger.info(`[日志事件] 源站删除 ${title} → BWiki 已删除`);
     } else {
       logger.warn(`[日志事件] 源站删除 ${title} → BWiki 删除失败，请手动处理`);
@@ -420,8 +420,16 @@ export async function handleDelete(
 export async function handleMove(
   host: SyncService,type: SnapshotType, oldTitle: string): Promise<string> {
     const newTitle = await host.wiki.getMoveTarget(oldTitle);
-    await host.db.deleteSnapshotsByTitle(type, oldTitle);
-    await host.wiki.deletePage("target", oldTitle, `源站页面已移动至 ${newTitle || "新标题"}`);
+    const deleted = await host.wiki.deletePage(
+      "target",
+      oldTitle,
+      `源站页面已移动至 ${newTitle || "新标题"}`,
+    );
+    if (deleted) {
+      await host.db.deleteSnapshotsByTitle(type, oldTitle);
+    } else {
+      logger.warn(`[日志事件] 源站移动 ${oldTitle} → 旧标题删除失败，保留本地快照`);
+    }
 
     if (!newTitle) {
       logger.warn(`[日志事件] ${oldTitle} 发生移动但未取到目标标题，跳过`);

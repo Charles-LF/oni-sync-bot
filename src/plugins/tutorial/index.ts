@@ -153,7 +153,7 @@ export class TutorialPlugin {
           resolveDisplayName(session),
           {
             channelId: String(
-              (session as any)?.guildId || session?.channelId || "",
+              session?.channelId || (session as any)?.guildId || "",
             ),
             platform: session?.platform,
             isDirect: Boolean((session as any)?.isDirect),

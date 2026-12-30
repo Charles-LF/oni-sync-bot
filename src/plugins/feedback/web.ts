@@ -1521,6 +1521,7 @@ const MODAL_SCRIPT = `<script>
     }
     if (data.warning) {
       setResult(resultBox, "warning", "已保存，但通知未发出：" + data.warning);
+      needsReload = true;
       if (submitBtn) { submitBtn.disabled = true; }
       var refresh = addFootButton("刷新页面", "", function () { window.location.reload(); });
       refresh.className = "btn primary";
@@ -2540,7 +2541,11 @@ export function registerFeedbackRoutes(
       c.set("Content-Length", String(info.size));
       c.set("X-Content-Type-Options", "nosniff");
       c.set("Cache-Control", "public, max-age=31536000, immutable");
-      c.body = store.createStream(info.path);
+      const stream = store.createStream(info.path);
+      stream.on("error", (error) => {
+        logger.warn(`[反馈] 图片流读取失败：${getErrorMessage(error)}`);
+      });
+      c.body = stream;
     } catch (error) {
       logger.warn(`[反馈] 读取工单图片失败：${getErrorMessage(error)}`);
       c.status = 404;

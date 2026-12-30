@@ -73,6 +73,8 @@ export class NotificationService {
   /** 直发消息队列（工单回复等），与卡片流共用限流 / 日配额 */
   private readonly messageQueue: OutboundMessage[] = [];
   private notificationDrain?: Promise<void>;
+  /** sender 临时不可用时暂停本轮 drain，等待下次入队或重设 sender 再继续 */
+  private drainBlocked = false;
 
   constructor(
     private readonly config: Config,
@@ -97,11 +99,33 @@ export class NotificationService {
 
   setSender(sender: NotificationSender | undefined): void {
     this.notificationSender = sender;
+    if (sender) {
+      this.drainBlocked = false;
+      if (
+        this.notificationQueue.length > 0 ||
+        this.messageQueue.length > 0
+      ) {
+        this.kickNotifications();
+      }
+    }
   }
 
-  /** 插件卸载 / 重载时断开 sender，避免继续往失效上下文发消息 */
+  /** 插件卸载 / 重载时断开 sender，清空队列并结束等待中的调用 */
   dispose(): void {
     this.notificationSender = undefined;
+    this.drainBlocked = true;
+    this.notificationQueue.length = 0;
+    const pending = this.messageQueue.splice(0);
+    for (const message of pending) {
+      try {
+        message.onResult?.({
+          status: "unavailable",
+          error: "插件已卸载，通知未发送",
+        });
+      } catch {
+        // 回调异常不影响卸载
+      }
+    }
   }
 
   // ------------------------------------------------------------ 推送队列
@@ -122,6 +146,7 @@ export class NotificationService {
       logger.debug("[通知] 未配置群号或通知发送器，跳过最近更改推送");
       return;
     }
+    this.drainBlocked = false;
 
     this.notificationQueue.push(...changes);
     const dropped = this.trimNotificationQueue();
@@ -166,13 +191,25 @@ export class NotificationService {
     }
 
     this.messageQueue.push(message);
-    while (this.messageQueue.length > NOTIFY_QUEUE_MAX) {
-      this.messageQueue.shift();
-      logger.warn(`[通知] 直发队列超过 ${NOTIFY_QUEUE_MAX} 条，丢弃最早的一条`);
-    }
-
+    this.trimDirectQueue();
+    this.drainBlocked = false;
     this.kickNotifications();
     return true;
+  }
+
+  private trimDirectQueue(): void {
+    while (this.messageQueue.length > NOTIFY_QUEUE_MAX) {
+      const dropped = this.messageQueue.shift();
+      logger.warn(`[通知] 直发队列超过 ${NOTIFY_QUEUE_MAX} 条，丢弃最早的一条`);
+      try {
+        dropped?.onResult?.({
+          status: "failed",
+          error: "直发队列已满，消息被丢弃",
+        });
+      } catch {
+        // 回调异常不影响队列
+      }
+    }
   }
 
   /**
@@ -226,10 +263,8 @@ export class NotificationService {
         onResult: (result) => finish({ queued: true, ...result }),
       };
       this.messageQueue.push(queuedMessage);
-      while (this.messageQueue.length > NOTIFY_QUEUE_MAX) {
-        this.messageQueue.shift();
-        logger.warn(`[通知] 直发队列超过 ${NOTIFY_QUEUE_MAX} 条，丢弃最早的一条`);
-      }
+      this.trimDirectQueue();
+      this.drainBlocked = false;
       this.kickNotifications();
     });
   }
@@ -395,13 +430,19 @@ export class NotificationService {
   /** 启动后台发送（已在发送中则复用同一个 Promise） */
   private kickNotifications(): void {
     if (this.notificationDrain) return;
+    if (!this.notificationSender) return;
+    if (this.drainBlocked) return;
     this.notificationDrain = (async () => {
       try {
         await this.drainNotifications();
       } finally {
         this.notificationDrain = undefined;
         // 发送结束时队列里还有新条目（并发入队），再补一轮
-        if (this.notificationQueue.length > 0 || this.messageQueue.length > 0) {
+        if (
+          this.notificationSender &&
+          !this.drainBlocked &&
+          (this.notificationQueue.length > 0 || this.messageQueue.length > 0)
+        ) {
           this.kickNotifications();
         }
       }
@@ -437,7 +478,7 @@ export class NotificationService {
         continue;
       }
 
-      const change = this.notificationQueue.shift()!;
+      const change = this.notificationQueue[0];
       let text: string;
       try {
         text = await this.buildGitHubStyleMessage(change);
@@ -445,6 +486,7 @@ export class NotificationService {
         logger.error(
           `[通知] 构建「${change.title}」的卡片失败：${getErrorMessage(error)}`,
         );
+        this.notificationQueue.shift();
         continue;
       }
 
@@ -467,15 +509,25 @@ export class NotificationService {
       };
 
       for (const channelId of this.notificationChannels) {
-        if (!this.checkDailyQuota(channelId)) continue;
+        if (
+          !this.checkDailyQuota(channelId) ||
+          !this.checkMonthlyQuota(channelId)
+        ) {
+          continue;
+        }
         const result = await this.sendNotificationWithRetry(
           channelId,
           payload,
           change.title,
         );
-        if (result === "unavailable") return;
+        if (result === "unavailable") {
+          // 保留当前条目，等 sender 恢复 / 下次入队再发送
+          this.drainBlocked = true;
+          return;
+        }
         await sleep(NOTIFY_INTERVAL_MS);
       }
+      this.notificationQueue.shift();
     }
   }
 
@@ -497,6 +549,13 @@ export class NotificationService {
       });
       return;
     }
+    if (!this.checkMonthlyQuota(message.channelId)) {
+      finish({
+        status: "failed",
+        error: "该频道本月主动消息额度已用尽",
+      });
+      return;
+    }
 
     let lastError = "";
     const result = await this.sendNotificationWithRetry(
@@ -513,7 +572,7 @@ export class NotificationService {
     );
     finish({
       status: result,
-      ...(lastError ? { error: lastError } : {}),
+      ...(result !== "sent" && lastError ? { error: lastError } : {}),
     });
     if (result !== "unavailable") await sleep(NOTIFY_INTERVAL_MS);
   }
@@ -551,13 +610,21 @@ export class NotificationService {
     );
 
     for (const channelId of this.notificationChannels) {
-      if (!this.checkDailyQuota(channelId)) continue;
+      if (
+        !this.checkDailyQuota(channelId) ||
+        !this.checkMonthlyQuota(channelId)
+      ) {
+        continue;
+      }
       const result = await this.sendNotificationWithRetry(
         channelId,
         payload,
         `批量汇总（${total} 条）`,
       );
-      if (result === "unavailable") return;
+      if (result === "unavailable") {
+        this.drainBlocked = true;
+        return;
+      }
       await sleep(NOTIFY_INTERVAL_MS);
     }
   }

@@ -154,6 +154,8 @@ function sanitizeUrl(raw: string, allowMailto: boolean): string {
     if (allowMailto && /^mailto:/.test(normalized)) return original;
     return "";
   }
+  // 反斜杠在浏览器 URL 解析中会被当成斜杠，统一拒绝以防止 \\evil.com 绕过
+  if (normalized.includes("\\")) return "";
   // 协议相对地址（//evil.com）拒绝；站内根路径 / 相对路径允许
   if (normalized.startsWith("//")) return "";
   return original;

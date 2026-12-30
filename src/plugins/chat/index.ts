@@ -217,8 +217,12 @@ export class ChatPlugin {
     });
     replyMsg += `\n❗️ 提示：超时将静默结束，无任何回应`;
 
-    await this.renderer.send(session, replyMsg);
+    const prompt = await this.renderer.send(session, replyMsg);
     if (!session) return;
+    // renderer.send 在非 QQ 平台只返回文本不会真正发送，这里补发
+    if (prompt && typeof (session as any).send === "function") {
+      await (session as any).send(prompt);
+    }
 
     const userInput = await this.waitForUserInput(ctx, session, SELECTION_TIMEOUT);
     if (userInput === undefined) return;
