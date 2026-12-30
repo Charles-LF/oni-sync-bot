@@ -7,6 +7,11 @@ import { cardElements } from "../../utils/card";
 import { askOnce, parsePositiveInt as parseTicketId, usageNotice } from "../../utils/usage";
 import { formatFeedbackAccepted, formatFeedbackListCard, formatFeedbackThread } from "../../utils/format";
 import { resolveTutorialBaseUrl } from "../tutorial/router";
+import {
+  extractImageSources,
+  formatImageRefs,
+  stripImageMarkup,
+} from "./images";
 
 /**
  * 取一个能让人看懂的名字：优先 QQ 群名片，其次通用用户名。
@@ -43,16 +48,19 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
       )
       .alias("反馈")
       .action(async ({ session }, content = "") => {
+        const imageSources = extractImageSources(session);
         let text = content.trim();
-        if (!text) {
+        if (imageSources.length > 0) text = stripImageMarkup(text);
+        if (!text && imageSources.length === 0) {
           text = await askOnce(
             session,
             "请直接发送你的反馈内容（例如：页面 XX 的耗电数据不对）：",
           );
         }
-        if (!text) {
+        if (!text && imageSources.length === 0) {
           return usageNotice("提交反馈 / 工单", [
             "内容：你遇到的问题或建议，提交后会生成一张工单",
+            "可以附带图片：直接和反馈内容一起发送截图即可，网页与 QQ 群都能查看",
             "管理员回复后会推送到本群；同一问题补充请用「补充反馈 <工单号> <内容>」",
           ], "反馈 页面 XX 的耗电数据不对");
         }
@@ -85,12 +93,17 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
         }
 
         try {
+          const savedImages =
+            imageSources.length > 0
+              ? await host.images.saveSources(ctx, imageSources)
+              : { images: [], failed: 0, errors: [] };
           const row = await ctx.oniDb.createFeedback({
             userId,
             userName: resolveDisplayName(session),
             channelId: String(session.channelId),
             platform: session.platform,
             content: text,
+            images: savedImages.images,
           });
           logger.info(
             `[反馈] #${row.id} 来自 ${row.userName || row.userId || "未知"} @ ${row.channelId}`,
@@ -254,16 +267,18 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
             .join("\n\n");
         }
 
+        const imageSources = extractImageSources(session);
         let text = content.trim();
-        if (!text) {
+        if (imageSources.length > 0) text = stripImageMarkup(text);
+        if (!text && imageSources.length === 0) {
           text = await askOnce(
             session,
             `工单 #${feedbackId}：请发送要补充的内容：`,
           );
         }
-        if (!text) {
+        if (!text && imageSources.length === 0) {
           return usageNotice(`补充工单 #${feedbackId}（还缺内容）`, [
-            "补充内容不能为空",
+            "补充内容不能为空（也可以直接附带截图）",
           ], `补充反馈 ${feedbackId} 我也遇到了同样的问题`);
         }
 
@@ -285,11 +300,16 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
 
         try {
           const userName = resolveDisplayName(session);
+          const savedImages =
+            imageSources.length > 0
+              ? await host.images.saveSources(ctx, imageSources)
+              : { images: [], failed: 0, errors: [] };
           const comment = await ctx.oniDb.addFeedbackComment(feedbackId, {
             userId,
             userName,
             role: isAdmin && !isSubmitter ? "admin" : "user",
             content: text,
+            images: savedImages.images,
           });
 
           if (comment.role === "admin") {
@@ -471,6 +491,7 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
         }
 
         const comments = await ctx.oniDb.listFeedbackComments(feedbackId);
+        const baseUrl = resolveTutorialBaseUrl(ctx, host.config);
         const text = formatFeedbackThread({
           id: row.id,
           platform: session?.platform,
@@ -479,11 +500,13 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
           channelId: row.channelId,
           content: row.content,
           createdAt: row.createdAt,
+          images: formatImageRefs(row.images, baseUrl),
           entries: comments.map((comment) => ({
             role: comment.role,
             userName: comment.userName,
             content: comment.content,
             createdAt: comment.createdAt,
+            images: formatImageRefs(comment.images, baseUrl),
           })),
           closedBy: row.closedBy,
           closedAt: row.closedAt,

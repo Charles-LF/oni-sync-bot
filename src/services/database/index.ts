@@ -142,6 +142,14 @@ export type FeedbackStatus = "pending" | "replied" | "closed";
 /** 讨论区一条记录的类型：提交者 / 管理员 / 系统（关单等） */
 export type FeedbackCommentRole = "user" | "admin" | "system";
 
+/** 工单 / 评论附带图片（文件存磁盘 feedback-images，这里只存元数据） */
+export interface FeedbackImage {
+  /** 磁盘文件名（随机生成，也是 /feedback/image/:file 的路径） */
+  file: string;
+  width?: number;
+  height?: number;
+}
+
 export interface FeedbackRow {
   /** 工单号（自增主键） */
   id: number;
@@ -164,6 +172,8 @@ export interface FeedbackRow {
   closedBy: string;
   closedAt: number;
   closeReason: string;
+  /** 随工单提交的图片 */
+  images?: FeedbackImage[];
 }
 
 /** 工单讨论区的一条消息 */
@@ -175,6 +185,8 @@ export interface FeedbackCommentRow {
   role: FeedbackCommentRole;
   content: string;
   createdAt: number;
+  /** 评论附带的图片 */
+  images?: FeedbackImage[];
 }
 
 export interface FeedbackListQuery {

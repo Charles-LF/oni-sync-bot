@@ -2,11 +2,56 @@ import type { Context } from "koishi";
 import type {
   FeedbackCommentRole,
   FeedbackCommentRow,
+  FeedbackImage,
   FeedbackListPage,
   FeedbackListQuery,
   FeedbackRow,
   FeedbackStatus,
 } from "./index";
+
+const FEEDBACK_IMAGE_FILE_RE =
+  /^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.(png|jpg|jpeg|gif|webp)$/i;
+
+/** 兼容数据库里的 JSON 字符串 / 数组 / 旧数据，统一归一化成图片元数据数组 */
+export function normalizeFeedbackImages(raw: unknown): FeedbackImage[] {
+  let list: unknown = raw;
+  if (typeof raw === "string") {
+    if (!raw.trim()) return [];
+    try {
+      list = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  const out: FeedbackImage[] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    const record = item as any;
+    const file = typeof item === "string" ? item : record?.file;
+    if (typeof file !== "string" || !FEEDBACK_IMAGE_FILE_RE.test(file)) continue;
+    if (seen.has(file)) continue;
+    seen.add(file);
+    const width = Number(record?.width);
+    const height = Number(record?.height);
+    out.push({
+      file,
+      ...(Number.isFinite(width) && width > 0
+        ? { width: Math.round(width) }
+        : {}),
+      ...(Number.isFinite(height) && height > 0
+        ? { height: Math.round(height) }
+        : {}),
+    });
+  }
+  return out;
+}
+
+function withImages<T extends { images?: unknown }>(
+  row: T,
+): T & { images: FeedbackImage[] } {
+  return { ...row, images: normalizeFeedbackImages(row.images) };
+}
 
 /**
  * 反馈工单的数据访问：工单本体 + 讨论区。
@@ -26,9 +71,11 @@ export class FeedbackRepository {
     channelId: string;
     platform?: string;
     content: string;
+    images?: FeedbackImage[];
   }): Promise<FeedbackRow> {
-    const content = (entry.content ?? "").trim();
-    if (!content) throw new Error("反馈内容不能为空");
+    const content = String(entry.content ?? "").trim();
+    const images = normalizeFeedbackImages(entry.images);
+    if (!content && images.length === 0) throw new Error("反馈内容不能为空");
 
     const created = await this.ctx.database.create("feedbacks", {
       userId: String(entry.userId ?? ""),
@@ -44,13 +91,15 @@ export class FeedbackRepository {
       closedBy: "",
       closedAt: 0,
       closeReason: "",
+      // 以 JSON 字符串存 TEXT 列，避免驱动按 json 类型解析旧行的空字符串
+      images: JSON.stringify(images) as any,
     });
-    return created as FeedbackRow;
+    return withImages(created as FeedbackRow);
   }
 
   async getFeedback(id: number): Promise<FeedbackRow | undefined> {
     const rows = await this.ctx.database.get("feedbacks", { id });
-    return rows[0];
+    return rows[0] ? withImages(rows[0]) : undefined;
   }
 
   /** 某用户最近一条工单（冷却期判断用） */
@@ -58,7 +107,8 @@ export class FeedbackRepository {
     const id = String(userId ?? "");
     if (!id) return undefined;
     const rows = await this.ctx.database.get("feedbacks", { userId: id });
-    return rows.sort((a, b) => b.createdAt - a.createdAt)[0];
+    const row = rows.sort((a, b) => b.createdAt - a.createdAt)[0];
+    return row ? withImages(row) : undefined;
   }
 
   /**
@@ -94,7 +144,7 @@ export class FeedbackRepository {
         )
         .sort((a, b) => b.createdAt - a.createdAt);
       return {
-        entries: matched.slice(offset, offset + limit),
+        entries: matched.slice(offset, offset + limit).map(withImages),
         total: matched.length,
         pendingTotal,
         repliedTotal,
@@ -116,7 +166,13 @@ export class FeedbackRepository {
             ? closedTotal
             : all.length;
 
-    return { entries, total, pendingTotal, repliedTotal, closedTotal };
+    return {
+      entries: entries.map(withImages),
+      total,
+      pendingTotal,
+      repliedTotal,
+      closedTotal,
+    };
   }
 
   /** 最近 N 条未关闭工单（命令列表用，按提交时间正序） */
@@ -125,7 +181,8 @@ export class FeedbackRepository {
     return rows
       .filter((row) => row.status !== "closed")
       .sort((a, b) => a.createdAt - b.createdAt)
-      .slice(0, Math.max(1, limit));
+      .slice(0, Math.max(1, limit))
+      .map(withImages);
   }
 
   /**
@@ -167,7 +224,7 @@ export class FeedbackRepository {
     }
 
     return {
-      entries: open.slice(offset, offset + limit),
+      entries: open.slice(offset, offset + limit).map(withImages),
       total: open.length,
       pendingTotal,
       repliedTotal,
@@ -197,7 +254,7 @@ export class FeedbackRepository {
       openTotal: sorted.length,
       pendingTotal: sorted.filter((row) => row.status === "pending").length,
       recentTotal: sorted.filter((row) => Number(row.createdAt) >= since).length,
-      entries: sorted.slice(0, Math.max(1, limit)),
+      entries: sorted.slice(0, Math.max(1, limit)).map(withImages),
     };
   }
 
@@ -208,7 +265,9 @@ export class FeedbackRepository {
     const rows = await this.ctx.database.get("feedback_comments", {
       feedbackId: id,
     });
-    return rows.sort((a, b) => a.createdAt - b.createdAt);
+    return rows
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map((row) => withImages(row as FeedbackCommentRow));
   }
 
   /**
@@ -224,12 +283,14 @@ export class FeedbackRepository {
       userName?: string;
       role: FeedbackCommentRole;
       content: string;
+      images?: FeedbackImage[];
     },
   ): Promise<FeedbackCommentRow> {
     const id = Number(feedbackId);
     if (!Number.isInteger(id) || id <= 0) throw new Error("无效的工单号");
-    const content = (entry.content ?? "").trim();
-    if (!content) throw new Error("内容不能为空");
+    const content = String(entry.content ?? "").trim();
+    const images = normalizeFeedbackImages(entry.images);
+    if (!content && images.length === 0) throw new Error("内容不能为空");
 
     const row = await this.getFeedback(id);
     if (!row) throw new Error(`工单 #${id} 不存在`);
@@ -244,6 +305,8 @@ export class FeedbackRepository {
       role: entry.role,
       content,
       createdAt: Date.now(),
+      // 以 JSON 字符串存 TEXT 列，避免驱动按 json 类型解析旧行的空字符串
+      images: JSON.stringify(images) as any,
     })) as FeedbackCommentRow;
 
     if (entry.role === "admin") {
@@ -259,7 +322,7 @@ export class FeedbackRepository {
       );
     }
 
-    return created;
+    return withImages(created);
   }
 
   /** 管理员回复：写入讨论区并返回刷新后的工单（允许多次回复，形成讨论） */

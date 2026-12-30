@@ -19,6 +19,33 @@ export function qqMention(userId?: string): string {
 }
 
 
+/** 工单 / 评论图片引用：url 为公网可访问地址 */
+export interface FeedbackImageRef {
+  url: string;
+  width?: number;
+  height?: number;
+}
+
+/** QQ markdown 图片语法：必须带 #宽px #高px，否则 QQ 只显示 alt 文字 */
+function formatQqImages(
+  images: FeedbackImageRef[] | undefined,
+  prefix = "图片",
+): string[] {
+  return (images ?? [])
+    .filter((image) => image && String(image.url ?? "").trim())
+    .map((image, index) => {
+      const width = Math.max(1, Math.round(Number(image.width) || 240));
+      const height = Math.max(1, Math.round(Number(image.height) || 180));
+      return `![${prefix}${index + 1} #${width}px #${height}px](${image.url})`;
+    });
+}
+
+function formatTextImages(images: FeedbackImageRef[] | undefined): string[] {
+  return (images ?? [])
+    .filter((image) => image && String(image.url ?? "").trim())
+    .map((image, index) => `📷 图片${index + 1}：${image.url}`);
+}
+
 /** 工单状态的中文展示（pending / replied / closed） */
 export function describeFeedbackStatus(status?: string): string {
   if (status === "closed") return "已关闭";
@@ -42,11 +69,15 @@ export interface FeedbackTicketInput {
   createdAt?: number;
   /** 卡片开头 @ 的管理员（QQ openid），空则不 @ */
   mentions?: string[];
+  /** 工单附带图片 */
+  images?: FeedbackImageRef[];
 }
 
 export function formatFeedbackTicket(input: FeedbackTicketInput): string {
   const isQQ = (input.platform ?? "").toLowerCase() === "qq";
-  const content = (input.content ?? "").trim() || "（空）";
+  const rawContent = (input.content ?? "").trim();
+  const content =
+    rawContent || (input.images?.length ? "（见图片）" : "（空）");
   const at = input.createdAt
     ? formatWikiTime(new Date(input.createdAt).toISOString())
     : "";
@@ -56,6 +87,7 @@ export function formatFeedbackTicket(input: FeedbackTicketInput): string {
   const userName = (input.userName ?? "").trim();
   // 群里只展示昵称，不回显 openid；老工单没有昵称就显示「未知」
   const submitter = userName || "未知";
+  const textImages = formatTextImages(input.images);
 
   if (!isQQ) {
     return [
@@ -64,6 +96,7 @@ export function formatFeedbackTicket(input: FeedbackTicketInput): string {
       "",
       "📝 反馈内容",
       content,
+      ...(textImages.length ? ["", ...textImages] : []),
       "",
       "—— 工单信息 ——",
       `👤 提交者：${submitter}`,
@@ -75,6 +108,7 @@ export function formatFeedbackTicket(input: FeedbackTicketInput): string {
   }
 
   const atTags = mentions.map(qqMention).filter(Boolean);
+  const qqImages = formatQqImages(input.images);
 
   return [
     ...(atTags.length ? [atTags.join(" "), ""] : []),
@@ -83,6 +117,7 @@ export function formatFeedbackTicket(input: FeedbackTicketInput): string {
     // 内容优先：管理员先看到反馈本身，工单号 / 提交人等放到下面的引用块里
     "> **📝 反馈内容**",
     ...quoteLines(content),
+    ...(qqImages.length ? ["", ...qqImages] : []),
     "",
     "---",
     `> **👤 提交者：** ${submitter}`,
@@ -248,17 +283,22 @@ export interface FeedbackCommentInput {
   createdAt?: number;
   /** 讨论区当前条数（可选，用于提示） */
   commentTotal?: number;
+  /** 评论附带图片 */
+  images?: FeedbackImageRef[];
 }
 
 /** 提交者补充内容后给管理员群的提醒卡片 */
 export function formatFeedbackComment(input: FeedbackCommentInput): string {
   const isQQ = (input.platform ?? "").toLowerCase() === "qq";
-  const content = (input.content ?? "").trim() || "（空）";
+  const rawContent = (input.content ?? "").trim();
+  const content =
+    rawContent || (input.images?.length ? "（见图片）" : "（空）");
   const at = input.createdAt
     ? formatWikiTime(new Date(input.createdAt).toISOString())
     : "";
   const who = (input.userName ?? "").trim() || "未知";
   const total = Math.max(0, Number(input.commentTotal) || 0);
+  const textImages = formatTextImages(input.images);
 
   if (!isQQ) {
     return [
@@ -269,12 +309,14 @@ export function formatFeedbackComment(input: FeedbackCommentInput): string {
       "",
       "💬 补充内容",
       content,
+      ...(textImages.length ? ["", ...textImages] : []),
       "",
       `回复：feedback.reply ${input.id} <内容>`,
       `查看详情：feedback.view ${input.id}`,
     ].join("\n");
   }
 
+  const qqImages = formatQqImages(input.images);
   return [
     `**💬 缺氧 BWiki | 工单 #${input.id} 有新补充**`,
     "",
@@ -285,6 +327,7 @@ export function formatFeedbackComment(input: FeedbackCommentInput): string {
     "---",
     "> **💬 补充内容**",
     ...quoteLines(content),
+    ...(qqImages.length ? ["", ...qqImages] : []),
     "",
     "---",
     "> **🛠️ 处理：** 点击下方「回复反馈」继续讨论",
@@ -352,6 +395,7 @@ export interface FeedbackThreadEntry {
   userName?: string;
   content: string;
   createdAt?: number;
+  images?: FeedbackImageRef[];
 }
 
 export interface FeedbackThreadInput {
@@ -366,6 +410,7 @@ export interface FeedbackThreadInput {
   closedBy?: string;
   closedAt?: number;
   closeReason?: string;
+  images?: FeedbackImageRef[];
 }
 
 const ROLE_LABEL: Record<FeedbackThreadEntry["role"], string> = {
@@ -385,6 +430,7 @@ export function formatFeedbackThread(input: FeedbackThreadInput): string {
   const entryList = input.entries ?? [];
   const commentTotal = entryList.length;
 
+  const textImages = formatTextImages(input.images);
   if (!isQQ) {
     return [
       `📮 工单 #${input.id}（${status}）`,
@@ -394,7 +440,8 @@ export function formatFeedbackThread(input: FeedbackThreadInput): string {
       ...(at ? [`⏱️ 提交时间：${at}`] : []),
       "",
       "📝 反馈内容",
-      input.content,
+      input.content || (input.images?.length ? "（见图片）" : "（空）"),
+      ...(textImages.length ? ["", ...textImages] : []),
       ...(entryList.length
         ? [
             "",
@@ -403,7 +450,12 @@ export function formatFeedbackThread(input: FeedbackThreadInput): string {
               const time = entry.createdAt
                 ? formatWikiTime(new Date(entry.createdAt).toISOString())
                 : "-";
-              return `[${ROLE_LABEL[entry.role]}] ${entry.userName || "未知"} · ${time}\n${entry.content}`;
+              const entryImages = formatTextImages(entry.images);
+              return [
+                `[${ROLE_LABEL[entry.role]}] ${entry.userName || "未知"} · ${time}`,
+                entry.content || (entry.images?.length ? "（见图片）" : "（空）"),
+                ...entryImages,
+              ].join("\n");
             }),
           ]
         : []),
@@ -425,6 +477,7 @@ export function formatFeedbackThread(input: FeedbackThreadInput): string {
     ].join("\n");
   }
 
+  const qqImages = formatQqImages(input.images);
   return [
     `**📮 缺氧 BWiki | 工单 #${input.id}（${status}）**`,
     "",
@@ -434,7 +487,8 @@ export function formatFeedbackThread(input: FeedbackThreadInput): string {
     "",
     "---",
     "> **📝 反馈内容**",
-    ...quoteLines(input.content),
+    ...quoteLines(input.content || (input.images?.length ? "（见图片）" : "（空）")),
+    ...(qqImages.length ? ["", ...qqImages] : []),
     ...(entryList.length
       ? [
           "",
@@ -448,7 +502,15 @@ export function formatFeedbackThread(input: FeedbackThreadInput): string {
             const name = `**${ROLE_LABEL[entry.role]} ${entry.userName || "未知"}**${
               time ? ` · ${time}` : ""
             }`;
-            return [`> ${name}`, ...quoteLines(entry.content), ""];
+            const entryImages = formatQqImages(entry.images);
+            return [
+              `> ${name}`,
+              ...quoteLines(
+                entry.content || (entry.images?.length ? "（见图片）" : "（空）"),
+              ),
+              ...(entryImages.length ? ["", ...entryImages] : []),
+              "",
+            ];
           }),
         ]
       : []),

@@ -7,6 +7,14 @@
 
 ---
 
+## [0.35.7] — 2026-12-30
+
+### Added
+
+- **工单图片**：提交 / 补充反馈时提取消息里的图片（`session.elements` / `<img>` 标记），下载并校验 png / jpg / gif / webp 后保存到 `data/feedback-images/`（单图上限 5MB、每条最多 6 张），数据库 `feedbacks` / `feedback_comments` 新增 `images` JSON 列记录文件名与宽高；新增公开路由 `GET /feedback/image/:file`；工单网页卡片 / 评论 / 详情展示图片缩略图，QQ 群 markdown 通知卡片与 `反馈详情` 使用 `![图片 #宽px #高px](url)` 显示图片；命令文本参数里残留的 `<img>` 标记会被清理，只有图片没有文字也可以提交
+
+---
+
 ## [0.35.6] — 2026-12-30
 
 ### Added

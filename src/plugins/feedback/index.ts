@@ -14,6 +14,11 @@ import {
   reportWatchedChanges,
 } from "./notify";
 import { registerFeedbackRoutes } from "./web";
+import {
+  FeedbackImageStore,
+  resolveFeedbackImageDir,
+  resolveFeedbackImageMaxBytes,
+} from "./images";
 import { formatFeedbackReply, normalizeChannelId } from "../../utils/format";
 
 /**
@@ -30,12 +35,18 @@ export class FeedbackPlugin {
   private readonly botStateCache = new TtlCache<boolean>(5 * 60_000);
   /** 命令回执用（工单网页链接等） */
   readonly renderer: MessageRenderer;
+  /** 工单图片文件存储 */
+  readonly images: FeedbackImageStore;
 
   constructor(
     private readonly ctx: Context,
     readonly config: Config,
   ) {
     this.renderer = new MessageRenderer(ctx, config.domain);
+    this.images = new FeedbackImageStore(
+      resolveFeedbackImageDir(config),
+      resolveFeedbackImageMaxBytes(config),
+    );
     registerCommands(this, ctx);
     this.registerDailyReport(ctx);
     this.setupWatchedReporting(ctx);
@@ -67,6 +78,7 @@ export class FeedbackPlugin {
         database:
           readService(inner, "database") ?? readService(ctx, "database"),
         bots: readService(inner, "bots") ?? readService(ctx, "bots"),
+        imageStore: this.images,
         config: this.config,
       });
     });

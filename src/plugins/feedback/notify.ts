@@ -16,6 +16,8 @@ import {
   formatWatchedChangeTicket,
   normalizeChannelId,
 } from "../../utils/format";
+import { resolveTutorialBaseUrl } from "../tutorial/router";
+import { formatImageRefs } from "./images";
 
 export async function reportWatchedChanges(
   ctx: Context,
@@ -193,6 +195,7 @@ export function notifyAdmins(
       }
 
       const platform = config.notifyBotPlatform || "qq";
+      const baseUrl = resolveTutorialBaseUrl(ctx, config);
       const text = formatFeedbackTicket({
         id: row.id,
         userName: row.userName,
@@ -202,6 +205,7 @@ export function notifyAdmins(
         mentions: (config.feedbackNotifyUserIds ?? []).map((id) =>
           String(id ?? "").trim(),
         ),
+        images: formatImageRefs(row.images, baseUrl),
       });
 
       let queued = 0;
@@ -261,12 +265,14 @@ export function notifyComment(
       }
 
       const platform = config.notifyBotPlatform || "qq";
+      const baseUrl = resolveTutorialBaseUrl(ctx, config);
       const text = formatFeedbackComment({
         id: row.id,
         platform,
         userName: comment.userName,
         content: comment.content,
         createdAt: comment.createdAt,
+        images: formatImageRefs(comment.images, baseUrl),
       });
 
       for (const channelId of channels) {

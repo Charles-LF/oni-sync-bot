@@ -127,6 +127,7 @@
 - **设备码登录（与教程共用）** — `/feedback/login` 复用教程的设备码流程和 `oni_tutorial_session`（登录一次两边通用）；命令 `工单网页` / `反馈网页` 返回网页与登录页地址。确认登录时若在群内发送，还会记录所在群，作为 wiki 组身份判定依据
 - **角色与权限** — 管理员（`tutorialAdminIds`）标识为「管理员」；属于 channel-authority 默认权限 2 级及以上频道（Wiki 编辑群）的成员为「wiki组」（只认群成员，不按个人 Koishi 权限自动授予）；其余登录用户为「普通用户」；未登录为游客。提交者本人可以补充自己的工单；wiki 组 / 管理员可以回复、关闭他人工单；关单理由必填
 - **主动消息结果检测** — 回复 / 关单前刷新查询 QQ 群 `allow_proactive_msg` 并等待队列真实发送结果；机器人无主动消息权限或平台拒发时，接口返回 `warning`，页面弹窗提示「已保存，但通知未发出」及具体原因
+- **工单图片** — 提交 / 补充反馈时自动下载消息附带图片（png / jpg / gif / webp，单图上限 5MB×最多 6 张），只保存文件到 `data/feedback-images/`、数据库记录文件名与宽高；图片经 `GET /feedback/image/:file` 公开展示，工单网页渲染缩略图，QQ 群 markdown 卡片使用 `![图片 #宽px #高px](url)` 语法直接显示
 - **列表接口** — 首页支持搜索与「全部未关闭 / 待回复 / 已回复」筛选；`POST /api/feedback/reply`、`POST /api/feedback/close` 均校验登录态与角色
 
 ### 🔌 路由
@@ -471,6 +472,7 @@ koishi reload caddy      # 热加载；koishi reload 会回退为重启
 | `/feedback`、`/工单` | GET        | 工单网页首页（未关闭工单卡片；`/工单` 302 到 `/feedback`）  |
 | `/feedback/closed` | GET           | 已关闭工单归档                                             |
 | `/feedback/t/:id` | GET            | 单张工单详情                                               |
+| `/feedback/image/:file` | GET       | 工单图片（公开，长缓存 immutable；仅允许 png/jpg/gif/webp） |
 | `/feedback/login` | GET            | 工单设备码登录页（与教程共用登录态）                       |
 | `/feedback/login/status` | GET     | 工单登录页轮询：确认后签发 session                         |
 | `/feedback/logout` | GET / POST    | 退出登录：销毁 session 并清除 cookie                       |
@@ -492,8 +494,8 @@ koishi reload caddy      # 热加载；koishi reload 会回退为重启
 | `sync_run_items` | `id`（`runId#seq`）、`runId`、`title`、`action`（synced/skipped/failed）、`reason`、`at`                   |
 | `sync_run_logs` | `id`（`runId#seq`）、`runId`、`level`（info/warn/error）、`message`、`at`                                   |
 | `query_logs` | `id`（自增主键）、`keyword`、`normalized`（小写聚合键）、`userId`、`platform`、`createdAt`             |
-| `feedbacks` | `id`（自增主键＝工单号）、`userId`、`userName`（群昵称 / 用户名）、`channelId`（回推目标）、`platform`、`content`、`status`（pending/replied/closed）、`replyContent`（最新管理员回复）、`repliedBy`、`createdAt`、`repliedAt`、`closedBy`、`closedAt`、`closeReason` |
-| `feedback_comments` | `id`（自增主键）、`feedbackId`（关联工单号）、`userId`、`userName`、`role`（user/admin/system）、`content`、`createdAt` —— 工单讨论区 |
+| `feedbacks` | `id`（自增主键＝工单号）、`userId`、`userName`（群昵称 / 用户名）、`channelId`（回推目标）、`platform`、`content`、`status`（pending/replied/closed）、`replyContent`（最新管理员回复）、`repliedBy`、`createdAt`、`repliedAt`、`closedBy`、`closedAt`、`closeReason`、`images`（JSON：`[{file,width,height}]`） |
+| `feedback_comments` | `id`（自增主键）、`feedbackId`（关联工单号）、`userId`、`userName`、`role`（user/admin/system）、`content`、`createdAt`、`images`（JSON）—— 工单讨论区 |
 
 `wikipages` / `sync_*` 通过 `Tables` 接口增强声明（见 `src/services/database/index.ts`）。
 `sync_snapshot` 是对账引擎的唯一事实来源：即使停机十几天，只要快照还在，
@@ -700,7 +702,8 @@ src/
 │   ├── feedback/
 │   │   ├── index.ts          # 权限判断 / 主动消息检测与发送结果等待 / 生命周期
 │   │   ├── commands.ts       # feedback 命令：提交 / 回复 / 补充 / 关单 / 列表 / 详情 / 工单网页
-│   │   ├── web.ts            # 独立工单网页：卡片列表 / 详情 / 设备码登录 / 回复与关单 API
+│   │   ├── web.ts            # 独立工单网页：卡片列表 / 详情 / 设备码登录 / 回复与关单 API / 图片路由
+│   │   ├── images.ts         # 工单图片：消息元素提取 / 下载校验 / 尺寸解析 / 磁盘存储 / 图片 URL
 │   │   ├── access.ts         # 角色判定：管理员 / wiki 组（channel-authority 二级群）/ 普通用户
 │   │   └── notify.ts         # 新工单 / 补充 / 每日汇总 / 模块工单的推送
 │   ├── tutorial/

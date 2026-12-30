@@ -1,4 +1,7 @@
 ﻿import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { FeedbackPlugin } from "../src/plugins/feedback";
 
 interface SessionLike {
@@ -10,6 +13,8 @@ interface SessionLike {
   author?: { name?: string };
   user?: { authority?: number };
   qq?: any;
+  elements?: any[];
+  content?: string;
   send?: (content: string) => Promise<unknown>;
   observeUser?: (fields: string[]) => Promise<{ authority?: number }>;
 }
@@ -29,6 +34,7 @@ function createHarness(
     allowProactive?: boolean;
     botStateThrows?: boolean;
     closeAuthority?: number;
+    tutorialDir?: string;
   } = {},
 ) {
   const rows: any[] = options.rows ?? [];
@@ -65,6 +71,7 @@ function createHarness(
         closedBy: "",
         closedAt: 0,
         closeReason: "",
+        images: entry.images ?? [],
       };
       rows.push(row);
       return row;
@@ -84,6 +91,7 @@ function createHarness(
         role: entry.role,
         content: entry.content,
         createdAt: Date.now(),
+        images: entry.images ?? [],
       };
       comments.push(comment);
       if (entry.role === "admin") {
@@ -221,6 +229,7 @@ function createHarness(
     feedbackDailyReportCron: options.dailyCron,
     feedbackDailyReportLimit: options.dailyLimit ?? 20,
     feedbackCloseAuthority: options.closeAuthority ?? 3,
+    tutorialDir: options.tutorialDir,
   } as any;
   new FeedbackPlugin(ctx, config);
 
@@ -946,5 +955,147 @@ describe("feedback 命令：列表与详情", () => {
     assert.ok(text.includes("已关闭"));
     assert.ok(text.includes("重复"));
     assert.equal(findElement(reply, "button-group"), undefined);
+  });
+});
+
+describe("feedback 命令：图片", () => {
+  const PNG_1X1 =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nXQAAAAASUVORK5CYII=";
+
+  it("提交反馈时保存消息里的图片，QQ 卡片和详情命令带图片 markdown", async () => {
+    const dir = await fs.mkdtemp(join(tmpdir(), "oni-feedback-img-cmd-"));
+    try {
+      const { actions, rows, direct } = createHarness({
+        cooldown: 0,
+        tutorialDir: join(dir, "tutorials"),
+      });
+
+      const reply = await actions.get("feedback")!(
+        {
+          session: {
+            ...session(),
+            elements: [{ type: "img", attrs: { src: PNG_1X1 } }],
+          },
+        },
+        '页面有问题 <img src="https://example.com/a.png"/>',
+      );
+      assert.ok(elementsText(reply).includes("反馈已提交"));
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].content, "页面有问题", "应清理文本参数里的图片标记");
+      assert.equal(rows[0].images.length, 1);
+      const image = rows[0].images[0];
+      assert.ok(image.file.endsWith(".png"));
+      assert.equal(image.width, 1);
+      assert.equal(image.height, 1);
+
+      const imageDir = join(dir, "feedback-images");
+      const files = await fs.readdir(imageDir);
+      assert.ok(files.includes(image.file), "图片应落盘到 feedback-images");
+
+      assert.equal(direct.length, 1);
+      assert.ok(
+        direct[0].text.includes(
+          `![图片1 #1px #1px](http://127.0.0.1:5140/feedback/image/${image.file})`,
+        ),
+        `新工单提醒应包含 QQ 图片语法：${direct[0].text}`,
+      );
+
+      const detail = await actions.get("feedback.view")!(
+        { session: session("10001") },
+        1,
+      );
+      assert.ok(
+        elementsText(detail).includes(
+          `![图片1 #1px #1px](http://127.0.0.1:5140/feedback/image/${image.file})`,
+        ),
+      );
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("只有图片没有文字也可以提交反馈", async () => {
+    const dir = await fs.mkdtemp(join(tmpdir(), "oni-feedback-img-only-"));
+    try {
+      const { actions, rows } = createHarness({
+        cooldown: 0,
+        tutorialDir: join(dir, "tutorials"),
+      });
+      const reply = await actions.get("feedback")!(
+        {
+          session: {
+            ...session(),
+            elements: [{ type: "img", attrs: { src: PNG_1X1 } }],
+          },
+        },
+        "",
+      );
+      assert.ok(elementsText(reply).includes("反馈已提交"));
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].content, "");
+      assert.equal(rows[0].images.length, 1);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("补充反馈时也会保存图片并提醒管理员群", async () => {
+    const dir = await fs.mkdtemp(join(tmpdir(), "oni-feedback-img-comment-"));
+    try {
+      const { actions, comments, direct } = createHarness({
+        rows: [ticketRow({ id: 1, userId: "10001", status: "pending" })],
+        tutorialDir: join(dir, "tutorials"),
+      });
+      const result = await actions.get("feedback.comment")!(
+        {
+          session: {
+            ...session("10001"),
+            elements: [{ type: "img", attrs: { src: PNG_1X1 } }],
+          },
+        },
+        1,
+        "",
+      );
+      assert.ok(String(result).includes("管理员会收到提醒"));
+      assert.equal(comments.length, 1);
+      assert.equal(comments[0].images.length, 1);
+      const image = comments[0].images[0];
+      assert.ok(
+        direct[0].text.includes(
+          `![图片1 #1px #1px](http://127.0.0.1:5140/feedback/image/${image.file})`,
+        ),
+      );
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("非法图片内容会被忽略，不影响反馈提交", async () => {
+    const dir = await fs.mkdtemp(join(tmpdir(), "oni-feedback-img-bad-"));
+    try {
+      const { actions, rows } = createHarness({
+        cooldown: 0,
+        tutorialDir: join(dir, "tutorials"),
+      });
+      const reply = await actions.get("feedback")!(
+        {
+          session: {
+            ...session(),
+            elements: [
+              {
+                type: "img",
+                attrs: { src: "data:image/png;base64,aGVsbG8=" },
+              },
+            ],
+          },
+        },
+        "只有坏图",
+      );
+      assert.ok(elementsText(reply).includes("反馈已提交"));
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].images.length, 0);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { FeedbackPlugin } from "../src/plugins/feedback";
+import { FeedbackImageStore } from "../src/plugins/feedback/images";
 import { TutorialAuth } from "../src/plugins/tutorial/auth";
 import {
   registerFeedbackRoutes,
@@ -57,8 +61,29 @@ interface HarnessOptions {
   userIds?: string[];
 }
 
+const tempDirs: string[] = [];
+const PNG_1X1_BUFFER = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nXQAAAAASUVORK5CYII=",
+  "base64",
+);
+
+afterEach(async () => {
+  while (tempDirs.length) {
+    await fs.rm(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+async function readStream(body: any): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of body) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks);
+}
+
 async function createHarness(options: HarnessOptions = {}) {
   const auth = new TutorialAuth();
+  const imageDir = await fs.mkdtemp(join(tmpdir(), "oni-feedback-web-img-"));
+  tempDirs.push(imageDir);
+  const imageStore = new FeedbackImageStore(imageDir);
   const rows: FeedbackRow[] = [];
   const comments: FeedbackCommentRow[] = [];
   let nextCommentId = 1;
@@ -340,6 +365,7 @@ async function createHarness(options: HarnessOptions = {}) {
     ctx,
     database: koishiDb,
     bots,
+    imageStore,
     config,
     memberCacheTtlMs: 0,
   });
@@ -440,6 +466,7 @@ async function createHarness(options: HarnessOptions = {}) {
     actions,
     bots,
     koishiDb,
+    imageStore,
     pushedReplies,
     pushedClosed,
     directMessages,
@@ -766,5 +793,93 @@ describe("工单网页：主动消息发送检测", () => {
     assert.equal(data.ok, true);
     assert.equal(data.notified, false);
     assert.ok(String(data.warning).includes("管理员群"));
+  });
+});
+
+describe("工单网页：图片", () => {
+  it("卡片展示图片，图片路由返回原图并拒绝非法文件名", async () => {
+    const h = await createHarness();
+    const image = await h.imageStore.saveBytes(PNG_1X1_BUFFER);
+    h.rows.push(feedbackRow({ id: 1, content: "", images: [image] }));
+
+    const home = await h.call("GET", "/feedback");
+    const html = String(home.body);
+    assert.ok(html.includes(`src="/feedback/image/${image.file}"`));
+    assert.ok(html.includes("（见图片）"));
+
+    const res = await h.call("GET", "/feedback/image/:filename", {
+      params: { filename: image.file },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers["content-type"], "image/png");
+    assert.equal(res.headers["cache-control"], "public, max-age=31536000, immutable");
+    const bytes = await readStream(res.body);
+    assert.equal(bytes.length, PNG_1X1_BUFFER.length);
+    assert.deepEqual(bytes, PNG_1X1_BUFFER);
+
+    const bad = await h.call("GET", "/feedback/image/:filename", {
+      params: { filename: "../secret.png" },
+    });
+    assert.equal(bad.status, 404);
+  });
+
+  it("评论里的图片也会渲染在讨论区", async () => {
+    const h = await createHarness();
+    const image = await h.imageStore.saveBytes(PNG_1X1_BUFFER);
+    h.rows.push(feedbackRow({ id: 1, content: "问题" }));
+    h.comments.push({
+      id: 1,
+      feedbackId: 1,
+      userId: "user-1",
+      userName: "缺氧老玩家",
+      role: "user",
+      content: "",
+      createdAt: Date.now(),
+      images: [image],
+    });
+    const detail = await h.call("GET", "/feedback/t/:id", {
+      params: { id: "1" },
+    });
+    const html = String(detail.body);
+    assert.ok(html.includes(`src="/feedback/image/${image.file}"`));
+    assert.ok(html.includes("（见图片）"));
+  });
+});
+
+describe("工单图片存储", () => {
+  it("解析 data URI 图片尺寸并拒绝伪造图片/非法扩展名", async () => {
+    const dir = await fs.mkdtemp(join(tmpdir(), "oni-feedback-img-store-"));
+    tempDirs.push(dir);
+    const store = new FeedbackImageStore(dir);
+    const saved = await store.saveSource(
+      {},
+      {
+        src: `data:image/png;base64,${PNG_1X1_BUFFER.toString("base64")}`,
+      },
+    );
+    assert.ok(saved.file.endsWith(".png"));
+    assert.equal(saved.width, 1);
+    assert.equal(saved.height, 1);
+    const info = await store.getImage(saved.file);
+    assert.ok(info);
+    assert.equal(info!.contentType, "image/png");
+
+    await assert.rejects(
+      () =>
+        store.saveSource(
+          {},
+          { src: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=" },
+        ),
+      /只支持 png/,
+    );
+    await assert.rejects(
+      () =>
+        store.saveSource(
+          {},
+          { src: "data:image/png;base64,aGVsbG8=" },
+        ),
+      /只支持 png/,
+    );
+    assert.equal(await store.getImage("../secret.png"), null);
   });
 });

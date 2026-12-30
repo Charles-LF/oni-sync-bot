@@ -142,6 +142,7 @@ export function registerSyncModels(context: Context): void {
       closedBy: "string",
       closedAt: "integer",
       closeReason: "text",
+      images: "text",
     },
     { primary: "id", autoInc: true },
   );
@@ -156,6 +157,7 @@ export function registerSyncModels(context: Context): void {
       role: "string",
       content: "text",
       createdAt: "integer",
+      images: "text",
     },
     { primary: "id", autoInc: true },
   );

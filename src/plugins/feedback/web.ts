@@ -3,6 +3,7 @@ import { gzipSync } from "node:zlib";
 import type { Config } from "../../config";
 import type {
   FeedbackCommentRow,
+  FeedbackImage,
   FeedbackListPage,
   FeedbackRow,
   FeedbackStatus,
@@ -36,6 +37,10 @@ import {
   type FeedbackViewer,
 } from "./access";
 import { adminChannels, notifyComment } from "./notify";
+import {
+  feedbackImagePath,
+  type FeedbackImageStore,
+} from "./images";
 
 export interface FeedbackWebDb {
   getFeedback(id: number): Promise<FeedbackRow | undefined>;
@@ -59,6 +64,7 @@ export interface FeedbackWebDb {
       userName?: string;
       role: "user" | "admin" | "system";
       content: string;
+      images?: FeedbackImage[];
     },
   ): Promise<FeedbackCommentRow>;
 }
@@ -106,6 +112,7 @@ export interface FeedbackWebDeps {
   /** Koishi database（查 binding / user / channel） */
   database?: any;
   bots?: Iterable<any>;
+  imageStore?: FeedbackImageStore;
   config: Config;
   memberCacheTtlMs?: number;
 }
@@ -595,6 +602,29 @@ img { max-width: 100%; }
   white-space: pre-wrap;
   word-break: break-word;
 }
+.ticket-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 12px;
+}
+.ticket-image-link {
+  display: block;
+  flex: 0 0 auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: #f8fafc;
+  line-height: 0;
+}
+.ticket-image-link:hover { border-color: var(--accent); box-shadow: 0 4px 14px rgba(15, 23, 42, 0.12); }
+.ticket-image-link img {
+  display: block;
+  width: 180px;
+  height: 135px;
+  max-width: 100%;
+  object-fit: cover;
+}
 .comment-empty { color: var(--muted); font-size: 13px; }
 .ticket-discussion {
   margin-top: 14px;
@@ -1004,6 +1034,19 @@ function renderCommentRoleBadge(
   return `<span class="role-badge user">提交者</span>`;
 }
 
+function renderTicketImages(images: FeedbackImage[] | undefined): string {
+  const list = (images ?? []).filter(
+    (image) => image && typeof image.file === "string" && image.file,
+  );
+  if (list.length === 0) return "";
+  return `<div class="ticket-images">${list
+    .map((image, index) => {
+      const src = feedbackImagePath(image.file);
+      return `<a class="ticket-image-link" href="${escapeHtml(src)}" target="_blank" rel="noopener" title="点击查看大图"><img src="${escapeHtml(src)}" alt="图片 ${index + 1}" loading="lazy"></a>`;
+    })
+    .join("")}</div>`;
+}
+
 function renderTicketComments(
   comments: FeedbackCommentRow[],
   adminIds: Set<string>,
@@ -1020,7 +1063,8 @@ ${comments
     <strong title="${escapeHtml(comment.userName || "")}">${escapeHtml(shortName(comment.userName || "未知"))}</strong>
     <span>${formatTime(comment.createdAt)}</span>
   </div>
-  <div class="comment-content">${escapeHtml(comment.content)}</div>
+  <div class="comment-content">${escapeHtml(comment.content || ((comment.images ?? []).length ? "（见图片）" : ""))}</div>
+  ${renderTicketImages(comment.images)}
 </div>`,
   )
   .join("\n")}
@@ -1083,7 +1127,8 @@ function renderTicketCard(
   </div>
   <section class="ticket-section">
     <div class="section-label">📝 反馈内容</div>
-    <div class="ticket-content">${escapeHtml(row.content)}</div>
+    <div class="ticket-content">${escapeHtml(row.content || ((row.images ?? []).length ? "（见图片）" : ""))}</div>
+    ${renderTicketImages(row.images)}
   </section>
   ${discussionHtml}
   ${closeInfo}
@@ -1979,6 +2024,32 @@ export function registerFeedbackRoutes(
       );
     }),
   );
+
+  router.get("/feedback/image/:filename", async (c) => {
+    try {
+      const filename = String(c.params?.filename ?? "");
+      const store = deps.imageStore;
+      const info = store ? await store.getImage(filename) : null;
+      if (!store || !info) {
+        c.status = 404;
+        c.set("Content-Type", "text/plain; charset=utf-8");
+        c.set("Cache-Control", "no-store");
+        c.set("X-Content-Type-Options", "nosniff");
+        c.body = "Not Found";
+        return;
+      }
+      c.status = 200;
+      c.set("Content-Type", info.contentType);
+      c.set("Content-Length", String(info.size));
+      c.set("X-Content-Type-Options", "nosniff");
+      c.set("Cache-Control", "public, max-age=31536000, immutable");
+      c.body = store.createStream(info.path);
+    } catch (error) {
+      logger.warn(`[反馈] 读取工单图片失败：${getErrorMessage(error)}`);
+      c.status = 404;
+      c.body = "Not Found";
+    }
+  });
 
   router.get(
     "/feedback/t/:id",
