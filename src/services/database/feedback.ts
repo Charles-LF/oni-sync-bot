@@ -331,17 +331,97 @@ export class FeedbackRepository {
     replyContent: string,
     repliedBy: string,
     userId = "",
+    images?: FeedbackImage[],
   ): Promise<FeedbackRow> {
-    const content = (replyContent ?? "").trim();
-    if (!content) throw new Error("回复内容不能为空");
+    const content = String(replyContent ?? "").trim();
+    const normalizedImages = normalizeFeedbackImages(images);
+    if (!content && normalizedImages.length === 0) {
+      throw new Error("回复内容不能为空");
+    }
 
     await this.addFeedbackComment(id, {
       role: "admin",
       userId: String(userId ?? ""),
       userName: String(repliedBy ?? ""),
       content,
+      images: normalizedImages,
     });
     return (await this.getFeedback(id))!;
+  }
+
+  /** 所有工单与评论当前引用的图片文件名（孤儿图片清理用） */
+  async listFeedbackImageFiles(): Promise<string[]> {
+    const feedbacks = await this.ctx.database.get("feedbacks", {});
+    const comments = await this.ctx.database.get("feedback_comments", {});
+    const files = new Set<string>();
+    for (const row of [...feedbacks, ...comments]) {
+      for (const image of normalizeFeedbackImages(row.images)) {
+        files.add(image.file);
+      }
+    }
+    return [...files];
+  }
+
+  /**
+   * 清理超过保留期的已关闭工单及其评论，返回可删除的图片文件名。
+   * 仅删除已关闭且关闭时间早于 before 的工单；被其它未删除工单引用的图片不会返回。
+   */
+  async purgeClosedFeedbacks(
+    before: number,
+  ): Promise<{ removed: number; images: string[] }> {
+    const cutoff = Number(before);
+    if (!Number.isFinite(cutoff)) return { removed: 0, images: [] };
+    const feedbacks = await this.ctx.database.get("feedbacks", {});
+    const expired = feedbacks.filter((row) => {
+      if (row.status !== "closed") return false;
+      const at = Number(row.closedAt || row.createdAt || 0);
+      return at > 0 && at < cutoff;
+    });
+    if (expired.length === 0) return { removed: 0, images: [] };
+
+    const expiredIds = new Set(expired.map((row) => Number(row.id)));
+    const comments = await this.ctx.database.get("feedback_comments", {});
+    const relatedComments = comments.filter((comment) =>
+      expiredIds.has(Number(comment.feedbackId)),
+    );
+    const remainingFeedbacks = feedbacks.filter(
+      (row) => !expiredIds.has(Number(row.id)),
+    );
+    const remainingComments = comments.filter(
+      (comment) => !expiredIds.has(Number(comment.feedbackId)),
+    );
+
+    const keptImages = new Set<string>();
+    for (const row of remainingFeedbacks) {
+      for (const image of normalizeFeedbackImages(row.images)) {
+        keptImages.add(image.file);
+      }
+    }
+    for (const comment of remainingComments) {
+      for (const image of normalizeFeedbackImages(comment.images)) {
+        keptImages.add(image.file);
+      }
+    }
+
+    const deleteImages = new Set<string>();
+    for (const row of expired) {
+      for (const image of normalizeFeedbackImages(row.images)) {
+        if (!keptImages.has(image.file)) deleteImages.add(image.file);
+      }
+    }
+    for (const comment of relatedComments) {
+      for (const image of normalizeFeedbackImages(comment.images)) {
+        if (!keptImages.has(image.file)) deleteImages.add(image.file);
+      }
+    }
+
+    for (const comment of relatedComments) {
+      await this.ctx.database.remove("feedback_comments", { id: comment.id });
+    }
+    for (const row of expired) {
+      await this.ctx.database.remove("feedbacks", { id: row.id });
+    }
+    return { removed: expired.length, images: [...deleteImages] };
   }
 
   /** 关单：只有具备权限的人才会调用到这里（权限在命令 / 控制台层校验） */

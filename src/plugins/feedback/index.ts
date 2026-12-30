@@ -1,6 +1,6 @@
 import { Context, Session } from "koishi";
 import type { Config } from "../../config";
-import type { FeedbackRow } from "../../services/database";
+import type { FeedbackImage, FeedbackRow } from "../../services/database";
 import type {
   DirectMessageDispatchResult,
   DirectMessageStatus,
@@ -16,10 +16,16 @@ import {
 import { registerFeedbackRoutes } from "./web";
 import {
   FeedbackImageStore,
+  formatImageRefs,
   resolveFeedbackImageDir,
   resolveFeedbackImageMaxBytes,
 } from "./images";
 import { formatFeedbackReply, normalizeChannelId } from "../../utils/format";
+import { resolveTutorialBaseUrl } from "../tutorial/router";
+
+/** 已关闭工单保留天数：超过后连同图片一起清理 */
+export const FEEDBACK_CLOSED_RETENTION_DAYS = 30;
+const FEEDBACK_CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 /**
  * 反馈工单插件：接命令 → 调库 → 走 `ctx.oniSync.enqueueDirectMessage`
@@ -49,8 +55,62 @@ export class FeedbackPlugin {
     );
     registerCommands(this, ctx);
     this.registerDailyReport(ctx);
+    this.registerClosedTicketCleanup(ctx);
     this.setupWatchedReporting(ctx);
     this.registerWebRoutes(ctx);
+  }
+
+  /** 定期清理超过保留期的已关闭工单与图片（启动时先跑一次，之后每 6 小时） */
+  private registerClosedTicketCleanup(ctx: Context): void {
+    void this.purgeExpiredFeedback().catch(() => undefined);
+    const timer = setInterval(() => {
+      void this.purgeExpiredFeedback().catch(() => undefined);
+    }, FEEDBACK_CLEANUP_INTERVAL_MS);
+    timer.unref?.();
+    if (typeof (ctx as any)?.on === "function") {
+      (ctx as any).on("dispose", () => clearInterval(timer));
+    }
+  }
+
+  /** 清理 30 天前已关闭的工单（连同评论与图片文件），并清理 24 小时前未引用的上传图片 */
+  async purgeExpiredFeedback(
+    now = Date.now(),
+  ): Promise<{ removed: number; images: number; orphans: number }> {
+    const db: any = this.ctx.oniDb;
+    if (!db) return { removed: 0, images: 0, orphans: 0 };
+    let removed = 0;
+    let images = 0;
+    let orphans = 0;
+    try {
+      if (typeof db.purgeClosedFeedbacks === "function") {
+        const cutoff =
+          now - FEEDBACK_CLOSED_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+        const result = await db.purgeClosedFeedbacks(cutoff);
+        if (result && result.removed) {
+          removed = result.removed;
+          images = await this.images.deleteImages(result.images ?? []);
+          logger.info(
+            `[反馈] 已清理 ${removed} 条 30 天前关闭的工单，删除 ${images} 张图片`,
+          );
+        }
+      }
+      if (typeof db.listFeedbackImageFiles === "function") {
+        const referenced = new Set<string>(
+          await db.listFeedbackImageFiles(),
+        );
+        orphans = await this.images.cleanupOrphanImages(
+          referenced,
+          now - 24 * 60 * 60 * 1000,
+        );
+        if (orphans > 0) {
+          logger.info(`[反馈] 已清理 ${orphans} 张 24 小时前未引用的上传图片`);
+        }
+      }
+      return { removed, images, orphans };
+    } catch (error) {
+      logger.warn(`[反馈] 清理过期工单失败：${getErrorMessage(error)}`);
+      return { removed, images, orphans };
+    }
   }
 
   /** 独立工单网页（不放在 Koishi 控制台里，与教程一样挂 ctx.server） */
@@ -337,7 +397,7 @@ export class FeedbackPlugin {
     id: number,
     replyContent: string,
     adminId: string,
-    options: { userId?: string } = {},
+    options: { userId?: string; images?: FeedbackImage[] } = {},
   ): Promise<{
     ok: boolean;
     message: string;
@@ -352,12 +412,18 @@ export class FeedbackPlugin {
         replyContent,
         adminId,
         options.userId ?? "",
+        options.images,
       );
     } catch (error) {
       return { ok: false, message: getErrorMessage(error) };
     }
 
-    const push = await this.deliverFeedbackPush(ctx, "reply", row);
+    const replyImages = formatImageRefs(
+      options.images,
+      resolveTutorialBaseUrl(ctx, this.config),
+    );
+    const pushRow = { ...row, replyImages };
+    const push = await this.deliverFeedbackPush(ctx, "reply", pushRow);
     if (push.notified) {
       logger.info(
         `[反馈] #${row.id} 已由 ${adminId || "控制台"} 回复，通知已发送 → ${row.channelId}`,
@@ -379,7 +445,7 @@ export class FeedbackPlugin {
       warning: push.warning,
       message:
         `工单 #${id} 已回复（仍未关闭，可以继续讨论），但通知未发出：${push.warning || "未知原因"}；` +
-        `可让管理员手动转达：\n${formatFeedbackReply({ ...row, platform: "text" })}`,
+        `可让管理员手动转达：\n${formatFeedbackReply({ ...row, platform: "text", images: replyImages })}`,
       entry: row,
     };
   }

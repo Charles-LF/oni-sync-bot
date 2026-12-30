@@ -1,5 +1,6 @@
 import type { Context } from "koishi";
 import { gzipSync } from "node:zlib";
+import { rm } from "node:fs/promises";
 import type { Config } from "../../config";
 import type {
   FeedbackCommentRow,
@@ -9,7 +10,7 @@ import type {
   FeedbackStatus,
 } from "../../services/database";
 import { TtlCache } from "../../utils/cache";
-import { formatWikiTime } from "../../utils/format";
+import { formatWikiTime, stripImageMarkup } from "../../utils/format";
 import { getErrorMessage, logger } from "../../utils/tools";
 import {
   buildClearSessionCookie,
@@ -36,13 +37,23 @@ import {
   type FeedbackAccessBase,
   type FeedbackViewer,
 } from "./access";
-import { adminChannels, notifyComment } from "./notify";
+import { adminChannels, notifyAdmins, notifyComment } from "./notify";
 import {
   feedbackImagePath,
+  MAX_FEEDBACK_IMAGES,
   type FeedbackImageStore,
 } from "./images";
 
 export interface FeedbackWebDb {
+  createFeedback(entry: {
+    userId: string;
+    userName?: string;
+    channelId: string;
+    platform?: string;
+    content: string;
+    images?: FeedbackImage[];
+  }): Promise<FeedbackRow>;
+  latestFeedbackOf?(userId: string): Promise<FeedbackRow | undefined>;
   getFeedback(id: number): Promise<FeedbackRow | undefined>;
   listOpenFeedbacksPage(query: {
     status?: FeedbackStatus | "open";
@@ -80,7 +91,7 @@ export interface FeedbackWebHost {
     id: number,
     replyContent: string,
     adminId: string,
-    options?: { userId?: string },
+    options?: { userId?: string; images?: FeedbackImage[] },
   ): Promise<{
     ok: boolean;
     message: string;
@@ -217,6 +228,34 @@ function parseBody(
   if (body === undefined || body === null) return allowEmpty ? {} : null;
   if (typeof body !== "object" || Array.isArray(body)) return null;
   return body as Record<string, unknown>;
+}
+
+interface UploadedFileLike {
+  filepath?: string;
+  path?: string;
+  originalFilename?: string;
+  name?: string;
+  mimetype?: string;
+  type?: string;
+  size?: number;
+}
+
+function pickUploadedFile(c: RouteContext): UploadedFileLike | null {
+  const files = c.request?.files;
+  if (!files || typeof files !== "object") return null;
+  const record = files as Record<string, unknown>;
+  const candidates: unknown[] = [
+    record.file,
+    record["file[]"],
+    ...Object.values(record),
+  ];
+  for (const candidate of candidates) {
+    const value = Array.isArray(candidate) ? candidate[0] : candidate;
+    if (value && typeof value === "object") {
+      return value as UploadedFileLike;
+    }
+  }
+  return null;
 }
 
 function safeJsonForScript(value: unknown): string {
@@ -899,6 +938,37 @@ img { max-width: 100%; }
 .modal-result.error { background: var(--danger-soft); color: var(--danger); }
 .modal-result.warning { background: var(--warn-soft); color: var(--warn); }
 .modal-result.success { background: var(--ok-soft); color: var(--ok); }
+.hero-actions { margin-top: 12px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.upload-block { display: grid; gap: 6px; }
+.upload-input { font-size: 12px; color: var(--text-soft); max-width: 100%; }
+.upload-preview { display: flex; flex-wrap: wrap; gap: 8px; }
+.upload-preview-item {
+  position: relative;
+  width: 84px;
+  height: 84px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: #f8fafc;
+}
+.upload-preview-item img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.upload-remove {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(15, 23, 42, 0.72);
+  color: #fff;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.upload-status { font-size: 12px; color: var(--muted); min-height: 16px; }
+.upload-status.error { color: var(--danger); }
+.upload-status.ok { color: var(--ok); }
 .toast {
   position: fixed;
   left: 50%;
@@ -1063,7 +1133,7 @@ ${comments
     <strong title="${escapeHtml(comment.userName || "")}">${escapeHtml(shortName(comment.userName || "未知"))}</strong>
     <span>${formatTime(comment.createdAt)}</span>
   </div>
-  <div class="comment-content">${escapeHtml(comment.content || ((comment.images ?? []).length ? "（见图片）" : ""))}</div>
+  <div class="comment-content">${escapeHtml(stripImageMarkup(comment.content) || ((comment.images ?? []).length ? "（见图片）" : ""))}</div>
   ${renderTicketImages(comment.images)}
 </div>`,
   )
@@ -1082,12 +1152,13 @@ function renderTicketCard(
   const title = options.detailLink
     ? `<h1 class="ticket-id">工单 #${row.id}</h1>`
     : `<a class="ticket-id" href="${titleHref}">工单 #${row.id}</a>`;
+  const closeReason = stripImageMarkup(row.closeReason);
   const closeInfo = open
     ? ""
     : `<div class="close-info">
   🔒 由 <strong>${escapeHtml(row.closedBy || "管理员")}</strong> 于 ${formatTime(row.closedAt)} 关闭${
-    row.closeReason
-      ? ` · 理由：${escapeHtml(row.closeReason)}`
+    closeReason
+      ? ` · 理由：${escapeHtml(closeReason)}`
       : ""
   }
 </div>`;
@@ -1127,7 +1198,7 @@ function renderTicketCard(
   </div>
   <section class="ticket-section">
     <div class="section-label">📝 反馈内容</div>
-    <div class="ticket-content">${escapeHtml(row.content || ((row.images ?? []).length ? "（见图片）" : ""))}</div>
+    <div class="ticket-content">${escapeHtml(stripImageMarkup(row.content) || ((row.images ?? []).length ? "（见图片）" : ""))}</div>
     ${renderTicketImages(row.images)}
   </section>
   ${discussionHtml}
@@ -1262,6 +1333,181 @@ const MODAL_SCRIPT = `<script>
       });
     });
   }
+  function compressImageFile(file) {
+    return new Promise(function (resolve) {
+      if (!file || file.size <= 512 * 1024 || /^image\\/gif$/i.test(file.type || "")) {
+        resolve(file);
+        return;
+      }
+      if (!window.URL || !window.URL.createObjectURL || !document.createElement) {
+        resolve(file);
+        return;
+      }
+      var url = window.URL.createObjectURL(file);
+      var img = new Image();
+      img.onload = function () {
+        try {
+          var maxSide = 1920;
+          var width0 = img.width || 1;
+          var height0 = img.height || 1;
+          var scale = Math.min(1, maxSide / Math.max(width0, height0));
+          if (scale === 1 && file.size <= 1024 * 1024) {
+            window.URL.revokeObjectURL(url);
+            resolve(file);
+            return;
+          }
+          var width = Math.max(1, Math.round(width0 * scale));
+          var height = Math.max(1, Math.round(height0 * scale));
+          var canvas = document.createElement("canvas");
+          canvas.width = width;
+          canvas.height = height;
+          var ctx = canvas.getContext("2d");
+          if (!ctx) {
+            window.URL.revokeObjectURL(url);
+            resolve(file);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, width, height);
+          canvas.toBlob(function (blob) {
+            window.URL.revokeObjectURL(url);
+            if (!blob || !/^image\\/(webp|jpeg|png)$/i.test(blob.type || "")) {
+              resolve(file);
+              return;
+            }
+            if (blob.size >= file.size) {
+              resolve(file);
+              return;
+            }
+            var type = blob.type;
+            var ext = type === "image/webp" ? ".webp" : type === "image/png" ? ".png" : ".jpg";
+            var base = String(file.name || "image").replace(/\\.[^.]+$/, "");
+            try {
+              resolve(new File([blob], base + ext, { type: type }));
+            } catch (e) {
+              resolve(file);
+            }
+          }, "image/webp", 0.82);
+        } catch (e) {
+          try { window.URL.revokeObjectURL(url); } catch (_) {}
+          resolve(file);
+        }
+      };
+      img.onerror = function () {
+        try { window.URL.revokeObjectURL(url); } catch (e) {}
+        resolve(file);
+      };
+      img.src = url;
+    });
+  }
+
+  function createImageUploader(host) {
+    var images = [];
+    var uploading = 0;
+    var block = make("div", "upload-block");
+    var label = make("label", "field-label", "图片（可选，最多 6 张）");
+    var input = make("input", "upload-input");
+    input.type = "file";
+    input.accept = "image/png,image/jpeg,image/gif,image/webp";
+    input.multiple = true;
+    var preview = make("div", "upload-preview");
+    var status = make("div", "upload-status");
+    block.appendChild(label);
+    block.appendChild(input);
+    block.appendChild(preview);
+    block.appendChild(status);
+    host.appendChild(block);
+    function setStatus(text, kind) {
+      status.textContent = text || "";
+      status.className = "upload-status" + (kind ? " " + kind : "");
+    }
+    function rerender() {
+      clearNode(preview);
+      images.forEach(function (image, index) {
+        var item = make("div", "upload-preview-item");
+        var img = make("img");
+        img.src = "/feedback/image/" + encodeURIComponent(image.file);
+        img.alt = "图片 " + (index + 1);
+        item.appendChild(img);
+        var remove = make("button", "upload-remove", "×");
+        remove.type = "button";
+        remove.title = "移除图片";
+        remove.addEventListener("click", function () {
+          images.splice(index, 1);
+          rerender();
+          setStatus(images.length ? "已添加 " + images.length + " 张图片" : "", images.length ? "ok" : "");
+        });
+        item.appendChild(remove);
+        preview.appendChild(item);
+      });
+    }
+    input.addEventListener("change", function () {
+      var files = Array.prototype.slice.call(input.files || []);
+      input.value = "";
+      files.forEach(function (file) {
+        if (images.length + uploading >= 6) {
+          setStatus("最多上传 6 张图片", "error");
+          return;
+        }
+        if (!/^image\\/(png|jpeg|gif|webp)$/i.test(file.type || "")) {
+          setStatus("只支持 png / jpg / gif / webp 图片", "error");
+          return;
+        }
+        if (file.size > 20 * 1024 * 1024) {
+          setStatus("原图不能超过 20MB", "error");
+          return;
+        }
+        uploading++;
+        setStatus("图片处理中…", "");
+        compressImageFile(file).then(function (outFile) {
+          if (outFile.size > 5 * 1024 * 1024) {
+            uploading--;
+            setStatus("单张图片不能超过 5MB（压缩后仍过大）", "error");
+            return;
+          }
+          setStatus("图片上传中…", "");
+          var form = new FormData();
+          form.append("file", outFile, outFile.name || "image");
+          return fetch("/api/feedback/assets", {
+            method: "POST",
+            credentials: "same-origin",
+            body: form
+          }).then(function (res) {
+            return res.json().catch(function () { return {}; }).then(function (data) {
+              return { status: res.status, data: data || {} };
+            });
+          }).then(function (out) {
+            uploading--;
+            if (out.status === 401) {
+              setStatus("登录已过期，请重新登录。", "error");
+              return;
+            }
+            if (out.data.ok !== true) {
+              setStatus(out.data.error || "图片上传失败", "error");
+              return;
+            }
+            if (images.length >= 6) {
+              setStatus("已达 6 张上限", "error");
+              return;
+            }
+            images.push(out.data.image);
+            rerender();
+            setStatus(images.length >= 6 ? "已达 6 张上限" : "已添加 " + images.length + " 张图片", "ok");
+          }).catch(function () {
+            uploading--;
+            setStatus("网络异常，图片上传失败", "error");
+          });
+        }).catch(function () {
+          uploading--;
+          setStatus("图片处理失败", "error");
+        });
+      });
+    });
+    return {
+      getImages: function () { return images.slice(); },
+      isUploading: function () { return uploading > 0; }
+    };
+  }
+
   function handleResult(out, resultBox, submitBtn, onSuccess) {
     var data = out.data || {};
     if (out.status === 401) {
@@ -1315,27 +1561,102 @@ const MODAL_SCRIPT = `<script>
         ? "回复会推送到提交者所在的群聊；工单保持打开，可继续讨论。"
         : "补充内容会记录到工单讨论区，并提醒管理员查看。"
     ));
-    bodyEl.appendChild(make("label", "field-label", asStaff ? "回复内容（必填）" : "补充内容（必填）"));
+    bodyEl.appendChild(make("label", "field-label", asStaff ? "回复内容（必填，可只发图片）" : "补充内容（必填，可只发图片）"));
     var textarea = make("textarea", "modal-textarea");
     textarea.maxLength = 2000;
     textarea.rows = 5;
     textarea.placeholder = "写点有帮助的内容…";
     bodyEl.appendChild(textarea);
+    var uploader = createImageUploader(bodyEl);
     var resultBox = make("div", "modal-result hidden");
     bodyEl.appendChild(resultBox);
 
     addFootButton("取消", "", closeModal);
     var submit = addFootButton(asStaff ? "提交回复" : "提交补充", "primary", function () {
       var text = String(textarea.value || "").trim();
-      if (!text) { setResult(resultBox, "error", "内容不能为空。"); textarea.focus(); return; }
+      if (uploader.isUploading()) { setResult(resultBox, "error", "图片还在上传，请稍候…"); return; }
+      var images = uploader.getImages();
+      if (!text && images.length === 0) { setResult(resultBox, "error", "请填写内容或上传图片。"); textarea.focus(); return; }
       submit.disabled = true;
       submit.setAttribute("data-label", asStaff ? "提交回复" : "提交补充");
       submit.textContent = "提交中…";
-      postJson("/api/feedback/reply", { id: Number(id), content: text })
+      postJson("/api/feedback/reply", { id: Number(id), content: text, images: images })
         .then(function (out) { handleResult(out, resultBox, submit); })
         .catch(function () {
           submit.disabled = false;
           submit.textContent = submit.getAttribute("data-label") || "提交";
+          setResult(resultBox, "error", "网络异常，请稍后重试。");
+        });
+    });
+    openModal();
+    window.setTimeout(function () { textarea.focus(); }, 30);
+  }
+
+  function openCreate() {
+    clearNode(bodyEl);
+    clearNode(footEl);
+    titleEl.textContent = "新建工单";
+    if (!VIEWER.loggedIn) {
+      promptLogin("请先登录后再新建工单。");
+      openModal();
+      return;
+    }
+    if (!VIEWER.channelId) {
+      bodyEl.appendChild(make("p", "modal-notice warning", "当前登录没有绑定 QQ 群：请先在目标 QQ 群里发送登录页上的「确认登录 XXXX-XXXX」后再新建工单，回复通知会发到该群。"));
+      var loginLink = make("a", "btn primary", "去登录页");
+      loginLink.href = "/feedback/login";
+      footEl.appendChild(loginLink);
+      addFootButton("取消", "", closeModal);
+      openModal();
+      return;
+    }
+    bodyEl.appendChild(make("p", "modal-note", "工单会绑定你登录时所在的群：" + VIEWER.channelId + "（回复 / 关单通知会推送到该群）。"));
+    bodyEl.appendChild(make("label", "field-label", "反馈内容（必填，可只发图片）"));
+    var textarea = make("textarea", "modal-textarea");
+    textarea.maxLength = 2000;
+    textarea.rows = 5;
+    textarea.placeholder = "描述你遇到的问题或建议…";
+    bodyEl.appendChild(textarea);
+    var uploader = createImageUploader(bodyEl);
+    var resultBox = make("div", "modal-result hidden");
+    bodyEl.appendChild(resultBox);
+
+    addFootButton("取消", "", closeModal);
+    var submit = addFootButton("提交工单", "primary", function () {
+      var text = String(textarea.value || "").trim();
+      if (uploader.isUploading()) { setResult(resultBox, "error", "图片还在上传，请稍候…"); return; }
+      var images = uploader.getImages();
+      if (!text && images.length === 0) { setResult(resultBox, "error", "请填写反馈内容或上传图片。"); textarea.focus(); return; }
+      submit.disabled = true;
+      submit.setAttribute("data-label", "提交工单");
+      submit.textContent = "提交中…";
+      postJson("/api/feedback/create", { content: text, images: images })
+        .then(function (out) {
+          var data = out.data || {};
+          if (out.status === 401) {
+            setResult(resultBox, "error", "登录已过期，请重新登录后再操作。");
+            submit.disabled = false;
+            submit.textContent = "提交工单";
+            return;
+          }
+          if (data.ok !== true) {
+            setResult(resultBox, "error", data.error || "提交失败，请稍后重试。");
+            submit.disabled = false;
+            submit.textContent = "提交工单";
+            return;
+          }
+          setResult(resultBox, "success", data.message || "工单已创建");
+          showToast(data.message || "工单已创建");
+          needsReload = true;
+          clearNode(footEl);
+          var viewLink = make("a", "btn primary", "查看工单");
+          viewLink.href = data.ticketUrl || "/feedback";
+          footEl.appendChild(viewLink);
+          addFootButton("关闭", "", closeModal);
+        })
+        .catch(function () {
+          submit.disabled = false;
+          submit.textContent = "提交工单";
           setResult(resultBox, "error", "网络异常，请稍后重试。");
         });
     });
@@ -1399,6 +1720,8 @@ const MODAL_SCRIPT = `<script>
     if (action === "reply") openReply(id, ownerId);
     else if (action === "close") openClose(id);
   });
+  var newBtn = document.getElementById("fb-new-btn");
+  if (newBtn) newBtn.addEventListener("click", openCreate);
   closeBtn.addEventListener("click", closeModal);
   modal.addEventListener("click", function (event) {
     if (event.target === modal) closeModal();
@@ -1416,6 +1739,7 @@ function renderModalScript(viewer: FeedbackViewer): string {
     role: viewer.role,
     canModerate: viewer.canModerate,
     canClose: viewer.canClose,
+    channelId: viewer.channelId || "",
   });
   return MODAL_SCRIPT.replace("__VIEWER_JSON__", () => json);
 }
@@ -1489,6 +1813,7 @@ ${renderPagination({
   <h1>${isClosed ? "已关闭工单" : "反馈工单"}</h1>
   <p>${isClosed ? "已经处理完成的工单归档。" : "缺氧 BWiki 工单列表：查看未关闭工单，回复讨论或关闭工单。"}</p>
   ${viewerLine}
+  ${!isClosed ? `<div class="hero-actions"><button type="button" class="btn primary" id="fb-new-btn">✏️ 新建工单</button></div>` : ""}
 </section>
 <div class="page-toolbar">
   <form class="search-form" method="get" action="${isClosed ? "/feedback/closed" : "/feedback"}">
@@ -1686,6 +2011,25 @@ export function registerFeedbackRoutes(
     logger.warn("[反馈] 未找到 server/router 服务，工单网页路由未注册");
     return;
   }
+  if (typeof router.use === "function" && deps.imageStore) {
+    const maxPayload = deps.imageStore.maxBytes + 512 * 1024;
+    const guard: any = async (c: any, next: () => Promise<unknown>) => {
+      if (String(c.path ?? "") !== "/api/feedback/assets") return next();
+      const header =
+        c.headers?.["content-length"] ?? c.headers?.["Content-Length"];
+      const length = Number(Array.isArray(header) ? header[0] : header);
+      if (Number.isFinite(length) && length > maxPayload) {
+        c.status = 413;
+        c.set("Content-Type", "application/json; charset=utf-8");
+        c.set("Cache-Control", "no-store");
+        c.body = JSON.stringify({ ok: false, error: "图片超过大小限制" });
+        return;
+      }
+      return next();
+    };
+    guard[Symbol.for("noParseBody")] = true;
+    router.use(guard);
+  }
   const { auth } = deps;
   const hostCtx = deps.ctx ?? ctx;
   const readService = (target: any, name: string) =>
@@ -1750,6 +2094,31 @@ export function registerFeedbackRoutes(
         channelId: session.channelId,
       },
     );
+  };
+
+  /** 校验前端提交的已上传图片文件名，返回服务端重新解析出的元数据 */
+  const resolveSubmittedImages = async (
+    raw: unknown,
+  ): Promise<FeedbackImage[]> => {
+    const list = Array.isArray(raw) ? raw : [];
+    const out: FeedbackImage[] = [];
+    const seen = new Set<string>();
+    for (const item of list) {
+      if (out.length >= MAX_FEEDBACK_IMAGES) break;
+      const file =
+        typeof item === "string"
+          ? item
+          : item && typeof item === "object"
+            ? String((item as any).file ?? "")
+            : "";
+      const key = file.trim();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      if (!deps.imageStore) continue;
+      const image = await deps.imageStore.inspect(key);
+      if (image) out.push(image);
+    }
+    return out;
   };
 
   const requireApiSession = (c: RouteContext): SessionRecord | null => {
@@ -1891,6 +2260,134 @@ export function registerFeedbackRoutes(
   };
   router.post("/feedback/logout", wrapHtml(logoutHandler));
   router.get("/feedback/logout", wrapHtml(logoutHandler));
+
+  // ------------------------------------------------------------ 图片上传 / 新建工单
+
+  router.post(
+    "/api/feedback/assets",
+    wrapApi(async (c) => {
+      const file = pickUploadedFile(c);
+      const tempPath = file
+        ? String(file.filepath || file.path || "")
+        : "";
+      try {
+        const session = requireApiSession(c);
+        if (!session) return;
+        if (!deps.imageStore) {
+          sendJson(c, 500, { ok: false, error: "图片存储未初始化" });
+          return;
+        }
+        if (!file) {
+          sendJson(c, 400, { ok: false, error: "缺少图片文件" });
+          return;
+        }
+        if (!tempPath) {
+          sendJson(c, 400, { ok: false, error: "图片临时文件不存在" });
+          return;
+        }
+        const image = await deps.imageStore.saveUploadedFile(tempPath);
+        sendJson(c, 200, { ok: true, image });
+      } catch (error) {
+        sendJson(c, 400, { ok: false, error: getErrorMessage(error) });
+      } finally {
+        if (tempPath) {
+          await rm(tempPath, { force: true }).catch(() => undefined);
+        }
+      }
+    }),
+  );
+
+  router.post(
+    "/api/feedback/create",
+    wrapApi(async (c) => {
+      const session = requireApiSession(c);
+      if (!session) return;
+      const body = parseBody(c);
+      if (!body) {
+        sendJson(c, 400, { ok: false, error: "请求体格式错误" });
+        return;
+      }
+      const content = String(body.content ?? "").trim();
+      if (content.length > MAX_REPLY_LENGTH) {
+        sendJson(c, 400, {
+          ok: false,
+          error: `反馈内容太长（上限 ${MAX_REPLY_LENGTH} 字）`,
+        });
+        return;
+      }
+      const images = await resolveSubmittedImages(body.images);
+      if (!content && images.length === 0) {
+        sendJson(c, 400, { ok: false, error: "请填写反馈内容或上传图片" });
+        return;
+      }
+      const channelId = String(session.channelId ?? "").trim();
+      if (!channelId) {
+        sendJson(c, 400, {
+          ok: false,
+          error:
+            "当前登录未绑定 QQ 群：请先在目标 QQ 群里发送「确认登录 XXXX-XXXX」后再新建工单",
+        });
+        return;
+      }
+      const cooldownMinutes = Math.max(
+        0,
+        Number(config.feedbackCooldownMinutes ?? 10),
+      );
+      if (
+        cooldownMinutes > 0 &&
+        typeof (deps.db as any).latestFeedbackOf === "function"
+      ) {
+        try {
+          const latest = await (deps.db as any).latestFeedbackOf(
+            session.userId,
+          );
+          const wait = latest
+            ? Number(latest.createdAt) +
+              cooldownMinutes * 60_000 -
+              Date.now()
+            : 0;
+          if (wait > 0) {
+            const minutes = Math.max(1, Math.ceil(wait / 60_000));
+            sendJson(c, 429, {
+              ok: false,
+              error: `你刚提交过工单 #${latest.id}，请 ${minutes} 分钟后再试`,
+            });
+            return;
+          }
+        } catch (error) {
+          logger.debug(
+            `[反馈] 网页新建工单冷却检查失败：${getErrorMessage(error)}`,
+          );
+        }
+      }
+      const viewer = await viewerFor(session);
+      const platform = String(session.platform ?? "").trim() || "qq";
+      try {
+        const row = await deps.db.createFeedback({
+          userId: session.userId,
+          userName: viewer.displayName,
+          channelId,
+          platform,
+          content,
+          images,
+        });
+        const ticketUrl = `/feedback/t/${row.id}`;
+        logger.info(
+          `[反馈] #${row.id} 来自工单网页 ${row.userName || row.userId} @ ${channelId}`,
+        );
+        notifyAdmins(hostCtx, config, row);
+        sendJson(c, 200, {
+          ok: true,
+          id: row.id,
+          message: `工单 #${row.id} 已创建`,
+          ticketUrl,
+          channelId,
+        });
+      } catch (error) {
+        sendJson(c, 400, { ok: false, error: getErrorMessage(error) });
+      }
+    }),
+  );
 
   // ------------------------------------------------------------ 列表 / 详情页
 
@@ -2101,8 +2598,9 @@ export function registerFeedbackRoutes(
         sendJson(c, 400, { ok: false, error: "无效的工单号" });
         return;
       }
-      if (!content) {
-        sendJson(c, 400, { ok: false, error: "回复内容不能为空" });
+      const images = await resolveSubmittedImages(body.images);
+      if (!content && images.length === 0) {
+        sendJson(c, 400, { ok: false, error: "回复内容不能为空（可以只发图片）" });
         return;
       }
       if (content.length > MAX_REPLY_LENGTH) {
@@ -2140,7 +2638,7 @@ export function registerFeedbackRoutes(
             id,
             content,
             viewer.displayName,
-            { userId: session.userId },
+            { userId: session.userId, images },
           );
           if (!outcome.ok) {
             sendJson(c, 400, { ok: false, error: outcome.message });
@@ -2161,6 +2659,7 @@ export function registerFeedbackRoutes(
           userName: viewer.displayName,
           role: "user",
           content,
+          images,
         });
         notifyComment(hostCtx, config, row, comment);
 

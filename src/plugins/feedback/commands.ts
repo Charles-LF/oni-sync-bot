@@ -49,12 +49,13 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
       .alias("反馈")
       .action(async ({ session }, content = "") => {
         const imageSources = extractImageSources(session);
-        let text = content.trim();
-        if (imageSources.length > 0) text = stripImageMarkup(text);
+        let text = stripImageMarkup(content);
         if (!text && imageSources.length === 0) {
-          text = await askOnce(
-            session,
-            "请直接发送你的反馈内容（例如：页面 XX 的耗电数据不对）：",
+          text = stripImageMarkup(
+            await askOnce(
+              session,
+              "请直接发送你的反馈内容（例如：页面 XX 的耗电数据不对）：",
+            ),
           );
         }
         if (!text && imageSources.length === 0) {
@@ -97,6 +98,9 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
             imageSources.length > 0
               ? await host.images.saveSources(ctx, imageSources)
               : { images: [], failed: 0, errors: [] };
+          if (!text && savedImages.images.length === 0) {
+            return "❌ 图片保存失败（可能是图片过大或格式不支持），请补充文字说明后重试";
+          }
           const row = await ctx.oniDb.createFeedback({
             userId,
             userName: resolveDisplayName(session),
@@ -215,17 +219,28 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
             .join("\n\n");
         }
 
-        let reply = content.trim();
-        if (!reply) {
-          reply = await askOnce(
-            session,
-            `工单 #${feedbackId}：请发送回复内容：`,
+        const imageSources = extractImageSources(session);
+        let reply = stripImageMarkup(content);
+        if (!reply && imageSources.length === 0) {
+          reply = stripImageMarkup(
+            await askOnce(
+              session,
+              `工单 #${feedbackId}：请发送回复内容：`,
+            ),
           );
         }
-        if (!reply) {
+        if (!reply && imageSources.length === 0) {
           return usageNotice(`回复工单 #${feedbackId}（还缺回复内容）`, [
-            "回复内容不能为空",
+            "回复内容不能为空（也可以直接附带截图）",
           ], `回复反馈 ${feedbackId} 已经修正，下个版本生效`);
+        }
+
+        const savedImages =
+          imageSources.length > 0
+            ? await host.images.saveSources(ctx, imageSources)
+            : { images: [], failed: 0, errors: [] as string[] };
+        if (!reply && savedImages.images.length === 0) {
+          return "❌ 图片保存失败（可能是图片过大或格式不支持），请补充文字说明后重试";
         }
 
         const result = await host.replyAndNotify(
@@ -233,7 +248,7 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
           feedbackId,
           reply,
           resolveDisplayName(session),
-          { userId: String(session?.userId ?? "") },
+          { userId: String(session?.userId ?? ""), images: savedImages.images },
         );
         return result.ok ? `✅ ${result.message}` : `⚠️ ${result.message}`;
       });
@@ -268,12 +283,13 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
         }
 
         const imageSources = extractImageSources(session);
-        let text = content.trim();
-        if (imageSources.length > 0) text = stripImageMarkup(text);
+        let text = stripImageMarkup(content);
         if (!text && imageSources.length === 0) {
-          text = await askOnce(
-            session,
-            `工单 #${feedbackId}：请发送要补充的内容：`,
+          text = stripImageMarkup(
+            await askOnce(
+              session,
+              `工单 #${feedbackId}：请发送要补充的内容：`,
+            ),
           );
         }
         if (!text && imageSources.length === 0) {
@@ -304,6 +320,9 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
             imageSources.length > 0
               ? await host.images.saveSources(ctx, imageSources)
               : { images: [], failed: 0, errors: [] };
+          if (!text && savedImages.images.length === 0) {
+            return "❌ 图片保存失败（可能是图片过大或格式不支持），请补充文字说明后重试";
+          }
           const comment = await ctx.oniDb.addFeedbackComment(feedbackId, {
             userId,
             userName,
@@ -314,11 +333,13 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
 
           if (comment.role === "admin") {
             // 管理员通过「补充反馈」发言等价于回复：同样回推给提交者
+            const baseUrl = resolveTutorialBaseUrl(ctx, host.config);
             const queued = ctx.oniSync.pushFeedbackReply({
               ...row,
               replyContent: comment.content,
               repliedBy: userName,
               repliedAt: comment.createdAt,
+              replyImages: formatImageRefs(comment.images, baseUrl),
             });
             return queued
               ? `✅ 已回复工单 #${feedbackId}，通知正在推送`
@@ -362,11 +383,13 @@ export function registerCommands(host: FeedbackPlugin, ctx: Context): void {
             .join("\n\n");
         }
 
-        let reasonText = reason.trim();
+        let reasonText = stripImageMarkup(reason);
         if (!reasonText) {
-          reasonText = await askOnce(
-            session,
-            `工单 #${feedbackId}：请发送关单理由（例如 已修复）：`,
+          reasonText = stripImageMarkup(
+            await askOnce(
+              session,
+              `工单 #${feedbackId}：请发送关单理由（例如 已修复）：`,
+            ),
           );
         }
 

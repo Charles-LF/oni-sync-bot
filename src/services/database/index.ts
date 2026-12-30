@@ -451,6 +451,18 @@ export class DatabaseService {
     return this.feedbackRepo.closeFeedback(...args);
   }
 
+  purgeClosedFeedbacks(
+    ...args: Parameters<FeedbackRepository["purgeClosedFeedbacks"]>
+  ) {
+    return this.feedbackRepo.purgeClosedFeedbacks(...args);
+  }
+
+  listFeedbackImageFiles(
+    ...args: Parameters<FeedbackRepository["listFeedbackImageFiles"]>
+  ) {
+    return this.feedbackRepo.listFeedbackImageFiles(...args);
+  }
+
   // ------------------------------------------------------------ 页面索引（续）
 
   async ensurePage(pageId: number, title: string): Promise<void> {

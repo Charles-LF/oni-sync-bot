@@ -9,6 +9,8 @@ export interface FeedbackReplyInput {
   replyContent: string;
   repliedBy?: string;
   repliedAt?: number;
+  /** 回复附带的图片 */
+  images?: FeedbackImageRef[];
 }
 
 /** QQ 官方 markdown 的 @ 标签 */
@@ -18,6 +20,20 @@ export function qqMention(userId?: string): string {
   return `<qqbot-at-user id="${id}" />`;
 }
 
+
+/**
+ * 清理 QQ 适配器消息元素拼进文本的 `<img .../>` 标记。
+ * 旧工单 / 关单理由里也可能残留，展示与写入前都统一过滤。
+ */
+export function stripImageMarkup(value: unknown): string {
+  return String(value ?? "")
+    .replace(/<img\b[^>]*>/gi, "")
+    .replace(/<image\b[^>]*>[\s\S]*?<\/image>/gi, "")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n[ \t]+/g, "\n")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+}
 
 /** 工单 / 评论图片引用：url 为公网可访问地址 */
 export interface FeedbackImageRef {
@@ -75,7 +91,7 @@ export interface FeedbackTicketInput {
 
 export function formatFeedbackTicket(input: FeedbackTicketInput): string {
   const isQQ = (input.platform ?? "").toLowerCase() === "qq";
-  const rawContent = (input.content ?? "").trim();
+  const rawContent = stripImageMarkup(input.content);
   const content =
     rawContent || (input.images?.length ? "（见图片）" : "（空）");
   const at = input.createdAt
@@ -290,7 +306,7 @@ export interface FeedbackCommentInput {
 /** 提交者补充内容后给管理员群的提醒卡片 */
 export function formatFeedbackComment(input: FeedbackCommentInput): string {
   const isQQ = (input.platform ?? "").toLowerCase() === "qq";
-  const rawContent = (input.content ?? "").trim();
+  const rawContent = stripImageMarkup(input.content);
   const content =
     rawContent || (input.images?.length ? "（见图片）" : "（空）");
   const at = input.createdAt
@@ -358,7 +374,7 @@ export function formatFeedbackClosed(input: FeedbackClosedInput): string {
       ? `@${input.userId}`
       : "";
   const who = (input.closedBy ?? "").trim() || "管理员";
-  const reason = (input.reason ?? "").trim();
+  const reason = stripImageMarkup(input.reason);
   const at = input.closedAt
     ? formatWikiTime(new Date(input.closedAt).toISOString())
     : "";
@@ -429,6 +445,8 @@ export function formatFeedbackThread(input: FeedbackThreadInput): string {
   const who = (input.userName ?? "").trim() || "未知";
   const entryList = input.entries ?? [];
   const commentTotal = entryList.length;
+  const cleanContent = stripImageMarkup(input.content);
+  const cleanCloseReason = stripImageMarkup(input.closeReason);
 
   const textImages = formatTextImages(input.images);
   if (!isQQ) {
@@ -440,7 +458,7 @@ export function formatFeedbackThread(input: FeedbackThreadInput): string {
       ...(at ? [`⏱️ 提交时间：${at}`] : []),
       "",
       "📝 反馈内容",
-      input.content || (input.images?.length ? "（见图片）" : "（空）"),
+      cleanContent || (input.images?.length ? "（见图片）" : "（空）"),
       ...(textImages.length ? ["", ...textImages] : []),
       ...(entryList.length
         ? [
@@ -451,9 +469,10 @@ export function formatFeedbackThread(input: FeedbackThreadInput): string {
                 ? formatWikiTime(new Date(entry.createdAt).toISOString())
                 : "-";
               const entryImages = formatTextImages(entry.images);
+              const entryContent = stripImageMarkup(entry.content);
               return [
                 `[${ROLE_LABEL[entry.role]}] ${entry.userName || "未知"} · ${time}`,
-                entry.content || (entry.images?.length ? "（见图片）" : "（空）"),
+                entryContent || (entry.images?.length ? "（见图片）" : "（空）"),
                 ...entryImages,
               ].join("\n");
             }),
@@ -463,7 +482,7 @@ export function formatFeedbackThread(input: FeedbackThreadInput): string {
         ? [
             "",
             `🔒 已由 ${input.closedBy || "管理员"} 关闭${
-              input.closeReason ? `：${input.closeReason}` : ""
+              cleanCloseReason ? `：${cleanCloseReason}` : ""
             }`,
           ]
         : []),
@@ -487,7 +506,7 @@ export function formatFeedbackThread(input: FeedbackThreadInput): string {
     "",
     "---",
     "> **📝 反馈内容**",
-    ...quoteLines(input.content || (input.images?.length ? "（见图片）" : "（空）")),
+    ...quoteLines(cleanContent || (input.images?.length ? "（见图片）" : "（空）")),
     ...(qqImages.length ? ["", ...qqImages] : []),
     ...(entryList.length
       ? [
@@ -503,10 +522,11 @@ export function formatFeedbackThread(input: FeedbackThreadInput): string {
               time ? ` · ${time}` : ""
             }`;
             const entryImages = formatQqImages(entry.images);
+            const entryContent = stripImageMarkup(entry.content);
             return [
               `> ${name}`,
               ...quoteLines(
-                entry.content || (entry.images?.length ? "（见图片）" : "（空）"),
+                entryContent || (entry.images?.length ? "（见图片）" : "（空）"),
               ),
               ...(entryImages.length ? ["", ...entryImages] : []),
               "",
@@ -522,8 +542,8 @@ export function formatFeedbackThread(input: FeedbackThreadInput): string {
               ? ` · ${formatWikiTime(new Date(input.closedAt).toISOString())}`
               : ""
           }`,
-          ...(input.closeReason
-            ? [`> **📝 关单理由：** ${input.closeReason}`]
+          ...(cleanCloseReason
+            ? [`> **📝 关单理由：** ${cleanCloseReason}`]
             : []),
         ]
       : []),
@@ -583,13 +603,16 @@ export function formatFeedbackReply(input: FeedbackReplyInput): string {
       ? `@${input.userId}`
       : "";
 
-  const summary = (input.content ?? "").replace(/\s+/g, " ").trim();
+  const summary = stripImageMarkup(input.content).replace(/\s+/g, " ");
   const brief = summary.length > 120 ? `${summary.slice(0, 120)}…` : summary || "（空）";
-  const reply = (input.replyContent ?? "").trim() || "（空）";
+  const reply =
+    stripImageMarkup(input.replyContent) ||
+    (input.images?.length ? "（见图片）" : "（空）");
   const at = input.repliedAt
     ? formatWikiTime(new Date(input.repliedAt).toISOString())
     : "";
   const who = input.repliedBy || "管理员";
+  const textImages = formatTextImages(input.images);
 
   if (!isQQ) {
     return [
@@ -601,6 +624,7 @@ export function formatFeedbackReply(input: FeedbackReplyInput): string {
       "",
       "📝 管理员回复",
       reply,
+      ...(textImages.length ? ["", ...textImages] : []),
       "",
       `⏱️ ${at ? `${at} · ` : ""}来自 ${who}`,
       "",
@@ -609,6 +633,7 @@ export function formatFeedbackReply(input: FeedbackReplyInput): string {
     ].join("\n");
   }
 
+  const qqImages = formatQqImages(input.images);
   return [
     ...(mention ? [mention, ""] : []),
     "**📮 缺氧 BWiki | 反馈回复**",
@@ -622,6 +647,7 @@ export function formatFeedbackReply(input: FeedbackReplyInput): string {
     "---",
     "> **📝 管理员回复**",
     ...quoteLines(reply),
+    ...(qqImages.length ? ["", ...qqImages] : []),
     "",
     "---",
     ...(at ? [`> **⏱️ 回复时间：** ${at}`] : []),

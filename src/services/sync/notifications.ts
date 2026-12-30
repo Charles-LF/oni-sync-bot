@@ -15,6 +15,7 @@ import {
   formatWikiTime,
   normalizeChannelId,
   siteUrl,
+  type FeedbackImageRef,
 } from "../../utils/format";
 import { MinuteRateLimiter } from "../../utils/rateLimit";
 import {
@@ -252,6 +253,7 @@ export class NotificationService {
     replyContent: string;
     repliedBy?: string;
     repliedAt?: number;
+    replyImages?: FeedbackImageRef[];
   }): OutboundMessage {
     // 老工单可能没记 platform：回落到推送 bot 的平台，保证 @ 标签可用
     const platform =
@@ -259,7 +261,11 @@ export class NotificationService {
 
     return {
       channelId: row.channelId,
-      text: formatFeedbackReply({ ...row, platform }),
+      text: formatFeedbackReply({
+        ...row,
+        platform,
+        images: row.replyImages,
+      }),
       buttons:
         platform === "qq"
           ? [
@@ -294,6 +300,7 @@ export class NotificationService {
     replyContent: string;
     repliedBy?: string;
     repliedAt?: number;
+    replyImages?: FeedbackImageRef[];
   }): boolean {
     return this.enqueueDirectMessage(this.buildFeedbackReplyMessage(row));
   }
@@ -309,6 +316,7 @@ export class NotificationService {
       replyContent: string;
       repliedBy?: string;
       repliedAt?: number;
+      replyImages?: FeedbackImageRef[];
     },
     timeoutMs = 12_000,
   ): Promise<DirectMessageDispatchResult> {

@@ -30,6 +30,8 @@ export interface FeedbackViewer {
   canClose: boolean;
   authority: number;
   wikiChannels: string[];
+  /** 确认登录时所在的群（网页新建工单会绑定该群作为通知群） */
+  channelId?: string;
 }
 
 export interface FeedbackAccessDeps {
@@ -301,5 +303,6 @@ export async function resolveFeedbackViewer(
     canClose: canModerate,
     authority: base.authority,
     wikiChannels: base.wikiChannels,
+    ...(confirmedChannelId ? { channelId: confirmedChannelId } : {}),
   };
 }

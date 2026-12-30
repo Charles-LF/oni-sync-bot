@@ -28,6 +28,7 @@ interface CallOptions {
   query?: Record<string, unknown>;
   params?: Record<string, string>;
   body?: unknown;
+  files?: Record<string, unknown>;
   cookie?: string;
   headers?: Record<string, string>;
 }
@@ -99,6 +100,32 @@ async function createHarness(options: HarnessOptions = {}) {
   } = {
     rows,
     comments,
+    async createFeedback(entry: any) {
+      const row: FeedbackRow = {
+        id: rows.reduce((max, item) => Math.max(max, item.id), 0) + 1,
+        userId: String(entry.userId ?? ""),
+        userName: String(entry.userName ?? ""),
+        channelId: String(entry.channelId ?? ""),
+        platform: String(entry.platform ?? "qq"),
+        content: String(entry.content ?? ""),
+        status: "pending",
+        replyContent: "",
+        repliedBy: "",
+        createdAt: Date.now(),
+        repliedAt: 0,
+        closedBy: "",
+        closedAt: 0,
+        closeReason: "",
+        images: entry.images ?? [],
+      };
+      rows.push(row);
+      return row;
+    },
+    async latestFeedbackOf(userId: string) {
+      return rows
+        .filter((row) => row.userId === userId)
+        .sort((a, b) => b.createdAt - a.createdAt)[0];
+    },
     async getFeedback(id: number) {
       return rows.find((row) => row.id === id);
     },
@@ -178,6 +205,7 @@ async function createHarness(options: HarnessOptions = {}) {
         role: entry.role,
         content: String(entry.content ?? ""),
         createdAt: Date.now(),
+        images: entry.images ?? [],
       };
       comments.push(comment);
       if (entry.role === "admin") {
@@ -193,12 +221,14 @@ async function createHarness(options: HarnessOptions = {}) {
       content: string,
       repliedBy: string,
       userId = "",
+      images?: any[],
     ) {
       await db.addFeedbackComment(id, {
         role: "admin",
         userId,
         userName: repliedBy,
         content,
+        images,
       });
       return rows.find((row) => row.id === id)!;
     },
@@ -395,7 +425,7 @@ async function createHarness(options: HarnessOptions = {}) {
       params: callOptions.params ?? {},
       query: callOptions.query ?? {},
       headers,
-      request: { body: callOptions.body },
+      request: { body: callOptions.body, files: callOptions.files },
       method,
       set: response.set.bind(response),
       redirect: response.redirect.bind(response),
@@ -846,6 +876,136 @@ describe("工单网页：图片", () => {
   });
 });
 
+describe("工单网页：登录后新建工单与带图回复", () => {
+  it("上传图片后可新建工单，绑定登录群并把新工单通知发到管理员群", async () => {
+    const h = await createHarness();
+    const cookie = await h.login("user-1", "网页用户", "normal-group");
+    const uploadDir = await fs.mkdtemp(join(tmpdir(), "oni-feedback-upload-"));
+    tempDirs.push(uploadDir);
+    const tempFile = join(uploadDir, "shot.png");
+    await fs.writeFile(tempFile, PNG_1X1_BUFFER);
+
+    const upload = await h.call("POST", "/api/feedback/assets", {
+      cookie,
+      files: {
+        file: {
+          filepath: tempFile,
+          originalFilename: "shot.png",
+          mimetype: "image/png",
+        },
+      },
+    });
+    assert.equal(upload.status, 200);
+    const uploadData = JSON.parse(String(upload.body));
+    assert.equal(uploadData.ok, true);
+    assert.ok(uploadData.image.file.endsWith(".png"));
+    assert.equal(uploadData.image.width, 1);
+
+    const created = await h.call("POST", "/api/feedback/create", {
+      cookie,
+      body: { content: "网页新建工单", images: [uploadData.image] },
+    });
+    assert.equal(created.status, 200);
+    const createData = JSON.parse(String(created.body));
+    assert.equal(createData.ok, true);
+    assert.equal(createData.id, 1);
+    assert.equal(createData.ticketUrl, "/feedback/t/1");
+    assert.equal(h.rows[0].channelId, "normal-group", "绑定登录时所在的群");
+    assert.equal(h.rows[0].platform, "qq");
+    assert.equal(h.rows[0]!.images?.length, 1);
+    assert.equal(h.directMessages.length, 1);
+    assert.ok(
+      h.directMessages[0].text.includes(
+        `![图片1 #1px #1px](https://feedback.test/feedback/image/${uploadData.image.file})`,
+      ),
+    );
+
+    const home = await h.call("GET", "/feedback", { cookie });
+    assert.ok(String(home.body).includes("fb-new-btn"));
+    assert.ok(String(home.body).includes("/api/feedback/create"));
+
+    const reply = await h.call("POST", "/api/feedback/reply", {
+      cookie,
+      body: { id: 1, content: "", images: [uploadData.image] },
+    });
+    assert.equal(reply.status, 200);
+    assert.equal(h.comments[0].role, "user");
+    assert.equal(h.comments[0].images?.length, 1);
+    assert.ok(
+      h.directMessages.some((message) =>
+        message.text.includes(
+          `![图片1 #1px #1px](https://feedback.test/feedback/image/${uploadData.image.file})`,
+        ),
+      ),
+    );
+  });
+
+  it("登录未绑定群时拒绝网页新建工单", async () => {
+    const h = await createHarness();
+    const cookie = await h.login("user-1", "网页用户");
+    const res = await h.call("POST", "/api/feedback/create", {
+      cookie,
+      body: { content: "没有绑定群" },
+    });
+    assert.equal(res.status, 400);
+    assert.ok(String(JSON.parse(String(res.body)).error).includes("未绑定 QQ 群"));
+    assert.equal(h.rows.length, 0);
+  });
+
+  it("管理员网页回复带图片时保存到评论并推送到提交者群", async () => {
+    const h = await createHarness();
+    const image = await h.imageStore.saveBytes(PNG_1X1_BUFFER);
+    h.rows.push(feedbackRow({ id: 1, userId: "user-1", channelId: "normal-group" }));
+    const cookie = await h.login("wiki-user", "wiki成员", "wiki-group");
+    const res = await h.call("POST", "/api/feedback/reply", {
+      cookie,
+      body: { id: 1, content: "", images: [image] },
+    });
+    assert.equal(res.status, 200);
+    const comment = h.comments[0];
+    assert.equal(comment.role, "admin");
+    assert.equal(comment.images?.length, 1);
+    assert.equal(h.pushedReplies.length, 1);
+    assert.equal(
+      h.pushedReplies[0].replyImages?.[0]?.url,
+      `https://feedback.test/feedback/image/${image.file}`,
+    );
+  });
+});
+
+describe("工单网页：旧数据图片标记清理", () => {
+  it("旧工单正文 / 评论 / 关单理由里的 <img> 标记不会原样展示", async () => {
+    const h = await createHarness();
+    const raw =
+      '<img width="1570" height="931" src="https://multimedia.nt.qq.com.cn/download?appid=1407"/>';
+    h.rows.push(
+      feedbackRow({
+        id: 1,
+        content: `查佬的知识库 ${raw}`,
+        status: "closed",
+        closedBy: "Charles",
+        closeReason: `已修复 ${raw}`,
+        closedAt: Date.now(),
+      }),
+    );
+    h.comments.push({
+      id: 1,
+      feedbackId: 1,
+      userId: "",
+      userName: "系统",
+      role: "system",
+      content: `关闭了工单：已修复 ${raw}`,
+      createdAt: Date.now(),
+    });
+    const closed = await h.call("GET", "/feedback/closed");
+    const html = String(closed.body);
+    assert.ok(html.includes("查佬的知识库"));
+    assert.ok(html.includes("已修复"));
+    assert.ok(!html.includes("multimedia.nt.qq.com.cn"));
+    assert.ok(!html.includes("&lt;img"));
+  });
+});
+
 describe("工单图片存储", () => {
   it("解析 data URI 图片尺寸并拒绝伪造图片/非法扩展名", async () => {
     const dir = await fs.mkdtemp(join(tmpdir(), "oni-feedback-img-store-"));
@@ -881,5 +1041,25 @@ describe("工单图片存储", () => {
       /只支持 png/,
     );
     assert.equal(await store.getImage("../secret.png"), null);
+
+    const second = await store.saveBytes(PNG_1X1_BUFFER);
+    assert.equal(await store.deleteImages([saved.file, second.file, "../bad.png"]), 2);
+    assert.equal(await store.getImage(saved.file), null);
+    assert.equal(await store.getImage(second.file), null);
+
+    const oldOrphan = await store.saveBytes(PNG_1X1_BUFFER);
+    const oldReferenced = await store.saveBytes(PNG_1X1_BUFFER);
+    const recentOrphan = await store.saveBytes(PNG_1X1_BUFFER);
+    const oldTime = new Date(Date.now() - 2 * 24 * 3600_000);
+    await fs.utimes(join(dir, oldOrphan.file), oldTime, oldTime);
+    await fs.utimes(join(dir, oldReferenced.file), oldTime, oldTime);
+    const orphansRemoved = await store.cleanupOrphanImages(
+      new Set([oldReferenced.file]),
+      Date.now() - 24 * 3600_000,
+    );
+    assert.equal(orphansRemoved, 1);
+    assert.equal(await store.getImage(oldOrphan.file), null);
+    assert.ok(await store.getImage(oldReferenced.file), "已引用图片不清理");
+    assert.ok(await store.getImage(recentOrphan.file), "未满 24 小时不清理");
   });
 });

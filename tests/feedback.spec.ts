@@ -52,6 +52,16 @@ class FakeFeedbackDb {
       }
     }
   }
+
+  async remove(table: string, query: any): Promise<{ removed: number }> {
+    const rows = this.rowsOf(table);
+    const removed = rows.filter((row) =>
+      Object.entries(query ?? {}).every(([key, value]) => row[key] === value),
+    );
+    const keep = rows.filter((row) => !removed.includes(row));
+    this.tables.set(table, keep);
+    return { removed: removed.length };
+  }
 }
 
 function createService() {
@@ -247,5 +257,71 @@ describe("反馈工单：数据库层", () => {
       ["旧", "已回", "新"],
       "按提交时间正序且不含已关闭",
     );
+  });
+
+  it("列出所有工单与评论引用的图片文件名", async () => {
+    const { service } = createService();
+    const row = await service.createFeedback({
+      userId: "u1",
+      channelId: "c",
+      content: "带图",
+      images: [{ file: "a.png", width: 1, height: 1 }],
+    });
+    await service.addFeedbackComment(row.id, {
+      role: "user",
+      userName: "u1",
+      content: "评论带图",
+      images: [{ file: "b.jpg", width: 2, height: 2 }],
+    });
+    const files = await service.listFeedbackImageFiles();
+    assert.deepEqual(files.sort(), ["a.png", "b.jpg"]);
+  });
+
+  it("清理超过保留期的已关闭工单及其评论，返回并排除共享图片", async () => {
+    const { service, db } = createService();
+    const expired = await service.createFeedback({
+      userId: "u1",
+      channelId: "c",
+      content: "旧工单",
+      images: [{ file: "old.png", width: 10, height: 10 }],
+    });
+    await service.addFeedbackComment(expired.id, {
+      role: "user",
+      userName: "u1",
+      content: "补图",
+      images: [{ file: "old-comment.png", width: 20, height: 20 }],
+    });
+    await service.closeFeedback(expired.id, "admin", "已处理");
+    feedbackRows(db).find((row) => row.id === expired.id)!.closedAt = 1000;
+
+    const recent = await service.createFeedback({
+      userId: "u2",
+      channelId: "c",
+      content: "新工单",
+      images: [{ file: "new.png", width: 10, height: 10 }],
+    });
+    await service.closeFeedback(recent.id, "admin", "已处理");
+
+    const openOld = await service.createFeedback({
+      userId: "u3",
+      channelId: "c",
+      content: "旧但未关闭",
+      images: [{ file: "open-old.png", width: 10, height: 10 }],
+    });
+    feedbackRows(db).find((row) => row.id === openOld.id)!.createdAt = 1000;
+
+    const result = await service.purgeClosedFeedbacks(5000);
+    assert.equal(result.removed, 1);
+    assert.deepEqual(
+      result.images.slice().sort(),
+      ["old-comment.png", "old.png"],
+    );
+    assert.equal(await service.getFeedback(expired.id), undefined);
+    assert.equal(
+      commentRows(db).some((comment) => comment.feedbackId === expired.id),
+      false,
+    );
+    assert.ok(await service.getFeedback(recent.id), "未过期关闭工单保留");
+    assert.ok(await service.getFeedback(openOld.id), "未关闭工单即使很久以前也保留");
   });
 });

@@ -104,11 +104,18 @@ function createHarness(
       }
       return comment;
     },
-    async replyFeedback(id: number, replyContent: string, repliedBy: string) {
+    async replyFeedback(
+      id: number,
+      replyContent: string,
+      repliedBy: string,
+      _userId = "",
+      images?: any[],
+    ) {
       await db.addFeedbackComment(id, {
         role: "admin",
         userName: repliedBy,
         content: replyContent,
+        images,
       });
       return findRow(id);
     },
@@ -1097,5 +1104,57 @@ describe("feedback 命令：图片", () => {
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("只有图片且图片保存失败时提示错误而不是创建空工单", async () => {
+    const dir = await fs.mkdtemp(join(tmpdir(), "oni-feedback-img-only-bad-"));
+    try {
+      const { actions, rows } = createHarness({
+        cooldown: 0,
+        tutorialDir: join(dir, "tutorials"),
+      });
+      const result = await actions.get("feedback")!(
+        {
+          session: {
+            ...session(),
+            elements: [
+              {
+                type: "img",
+                attrs: { src: "data:image/png;base64,aGVsbG8=" },
+              },
+            ],
+          },
+        },
+        "",
+      );
+      assert.ok(String(result).includes("图片保存失败"));
+      assert.equal(rows.length, 0);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("残留的 img 标记会从反馈正文 / 补充内容 / 关单理由中清理", async () => {
+    const { actions, rows, comments } = createHarness({ cooldown: 0 });
+    const img = '<img width="10" height="20" src="https://multimedia.nt.qq.com.cn/a.png"/>';
+    await actions.get("feedback")!(
+      { session: session() },
+      `查佬的知识库 ${img}`,
+    );
+    assert.equal(rows[0].content, "查佬的知识库");
+
+    await actions.get("feedback.comment")!(
+      { session: session("10001") },
+      1,
+      `补充说明 ${img}`,
+    );
+    assert.equal(comments[0].content, "补充说明");
+
+    await actions.get("feedback.close")!(
+      { session: { ...session("admin"), user: { authority: 3 } } },
+      1,
+      `已修复 ${img}`,
+    );
+    assert.equal(rows[0].closeReason, "已修复");
   });
 });

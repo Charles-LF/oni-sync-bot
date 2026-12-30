@@ -128,7 +128,9 @@
 - **角色与权限** — 管理员（`tutorialAdminIds`）标识为「管理员」；属于 channel-authority 默认权限 2 级及以上频道（Wiki 编辑群）的成员为「wiki组」（只认群成员，不按个人 Koishi 权限自动授予）；其余登录用户为「普通用户」；未登录为游客。提交者本人可以补充自己的工单；wiki 组 / 管理员可以回复、关闭他人工单；关单理由必填
 - **主动消息结果检测** — 回复 / 关单前刷新查询 QQ 群 `allow_proactive_msg` 并等待队列真实发送结果；机器人无主动消息权限或平台拒发时，接口返回 `warning`，页面弹窗提示「已保存，但通知未发出」及具体原因
 - **工单图片** — 提交 / 补充反馈时自动下载消息附带图片（png / jpg / gif / webp，单图上限 5MB×最多 6 张），只保存文件到 `data/feedback-images/`、数据库记录文件名与宽高；图片经 `GET /feedback/image/:file` 公开展示，工单网页渲染缩略图，QQ 群 markdown 卡片使用 `![图片 #宽px #高px](url)` 语法直接显示
-- **列表接口** — 首页支持搜索与「全部未关闭 / 待回复 / 已回复」筛选；`POST /api/feedback/reply`、`POST /api/feedback/close` 均校验登录态与角色
+- **网页新建与带图回复** — 登录后首页「新建工单」可填写内容并上传图片；工单绑定确认登录所在 QQ 群（`ticket.channelId`），管理员回复 / 关单通知推送到该群；回复 / 补充弹窗也支持上传图片；大图上传前浏览器端压缩（最大边 1920px，WebP 0.82）；需先在目标群完成设备码登录绑定群
+- **过期清理** — 启动时及每 6 小时清理超过 30 天的已关闭工单与评论，并删除对应图片文件（未关闭 / 未过期工单保留）；同时清理 24 小时前上传但未被工单 / 评论引用的孤儿图片
+- **列表接口** — 首页支持搜索与「全部未关闭 / 待回复 / 已回复」筛选；`POST /api/feedback/create`、`POST /api/feedback/assets`、`POST /api/feedback/reply`、`POST /api/feedback/close` 均校验登录态与角色
 
 ### 🔌 路由
 
@@ -476,7 +478,9 @@ koishi reload caddy      # 热加载；koishi reload 会回退为重启
 | `/feedback/login` | GET            | 工单设备码登录页（与教程共用登录态）                       |
 | `/feedback/login/status` | GET     | 工单登录页轮询：确认后签发 session                         |
 | `/feedback/logout` | GET / POST    | 退出登录：销毁 session 并清除 cookie                       |
-| `/api/feedback/reply` | POST       | 回复 / 补充工单（提交者本人、wiki 组或管理员）              |
+| `/api/feedback/assets` | POST      | 上传工单 / 回复图片（需登录，multipart `file`）             |
+| `/api/feedback/create` | POST      | 网页新建工单（需登录且已绑定 QQ 群，支持文字 + 图片）       |
+| `/api/feedback/reply` | POST       | 回复 / 补充工单（提交者本人、wiki 组或管理员，支持图片）    |
 | `/api/feedback/close` | POST       | 关闭工单（wiki 组或管理员，理由必填）                      |
 
 `/gg/:id` 与 `/bw/:id` 的 `:id` 是**数据库中的页面 ID**，不是标题。首次部署请先执行 `update` 填充缓存，否则会返回「未找到ID为【…】的页面」。

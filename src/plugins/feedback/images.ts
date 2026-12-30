@@ -4,6 +4,9 @@ import { dirname, resolve, sep } from "node:path";
 import type { Config } from "../../config";
 import type { FeedbackImage } from "../../services/database";
 import { getErrorMessage, logger } from "../../utils/tools";
+import { stripImageMarkup } from "../../utils/format";
+
+export { stripImageMarkup };
 
 /**
  * 工单图片：保存到磁盘、生成公开 URL，供工单网页与 QQ markdown 卡片展示。
@@ -62,15 +65,6 @@ export function isValidFeedbackImageFile(value: unknown): value is string {
 export function contentTypeForFeedbackImage(filename: string): string {
   const ext = filename.slice(filename.lastIndexOf(".") + 1).toLowerCase();
   return IMAGE_MIME[ext] ?? "application/octet-stream";
-}
-
-/** 去掉命令文本里残留的图片元素标记（QQ 适配器会把 <img .../> 拼进文本参数） */
-export function stripImageMarkup(value: string): string {
-  return String(value ?? "")
-    .replace(/<img\b[^>]*>/gi, " ")
-    .replace(/<image\b[^>]*>[\s\S]*?<\/image>/gi, " ")
-    .replace(/[ \t]{2,}/g, " ")
-    .trim();
 }
 
 /** 从 session / 消息元素中提取图片地址（优先 elements，兼容 content 里的 <img>） */
@@ -351,6 +345,98 @@ export class FeedbackImageStore {
     return { file: filename, width, height };
   }
 
+  /** 读取已保存图片并重新解析宽高（用于校验前端提交的图片元数据） */
+  async inspect(file: unknown): Promise<FeedbackImage | null> {
+    const path = this.pathFor(file);
+    if (!path) return null;
+    const stat = await fs.stat(path).catch(() => null);
+    if (!stat || !stat.isFile() || stat.size <= 0 || stat.size > this.maxBytes) {
+      return null;
+    }
+    try {
+      const bytes = await fs.readFile(path);
+      const meta = parseImageMeta(bytes);
+      if (!meta) return null;
+      return {
+        file: String(file),
+        ...(normalizeDimension(meta.width)
+          ? { width: normalizeDimension(meta.width) }
+          : {}),
+        ...(normalizeDimension(meta.height)
+          ? { height: normalizeDimension(meta.height) }
+          : {}),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** 保存上传的临时文件（multipart 上传用） */
+  async saveUploadedFile(tempPath: string): Promise<FeedbackImage> {
+    if (!tempPath) throw new Error("缺少上传文件");
+    const stat = await fs.stat(tempPath).catch(() => null);
+    if (!stat || !stat.isFile() || stat.size <= 0) {
+      throw new Error("上传的图片为空");
+    }
+    if (stat.size > this.maxBytes) {
+      throw new Error(
+        `图片过大（上限 ${Math.max(1, Math.floor(this.maxBytes / 1024 / 1024))}MB）`,
+      );
+    }
+    const bytes = await fs.readFile(tempPath);
+    return this.saveBytes(bytes);
+  }
+
+  /** 清理超过指定时间且未被任何工单 / 评论引用的图片（网页上传但未提交） */
+  async cleanupOrphanImages(
+    referenced: Set<string>,
+    olderThanMs: number,
+  ): Promise<number> {
+    let entries: any[];
+    try {
+      entries = await fs.readdir(this.dir, { withFileTypes: true });
+    } catch {
+      return 0;
+    }
+    let removed = 0;
+    for (const entry of entries) {
+      if (!entry.isFile || !entry.isFile()) continue;
+      const file = String(entry.name || "");
+      if (!isValidFeedbackImageFile(file) || referenced.has(file)) continue;
+      const path = this.pathFor(file);
+      if (!path) continue;
+      const stat = await fs.stat(path).catch(() => null);
+      if (!stat || stat.mtimeMs >= olderThanMs) continue;
+      try {
+        await fs.rm(path, { force: true });
+        removed++;
+      } catch (error) {
+        logger.warn(
+          `[反馈] 清理未引用图片失败（${file}）：${getErrorMessage(error)}`,
+        );
+      }
+    }
+    return removed;
+  }
+
+  /** 删除图片文件（工单过期清理用） */
+  async deleteImages(files: string[]): Promise<number> {
+    let removed = 0;
+    for (const file of new Set(files)) {
+      const path = this.pathFor(file);
+      if (!path) continue;
+      try {
+        await fs.rm(path, { force: true });
+        removed++;
+      } catch (error) {
+        logger.warn(
+          `[反馈] 删除工单图片失败（${file}）：${getErrorMessage(error)}`,
+        );
+      }
+    }
+    return removed;
+  }
+
   /** 保存 data:image/...;base64 图片或远程图片 */
   async saveSource(
     ctx: any,
@@ -390,7 +476,12 @@ export class FeedbackImageStore {
         const data = file?.data;
         const buffer = Buffer.isBuffer(data)
           ? data
-          : Buffer.from(data ?? []);
+          : data instanceof ArrayBuffer
+            ? Buffer.from(new Uint8Array(data))
+            : ArrayBuffer.isView(data)
+              ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+              : null;
+        if (!buffer) throw new Error("invalid http file response");
         if (buffer.length > this.maxBytes) {
           throw new Error(
             `图片过大（上限 ${Math.max(1, Math.floor(this.maxBytes / 1024 / 1024))}MB）`,
